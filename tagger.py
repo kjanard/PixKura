@@ -39,6 +39,7 @@ def get_model_paths(model_key=DEFAULT_MODEL_KEY):
             "dir": os.path.join(AI_MODELS_DIR, meta.get("subdir", "wd_v3_ensemble")),
             "model_fp32": "",
             "model_fp16": "",
+            "model_dml": "",
             "tags_csv": first_sub["tags_csv"] if first_sub else os.path.join(AI_MODELS_DIR, "selected_tags.csv"),
             "meta": meta
         }
@@ -51,6 +52,7 @@ def get_model_paths(model_key=DEFAULT_MODEL_KEY):
 
     model_fp32 = os.path.join(model_dir, "model.onnx")
     model_fp16 = os.path.join(model_dir, "model_fp16.onnx")
+    model_dml = os.path.join(model_dir, "model_dml.onnx")
     tags_filename = meta.get("tags_filename", "selected_tags.csv")
     tags_csv = os.path.join(model_dir, tags_filename)
     return {
@@ -58,6 +60,7 @@ def get_model_paths(model_key=DEFAULT_MODEL_KEY):
         "dir": model_dir,
         "model_fp32": model_fp32,
         "model_fp16": model_fp16,
+        "model_dml": model_dml,
         "tags_csv": tags_csv,
         "meta": meta
     }
@@ -70,10 +73,11 @@ class WD14Tagger:
     """
     def __init__(self, model_key=DEFAULT_MODEL_KEY, model_path=None, tags_path=None, use_gpu=True, use_fp16=False):
         self.model_key = model_key or DEFAULT_MODEL_KEY
-        self.use_fp16 = use_fp16
         self.use_gpu = use_gpu
         paths = get_model_paths(self.model_key)
         self.meta = paths["meta"]
+        self.allow_fp16 = bool(self.meta.get("allow_fp16", True))
+        self.use_fp16 = bool(use_fp16 and self.allow_fp16)
         self.is_ensemble = self.meta.get("is_ensemble", False)
         self.is_heterogeneous = self.meta.get("is_heterogeneous", False)
         self.ensemble_keys = self.meta.get("ensemble_keys", [])
@@ -88,7 +92,12 @@ class WD14Tagger:
 
         if not self.is_ensemble:
             if model_path is None:
-                self.model_path = paths["model_fp16"] if self.use_fp16 else paths["model_fp32"]
+                if self.use_fp16:
+                    self.model_path = paths["model_fp16"]
+                elif self.meta.get("prune_dml_output") and os.path.exists(paths["model_dml"]):
+                    self.model_path = paths["model_dml"]
+                else:
+                    self.model_path = paths["model_fp32"]
             else:
                 self.model_path = model_path
 
@@ -154,6 +163,50 @@ class WD14Tagger:
         )
         tags_installed = os.path.exists(paths["tags_csv"]) and os.path.getsize(paths["tags_csv"]) > 1024
         return model_installed and tags_installed
+
+    @staticmethod
+    def create_pruned_fp32(src_path, dst_path, preferred_output_name):
+        """
+        Creates an FP32 ONNX copy keeping only `preferred_output_name` (and dynamic batch dims).
+        Eliminates unused intermediate outputs (such as PixAI 'embedding'/'logits') so DirectML
+        ORT_ENABLE_ALL runs at full GPU speed without FP16 self-attention overflow or CPU fallback.
+        """
+        if not preferred_output_name or not os.path.exists(src_path):
+            return None
+        logging.info(f"Creating pruned FP32 DirectML model {src_path} -> {dst_path} (output={preferred_output_name})...")
+        try:
+            model = onnx.load(src_path)
+            try:
+                inp = model.graph.input[0]
+                if len(inp.type.tensor_type.shape.dim) > 0 and not inp.type.tensor_type.shape.dim[0].dim_param:
+                    inp.type.tensor_type.shape.dim[0].dim_value = 0
+                    inp.type.tensor_type.shape.dim[0].dim_param = 'batch_size'
+                for out in model.graph.output:
+                    if len(out.type.tensor_type.shape.dim) > 0 and not out.type.tensor_type.shape.dim[0].dim_param:
+                        out.type.tensor_type.shape.dim[0].dim_value = 0
+                        out.type.tensor_type.shape.dim[0].dim_param = 'batch_size'
+            except Exception as e:
+                logging.debug(f"Dynamic batch patch on pruned FP32: {e}")
+
+            kept = [o for o in model.graph.output if o.name == preferred_output_name]
+            if not kept:
+                return None
+            del model.graph.output[:]
+            model.graph.output.extend(kept)
+            onnx.save(model, dst_path)
+
+            so = ort.SessionOptions()
+            so.log_severity_level = 3
+            sess_test = ort.InferenceSession(dst_path, sess_options=so, providers=['CPUExecutionProvider'])
+            del sess_test
+            logging.info(f"Saved and verified pruned FP32 DirectML model: {dst_path}")
+            return dst_path
+        except Exception as e:
+            logging.warning(f"Failed to create pruned FP32 model {dst_path}: {e}")
+            if os.path.exists(dst_path):
+                try: os.remove(dst_path)
+                except Exception: pass
+            return None
 
     @staticmethod
     def convert_to_fp16(src_path, dst_path, preferred_output_name=None, prune_outputs=False):
@@ -339,19 +392,34 @@ class WD14Tagger:
                 os.remove(dest_path)
             os.rename(temp_path, dest_path)
 
-        # Patch FP32 dynamic batch & convert to FP16
+        # Post-download optimization: FP16 conversion (when safe) or pruned FP32 DirectML optimization
         try:
             if os.path.exists(paths["model_fp32"]):
-                if progress_callback:
-                    progress_callback(100, 100, f"กำลังแปลง {meta['short_name']} เป็น FP16 DirectML...")
-                cls.convert_to_fp16(
-                    paths["model_fp32"],
-                    paths["model_fp16"],
-                    preferred_output_name=meta.get("output_name"),
-                    prune_outputs=bool(meta.get("prune_fp16_output", False))
-                )
+                if meta.get("allow_fp16", True):
+                    if progress_callback:
+                        progress_callback(100, 100, f"กำลังแปลง {meta['short_name']} เป็น FP16 DirectML...")
+                    cls.convert_to_fp16(
+                        paths["model_fp32"],
+                        paths["model_fp16"],
+                        preferred_output_name=meta.get("output_name"),
+                        prune_outputs=bool(meta.get("prune_fp16_output", False))
+                    )
+                else:
+                    if os.path.exists(paths["model_fp16"]):
+                        try:
+                            os.remove(paths["model_fp16"])
+                        except OSError:
+                            pass
+                    if meta.get("prune_dml_output") and meta.get("output_name"):
+                        if progress_callback:
+                            progress_callback(100, 100, f"กำลังปรับแต่งกราฟ {meta['short_name']} สำหรับ DirectML FP32...")
+                        cls.create_pruned_fp32(
+                            paths["model_fp32"],
+                            paths["model_dml"],
+                            meta.get("output_name")
+                        )
         except Exception as e:
-            logging.warning(f"Auto FP16 conversion failed: {e}")
+            logging.warning(f"Post-download optimization failed: {e}")
 
         return True
 
@@ -548,8 +616,16 @@ class WD14Tagger:
                     pass
             return sess
 
-        # 1. Try loading FP16 model first if requested (auto-convert once if prune_fp16_output is supported)
-        if self.use_fp16 and paths["model_fp16"]:
+        # Self-healing cleanup: never keep or load FP16 if architecture overflows in float16
+        if not self.allow_fp16 and paths.get("model_fp16") and os.path.exists(paths["model_fp16"]):
+            try:
+                os.remove(paths["model_fp16"])
+                logging.info(f"Removed unsafe FP16 model file for {self.model_key}: {paths['model_fp16']}")
+            except OSError:
+                pass
+
+        # 1. Try loading FP16 model first if allowed and requested
+        if self.use_fp16 and self.allow_fp16 and paths["model_fp16"]:
             if not os.path.exists(paths["model_fp16"]) and self.meta.get("prune_fp16_output") and os.path.exists(paths["model_fp32"]):
                 try:
                     self.convert_to_fp16(
@@ -574,11 +650,19 @@ class WD14Tagger:
                 except Exception as e:
                     logging.warning(f"FP16 load failed for {self.model_key} ({e}), falling back to FP32 DirectML...")
 
-        # 2. Fallback to FP32 model
-        if not os.path.exists(paths["model_fp32"]):
-            raise FileNotFoundError(f"ไม่พบไฟล์โมเดล AI: {paths['model_fp32']}")
+        # 2. Pruned FP32 DirectML fast-path (e.g. PixAI v0.9 without embedding/logits)
+        target_fp32_path = paths["model_fp32"]
+        if self.meta.get("prune_dml_output") and paths.get("model_dml"):
+            if not os.path.exists(paths["model_dml"]) and os.path.exists(paths["model_fp32"]):
+                self.create_pruned_fp32(paths["model_fp32"], paths["model_dml"], self.preferred_output_name)
+            if os.path.exists(paths["model_dml"]):
+                target_fp32_path = paths["model_dml"]
 
-        self.session = _create_session(paths["model_fp32"])
+        # 3. Fallback / Standard FP32 model
+        if not os.path.exists(target_fp32_path):
+            raise FileNotFoundError(f"ไม่พบไฟล์โมเดล AI: {target_fp32_path}")
+
+        self.session = _create_session(target_fp32_path)
         self.active_provider = self.session.get_providers()[0]
         inputs = self.session.get_inputs()
         self.input_name = inputs[0].name

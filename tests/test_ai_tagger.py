@@ -172,6 +172,11 @@ class TestWD14Tagger(unittest.TestCase):
             self.assertTrue(tagger.has_ips_mapping)
             self.assertEqual(tagger.tags_data[2]["ips"], ["fate_(series)", "fate/stay_night"])
 
+            # Verify allow_fp16=False forces FP32 (preventing EVA02 self-attention FP16 overflow)
+            tagger_fp16_req = WD14Tagger(model_key="pixai-tagger-v0.9", tags_path=csv_path, use_gpu=False, use_fp16=True)
+            self.assertFalse(tagger_fp16_req.use_fp16)
+            self.assertEqual(tagger_fp16_req.input_dtype, np.float32)
+
             # Verify automatic Series/IP extraction + fallback rating inference
             probs = np.array([0.95, 0.10, 0.88], dtype=np.float32)
             res = tagger._extract_tags_from_probs(probs, char_threshold=0.35, gen_threshold=0.35)
@@ -262,6 +267,12 @@ class TestWD14Tagger(unittest.TestCase):
             # Ensure 'year_2025' (category -1) is NOT leaked into general/characters/series
             all_names = [t[0] for t in res["all_tags"]]
             self.assertNotIn("year_2025", all_names)
+
+            # Verify Camie v2 calibrated min_char_threshold=0.78 rejects noisy ~0.60 char/series hallucinations
+            noisy_logits = np.array([-5.0, 0.4, 0.4, 0.0, 3.5], dtype=np.float32)  # sigmoid(0.4) ~= 0.5987
+            res_noisy = tagger._extract_tags_from_probs(noisy_logits, char_threshold=0.35, gen_threshold=0.35)
+            self.assertEqual(res_noisy["characters"], [])
+            self.assertEqual(res_noisy["series"], [])
 
             # Verify PIL & OpenCV preprocessing match NCHW [1, 3, 512, 512] ImageNet normalized
             img = Image.new("RGB", (512, 512), (255, 255, 255))

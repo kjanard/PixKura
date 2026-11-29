@@ -272,7 +272,8 @@ AVAILABLE_AI_MODELS = {
         "input_size": 448,
         "output_index": 2,
         "output_name": "prediction",
-        "prune_fp16_output": True,
+        "allow_fp16": False,
+        "prune_dml_output": True,
         "min_char_threshold": 0.85,
         "legacy": False
     },
@@ -290,7 +291,8 @@ AVAILABLE_AI_MODELS = {
         "input_size": 512,
         "output_index": 1,
         "output_name": "refined_predictions",
-        "min_char_threshold": 0.50,
+        "allow_fp16": False,
+        "min_char_threshold": 0.78,
         "min_gen_threshold": 0.45,
         "legacy": False
     },
