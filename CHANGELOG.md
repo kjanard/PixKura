@@ -37,7 +37,7 @@ All notable changes to the PixKura project will be documented in this file.
 * **Precision Hardening on Single-Word Character & Series Matching (`danbooru_api.py`, `workers.py`)**:
   * Excluded tokens inside multi-word Latin phrases, explicit OC/Original titles, common Western names/nouns, CJK-glued acronyms (`ガンダムFF`), and generic English phrases (`With You`, `Do It Yourself`) while stripping matched series phrases before character name parsing (`Chainsaw Man Mitaka Asa` → `chainsaw_man` + `mitaka_asa`).
 * **Automated Unit Test Expansion (`tests/test_ai_tagger.py`, `tests/test_query_parser.py`)**:
-  * Expanded test suite from `42` to **59 passing unit tests** covering calibrated thresholds, 3-lane parallel cascade, Pixiv artist batching, offline 63k vocab, all smart filename/series/OC rules, `Speed Duo 2-in-1`, and isolated temp DB testing.
+  * Expanded test suite from `42` to **62 passing unit tests** covering calibrated thresholds, 3-lane parallel cascade, 2-stage Pixiv batch-first sweep, 404 deleted-artist fast-skip, Ultra-Safe AIMD 429 retry, offline 63k vocab, full `EN / JP / CN / KO` smart filename/series/OC rules, `Speed Duo 2-in-1`, and isolated temp DB testing.
 
 ---
 

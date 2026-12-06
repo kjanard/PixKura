@@ -25,8 +25,8 @@
 ### 1. 3-Tier Parallel Master Tagging Cascade & Local GPU/NPU AI Engine (V.33)
 * **True 3-Lane Parallel 3-Tier Cascade (`Danbooru || Pixiv || Local AI + Smart Filename`)**:
   * **Lane 1 (Danbooru Full Tags)**: Batch-fetches human-curated character, series, general, and rating tags (`60 Illust IDs / request`) with Smart Priority Ordering and persistent SQLite caching (`danbooru_tag_cache`).
-  * **Lane 2 (Anonymous Pixiv Public API)**: Zero-cookie 48-ID Artist Profile Batching (`/ajax/user/{aid}/profile/illusts`) with optional **⚡ Fast Pixiv Batch-Only Mode** to route omitted R-18 works straight to GPU AI + Smart Filename/Wiki without HTTP 429 slowdowns.
-  * **Lane 3 (Local GPU/NPU AI + Offline 63k Vocab & Smart Filename/Series Engine)**: Combines local neural tagging with a `0ms` offline 63,000+ Danbooru vocabulary, 4,000+ multi-word series matcher, Ugoira resolution parser, spaced/sentence CJK extraction, series-scoped disambiguation, and automatic `OC`/`オリジナル` → `original` tagging.
+  * **Lane 2 (Anonymous Pixiv Public API)**: Zero-cookie 2-stage sweep (**48-ID Artist Profile Batch** first → polite per-ID R-18 sweep) with unbounded `pixiv_queue` (zero backpressure on Danbooru), automatic **Deleted Artist 404 Fast-Skip** (`[Deleted User]` / HTTP 404 → straight to AI), **Ultra-Safe AIMD Adaptive Pacing** (`~50 req/min` max + 429 ceiling memory & auto-retry), plus optional **⚡ Fast Pixiv Batch-Only Mode**.
+  * **Lane 3 (Local GPU/NPU AI + Offline 63k Vocab & Multilingual `EN / JP / CN / KO` Engine)**: Combines local neural tagging with a `0ms` offline 63,000+ Danbooru vocabulary, 4,000+ multi-word series matcher, multi-word `_(series)` base lookup (`Hu Tao` → `hu_tao_(genshin_impact)`), Ugoira resolution parser, Latin accent folding, Japanese/Chinese/Korean character & series extraction, series-scoped disambiguation, and automatic `OC` / `オリジナル` / `原创` / `자캐` → `original` tagging.
 * **Next-Gen Multi-Model Registry & Heterogeneous Ensembles**:
   * **⚡ Speed Duo 2-in-1 (`speed-duo-ensemble`) [Recommended]**: Combines **`WD v3 ConvNeXt` (FP16 197 MB)** + **`Camie Tagger v2` (FP32 788 MB, 70,527 tags)** under `<1 GB` VRAM with Batch Cap `<= 8` and dual native Rating heads.
   * **🌌 All Best Model in One (`all-best-ensemble`)**: Heterogeneous 3-in-1 powerhouse combining `WD v3 EVA02-Large` + `PixAI Tagger v0.9` + `Camie Tagger v2` for final Unknown Character sweeps.
@@ -179,7 +179,7 @@ pixkura/
 ├── query_parser.py         # Advanced Danbooru boolean parser, artist/favorite resolvers, and hybrid SFW/NSFW engine
 ├── dashboard_dialog.py     # Visual Dashboard & Interactive Tag Cloud for library analytics, safety ratios, and characters
 ├── lightbox_viewer.py      # Fast In-App Image/Video Viewer with zoom/pan, favorites, custom tags, and AI metadata sidebar
-├── danbooru_api.py         # Danbooru REST client, anonymous Pixiv 48-ID batch fetcher, and 10-rule smart filename/series parser
+├── danbooru_api.py         # Danbooru REST client, anonymous Pixiv 48-ID batch/404 fetcher, and multilingual EN/JP/CN/KO filename/series parser
 ├── tagger.py               # Local AI Tagger engine (WD14/WD v3/PixAI v0.9/Camie v2, Speed Duo 2-in-1, All Best 3-in-1) with calibrated presets
 ├── ai_tag_dialog.py        # 2-tab dialog for 3-Tier Parallel Scan, Speed Duo/All Best selection, Auto Thresholds, and DB Backup/Reset
 ├── download_dialog.py      # Standalone dialog for Account-Safe Pixiv Download Manager (URL parser, R-18, MP4 Ugoira)
