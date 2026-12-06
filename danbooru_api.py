@@ -430,6 +430,9 @@ def fetch_pixiv_artist_illusts_batch(
         if res.status_code == 200:
             data = res.json()
             if data.get("error"):
+                msg = str(data.get("message") or "").lower()
+                if any(k in msg for k in ("left pixiv", "not exist", "deleted", "cannot be found", "404", "存在しません", "退会")):
+                    return {"status": "artist_deleted", "works": {}}
                 return {"status": "ok", "works": {}}
             raw_works = (data.get("body") or {}).get("works") or {}
             works_out = {}
@@ -453,6 +456,8 @@ def fetch_pixiv_artist_illusts_batch(
                         "tags": parsed_tags,
                     }
             return {"status": "ok", "works": works_out}
+        if res.status_code == 404:
+            return {"status": "artist_deleted", "works": {}}
         if res.status_code in (429, 403):
             return {"status": "rate_limited", "http_status": res.status_code, "works": {}}
         return {"status": "error", "http_status": res.status_code, "works": {}}

@@ -1725,6 +1725,209 @@ class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
                 "silver_wolf_(honkai:_star_rail)"
             )
 
+    def test_10_pixiv_2stage_batch_first_then_r18_per_id(self):
+        import shutil
+        from workers import MasterCascadeTagWorker
+
+        temp_dir = tempfile.mkdtemp()
+        temp_db = os.path.join(temp_dir, "two_stage_pixiv.db")
+        DatabaseSetup(temp_db)
+        a1 = os.path.join(temp_dir, "10001")
+        a2 = os.path.join(temp_dir, "10002")
+        os.makedirs(a1, exist_ok=True)
+        os.makedirs(a2, exist_ok=True)
+
+        f1_sfw = os.path.join(a1, "11111111_p0 - sfw1.png")
+        f1_r18 = os.path.join(a1, "11111112_p0 - r18_1.png")
+        f2_sfw = os.path.join(a2, "22222221_p0 - sfw2.png")
+        f2_r18 = os.path.join(a2, "22222222_p0 - r18_2.png")
+        for fp in (f1_sfw, f1_r18, f2_sfw, f2_r18):
+            Image.new("RGB", (32, 32), (100, 100, 100)).save(fp)
+
+        # Pre-populate Danbooru cache as empty so both artist groups enter pre_cached_pixiv_groups at t=0
+        conn = sqlite3.connect(temp_db)
+        cur = conn.cursor()
+        from workers import DanbooruTagResolverWorker
+        DanbooruTagResolverWorker._ensure_cache_table(cur)
+        DanbooruTagResolverWorker._save_cache_entries(conn, cur, {
+            "danbooru_full:11111111": [],
+            "danbooru_full:11111112": [],
+            "danbooru_full:22222221": [],
+            "danbooru_full:22222222": [],
+        })
+        conn.close()
+
+        call_order = []
+
+        class MockDanEmpty:
+            def fetch_posts_by_pixiv_ids(self, ids, cancel_check=None, include_general=False):
+                return {iid: [] for iid in ids}
+            def resolve_cjk_character_names_batch(self, names, cancel_check=None, **kw):
+                return {n: None for n in names}
+            def resolve_cjk_copyright_names_batch(self, names, cancel_check=None):
+                return {n: None for n in names}
+            def resolve_character_slugs_batch(self, slugs, cancel_check=None):
+                return set()
+
+        def mock_batch(aid, ids, session=None):
+            call_order.append(("batch", aid))
+            if aid == "10001":
+                return {"status": "ok", "works": {"11111111": {"status": "ok", "illust_id": "11111111", "x_restrict": 0, "tags": [{"tag": "1girl", "en": "1girl"}]}}}
+            return {"status": "ok", "works": {"22222221": {"status": "ok", "illust_id": "22222221", "x_restrict": 0, "tags": [{"tag": "1girl", "en": "1girl"}]}}}
+
+        def mock_single(iid, session=None):
+            call_order.append(("single", iid))
+            return {"status": "ok", "illust_id": iid, "x_restrict": 1, "tags": [{"tag": "R-18", "en": ""}, {"tag": "breasts", "en": "breasts"}]}
+
+        try:
+            worker = MasterCascadeTagWorker(
+                root_path=temp_dir,
+                db_file=temp_db,
+                use_gpu=False,
+                danbooru_client=MockDanEmpty(),
+                pixiv_fetcher=mock_single,
+                pixiv_batch_fetcher=mock_batch,
+                pixiv_delay_range=(0.0, 0.0),
+                run_ai_tier=False,
+                pixiv_batch_only=False,
+            )
+            worker.run_cascade()
+
+            # Both artist 48-ID batches MUST complete before ANY single R-18 fetch runs!
+            self.assertEqual(call_order[:2], [("batch", "10001"), ("batch", "10002")])
+            self.assertEqual(set(call_order[2:]), {("single", "11111112"), ("single", "22222222")})
+
+            # Verify BOTH R-18 files got full Pixiv tags & explicit rating!
+            for r18_fp in (f1_r18, f2_r18):
+                t = get_file_tags(temp_db, r18_fp)
+                self.assertEqual(t["rating"], "explicit")
+                self.assertIn("breasts", [g[0] for g in t["general"]])
+        finally:
+            import workers
+            workers.close_all_thread_local_conns()
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def test_11_deleted_artist_404_fast_skip_and_adaptive_429_retry(self):
+        import shutil
+        from danbooru_api import fetch_pixiv_artist_illusts_batch
+        from workers import MasterCascadeTagWorker, DanbooruTagResolverWorker
+
+        # 1. Verify fetch_pixiv_artist_illusts_batch detects HTTP 404 & "User has left pixiv"
+        class FakeSession404:
+            def get(self, *a, **kw):
+                class R:
+                    status_code = 404
+                    def close(self): pass
+                return R()
+
+        class FakeSessionLeft:
+            def get(self, *a, **kw):
+                class R:
+                    status_code = 200
+                    def json(self): return {"error": True, "message": "User has left pixiv or the user ID does not exist."}
+                    def close(self): pass
+                return R()
+
+        self.assertEqual(fetch_pixiv_artist_illusts_batch("99902", ["1001", "1002"], session=FakeSession404())["status"], "artist_deleted")
+        self.assertEqual(fetch_pixiv_artist_illusts_batch("99902", ["1001", "1002"], session=FakeSessionLeft())["status"], "artist_deleted")
+
+        # 2. Verify end-to-end Deleted-Artist Fast-Skip (DB + live 404) & transient 429 retry
+        temp_dir = tempfile.mkdtemp()
+        temp_db = os.path.join(temp_dir, "fast_skip_test.db")
+        DatabaseSetup(temp_db)
+
+        a_db_del = os.path.join(temp_dir, "99901")   # Pre-marked [Deleted User] in DB -> 0 Pixiv calls!
+        a_live_404 = os.path.join(temp_dir, "99902") # Live 404 on batch -> 0 per-ID calls!
+        a_retry = os.path.join(temp_dir, "99903")    # Active artist with 1 R-18 hitting transient 429 once -> retried!
+        for d in (a_db_del, a_live_404, a_retry):
+            os.makedirs(d, exist_ok=True)
+
+        for fp in (
+            os.path.join(a_db_del, "50000001_p0 - a.png"),
+            os.path.join(a_db_del, "50000002_p0 - b.png"),
+            os.path.join(a_live_404, "60000001_p0 - c.png"),
+            os.path.join(a_live_404, "60000002_p0 - d.png"),
+        ):
+            Image.new("RGB", (32, 32), (80, 80, 80)).save(fp)
+
+        f_r18_retry = os.path.join(a_retry, "70000001_p0 - r18_retry.png")
+        Image.new("RGB", (32, 32), (80, 80, 80)).save(f_r18_retry)
+
+        conn = sqlite3.connect(temp_db)
+        cur = conn.cursor()
+        cur.execute("INSERT OR REPLACE INTO artists (artist_id, name) VALUES (?, ?)", ("99901", "[Deleted User]"))
+        conn.commit()
+        conn.close()
+
+        batch_called = []
+        single_called = []
+        retry_attempts = {"70000001": 0}
+
+        class MockDanEmpty:
+            def fetch_posts_by_pixiv_ids(self, ids, cancel_check=None, include_general=False):
+                return {iid: [] for iid in ids}
+            def resolve_cjk_character_names_batch(self, names, cancel_check=None, **kw):
+                return {n: None for n in names}
+            def resolve_cjk_copyright_names_batch(self, names, cancel_check=None):
+                return {n: None for n in names}
+            def resolve_character_slugs_batch(self, slugs, cancel_check=None):
+                return set()
+
+        def mock_batch(aid, ids, session=None):
+            batch_called.append(aid)
+            if aid == "99902":
+                return {"status": "artist_deleted", "works": {}}
+            return {"status": "ok", "works": {}}
+
+        def mock_single(iid, session=None):
+            single_called.append(iid)
+            if iid == "70000001":
+                retry_attempts[iid] += 1
+                if retry_attempts[iid] == 1:
+                    return {"status": "rate_limited", "http_status": 429, "illust_id": iid, "tags": []}
+                return {"status": "ok", "illust_id": iid, "x_restrict": 1, "tags": [{"tag": "R-18", "en": ""}, {"tag": "nude", "en": "nude"}]}
+            return {"status": "not_found", "illust_id": iid, "tags": []}
+
+        try:
+            worker = MasterCascadeTagWorker(
+                root_path=temp_dir,
+                db_file=temp_db,
+                use_gpu=False,
+                danbooru_client=MockDanEmpty(),
+                pixiv_fetcher=mock_single,
+                pixiv_batch_fetcher=mock_batch,
+                pixiv_delay_range=(0.0, 0.0),
+                run_ai_tier=False,
+                pixiv_batch_only=False,
+            )
+            # Bypass 30s sleep in unit test while keeping full AIMD rate-limit retry logic
+            worker._interruptible_sleep = lambda s, step=0.2: None
+            worker.run_cascade()
+
+            # 99901 ([Deleted User] in DB) must NEVER hit Pixiv batch or single!
+            self.assertNotIn("99901", batch_called)
+            # 99902 (live 404 on batch) must NEVER hit Pixiv single for 60000001/60000002!
+            self.assertIn("99902", batch_called)
+            self.assertNotIn("50000001", single_called)
+            self.assertNotIn("60000001", single_called)
+            self.assertNotIn("60000002", single_called)
+
+            # Verify 99902 persisted as deleted in danbooru_tag_cache
+            conn = sqlite3.connect(temp_db)
+            cached = DanbooruTagResolverWorker._load_cache_entries(conn.cursor(), ["pixiv_artist_deleted:99902"])
+            conn.close()
+            self.assertTrue(cached.get("pixiv_artist_deleted:99902", (False, 0))[0])
+
+            # Verify 70000001 recovered after transient 429 and got full R-18 tags!
+            self.assertEqual(retry_attempts["70000001"], 2)
+            t_r18 = get_file_tags(temp_db, f_r18_retry)
+            self.assertEqual(t_r18["rating"], "explicit")
+            self.assertIn("nude", [g[0] for g in t_r18["general"]])
+        finally:
+            import workers
+            workers.close_all_thread_local_conns()
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
 class TestMainWindowAIIntegration(unittest.TestCase):
     def test_main_window_has_ai_tagger(self):
         window = PixivManagerApp()

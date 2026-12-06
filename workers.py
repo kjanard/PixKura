@@ -11,6 +11,7 @@ import time
 import random
 import io
 import queue
+from collections import deque
 import zipfile
 import requests
 import concurrent.futures
@@ -3685,7 +3686,7 @@ class MasterCascadeTagWorker(QRunnable):
         danbooru_client=None,
         pixiv_fetcher=None,
         pixiv_batch_fetcher=None,
-        pixiv_delay_range=(1.1, 1.8),
+        pixiv_delay_range=(1.05, 1.45),
         run_ai_tier=True,
         wave_size=60,
         pixiv_batch_only=False,
@@ -4577,9 +4578,33 @@ class MasterCascadeTagWorker(QRunnable):
         counters = {
             "t1": 0, "t2": 0, "t3": 0,
             "errors": 0, "processed": 0,
-            "px_batch_hits": 0, "px_ratelimited": False,
+            "px_batch_hits": 0, "px_deleted_artist_skipped": 0,
+            "px_ratelimited": False,
         }
         now = time.time()
+
+        # Pre-load known deleted Pixiv artist IDs (from `artists` table + `danbooru_tag_cache`)
+        # so we NEVER waste per-ID Pixiv requests on accounts that have left Pixiv!
+        deleted_artist_ids = set()
+        try:
+            cursor_main.execute("SELECT artist_id FROM artists WHERE name = '[Deleted User]'")
+            for (daid,) in cursor_main.fetchall():
+                if daid and str(daid).isdigit():
+                    deleted_artist_ids.add(str(daid))
+        except Exception:
+            pass
+        try:
+            cursor_main.execute(
+                "SELECT cache_key, payload_json, updated_at FROM danbooru_tag_cache WHERE cache_key LIKE 'pixiv_artist_deleted:%'"
+            )
+            for ck, pj, ts in cursor_main.fetchall():
+                try:
+                    if json.loads(pj) and (now - float(ts or 0.0) < self.NEGATIVE_CACHE_TTL):
+                        deleted_artist_ids.add(ck.split(":", 1)[1])
+                except Exception:
+                    pass
+        except Exception:
+            pass
 
         def _advance_progress(fp_or_label):
             with self._stat_lock:
@@ -4726,7 +4751,8 @@ class MasterCascadeTagWorker(QRunnable):
                 f"คิว Pixiv รอเก็บตกทันที {len(cached_empty_missed):,} IDs || ไฟล์ไม่มีเลข Pixiv {len(non_pixiv_files):,} ไฟล์"
             )
 
-            pixiv_queue = queue.Queue(maxsize=400)
+            # Unbounded pixiv_queue ensures Lane 1 (Danbooru) NEVER stalls behind Lane 2 (Pixiv per-ID pacing)
+            pixiv_queue = queue.Queue()
             ai_queue = queue.Queue(maxsize=256)
 
             # -----------------------------------------------------------------
@@ -4782,7 +4808,7 @@ class MasterCascadeTagWorker(QRunnable):
                                 except queue.Empty: pass
 
             # -----------------------------------------------------------------
-            # LANE 2: PIXIV THREAD (48-ID Artist Batch First + Optional Per-ID)
+            # LANE 2: PIXIV THREAD (2-Stage: 48-ID Batch -> Polite Per-ID R-18 + 404 Fast-Skip + AIMD Adaptive Pacing)
             # -----------------------------------------------------------------
             def _pixiv_lane():
                 conn_p = get_thread_local_conn(self.db_file, timeout=30.0)
@@ -4791,15 +4817,52 @@ class MasterCascadeTagWorker(QRunnable):
                 last_px_ts = 0.0
                 px_req_cnt = 0
                 consecutive_429 = 0
+                pace_mult = 1.0
+                min_safe_mult = 0.90  # Ultra-Safe floor (~1.15s/req incl. breathers, ~50 req/min) to avoid Pixiv 429 overnight
+                clean_streak = 0
                 pending_ok = {}  # iid -> (payload, fps)
+                deferred_single_items = deque()  # (artist_id, iid, fps) queued for polite per-ID R-18 lookup
+
+                def _on_px_clean():
+                    nonlocal consecutive_429, clean_streak, pace_mult
+                    consecutive_429 = 0
+                    clean_streak += 1
+                    # Conservative AIMD speedup: only nudge -0.05x after every 40 clean requests, never below min_safe_mult
+                    if clean_streak >= 40:
+                        clean_streak = 0
+                        if pace_mult > min_safe_mult:
+                            pace_mult = max(min_safe_mult, round(pace_mult - 0.05, 3))
+
+                def _on_px_rate_limited(http_status, label):
+                    nonlocal consecutive_429, clean_streak, pace_mult, min_safe_mult
+                    consecutive_429 += 1
+                    clean_streak = 0
+                    # Lock a new higher safety floor so we NEVER speed back up into the 429 zone for this IP
+                    min_safe_mult = min(2.5, max(min_safe_mult, round(pace_mult * 1.25, 2)))
+                    pace_mult = min(3.0, max(round(pace_mult * 1.5, 2), min_safe_mult))
+                    wait_s = min(120.0, 30.0 * (2 ** (consecutive_429 - 1)))
+                    _safe_emit(
+                        self.signals.log,
+                        f"⚠️ [{label}] จำกัดความเร็ว (HTTP {http_status}) ครั้งที่ {consecutive_429}/3 — "
+                        f"พัก {int(wait_s)} วิ และลดสปีดอัตโนมัติ (×{pace_mult:.2f}) เพื่อกัน 429 ซ้ำ..."
+                    )
+                    if consecutive_429 >= 3:
+                        counters["px_ratelimited"] = True
+                        _safe_emit(
+                            self.signals.log,
+                            "🛑 [Lane 2 Pixiv] ติด 429 ติดต่อกัน 3 ครั้ง — หยุดสาย Pixiv ชั่วคราวอย่างปลอดภัย (Danbooru และงานที่แคชแล้วถูกบันทึกครบ)"
+                        )
+                        return False
+                    self._interruptible_sleep(wait_s)
+                    return True
 
                 def _polite_px_wait():
                     nonlocal last_px_ts, px_req_cnt
                     if last_px_ts > 0.0 and d_max > 0.0:
-                        if px_req_cnt > 0 and px_req_cnt % 25 == 0:
-                            gap = random.uniform(max(d_max, 4.5), max(d_max * 2.8, 8.0))
+                        if px_req_cnt > 0 and px_req_cnt % 30 == 0:
+                            gap = random.uniform(3.5, 5.5) * pace_mult
                         else:
-                            gap = random.uniform(d_min, d_max)
+                            gap = random.uniform(d_min, d_max) * pace_mult
                         elapsed_px = time.time() - last_px_ts
                         if elapsed_px < gap:
                             self._interruptible_sleep(gap - elapsed_px)
@@ -4851,8 +4914,9 @@ class MasterCascadeTagWorker(QRunnable):
                     if ai_fallback:
                         _put_safe(ai_queue, ai_fallback)
 
-                def _process_artist_group(artist_id, items_list):
-                    nonlocal last_px_ts, px_req_cnt, consecutive_429
+                def _sweep_artist_batch(artist_id, items_list):
+                    """Stage 2A: Sweeps cached entries + 48-ID artist batch; fast-skips 404 deleted artists straight to AI."""
+                    nonlocal last_px_ts, px_req_cnt
                     if not items_list or not self.running:
                         return
 
@@ -4878,7 +4942,16 @@ class MasterCascadeTagWorker(QRunnable):
                     if not uncached_items or not self.running or counters["px_ratelimited"]:
                         return
 
-                    # 2A. Try 48-ID Artist Batch Endpoint FIRST (1 anonymous request sweeps all SFW works!)
+                    # Fast-skip known deleted artists (0 Pixiv HTTP requests!) -> straight to AI + Filename/Wiki
+                    if artist_id and artist_id in deleted_artist_ids:
+                        skip_fps = [fp for _, fps in uncached_items for fp in fps]
+                        with self._stat_lock:
+                            counters["px_deleted_artist_skipped"] += len(skip_fps)
+                        if skip_fps:
+                            _put_safe(ai_queue, skip_fps)
+                        return
+
+                    # 2A. Try 48-ID Artist Batch Endpoint FIRST (1 anonymous request sweeps all SFW works & checks 404!)
                     remaining_after_batch = uncached_items
                     if artist_id and artist_id.isdigit() and (len(uncached_items) >= 2 or self.pixiv_batch_only):
                         self._wait_if_paused()
@@ -4890,17 +4963,32 @@ class MasterCascadeTagWorker(QRunnable):
                         b_res = fetch_batch_fn(artist_id, [iid for iid, _ in uncached_items], session=px_session)
                         last_px_ts = time.time()
                         px_req_cnt += 1
+                        b_status = b_res.get("status")
 
-                        if b_res.get("status") == "rate_limited":
-                            consecutive_429 += 1
-                            wait_s = min(120.0, 30.0 * (2 ** (consecutive_429 - 1)))
-                            _safe_emit(self.signals.log, f"⚠️ [Lane 2 Pixiv Batch] 429 ครั้งที่ {consecutive_429}/3 — พัก {int(wait_s)} วิ...")
-                            if consecutive_429 >= 3:
-                                counters["px_ratelimited"] = True
+                        if b_status == "rate_limited":
+                            _on_px_rate_limited(b_res.get("http_status", 429), "Lane 2 Pixiv Batch")
+                            if counters["px_ratelimited"]:
                                 return
-                            self._interruptible_sleep(wait_s)
+                        elif b_status == "artist_deleted":
+                            _on_px_clean()
+                            deleted_artist_ids.add(artist_id)
+                            to_save_del = {f"pixiv_artist_deleted:{artist_id}": True}
+                            for iid, _ in uncached_items:
+                                to_save_del[f"pixiv_meta:{iid}"] = {"status": "not_found"}
+                            with self._db_lock:
+                                DanbooruTagResolverWorker._save_cache_entries(conn_p, cur_p, to_save_del)
+                            skip_fps = [fp for _, fps in uncached_items for fp in fps]
+                            with self._stat_lock:
+                                counters["px_deleted_artist_skipped"] += len(skip_fps)
+                            _safe_emit(
+                                self.signals.log,
+                                f"⏭️ [Lane 2 Pixiv] ศิลปิน {artist_id} ลบบัญชีแล้ว (404) — ข้าม {len(uncached_items):,} IDs ส่งเข้า AI + ชื่อไฟล์ทันที"
+                            )
+                            if skip_fps:
+                                _put_safe(ai_queue, skip_fps)
+                            return
                         else:
-                            consecutive_429 = 0
+                            _on_px_clean()
                             works_map = b_res.get("works") or {}
                             if works_map:
                                 to_save = {}
@@ -4931,73 +5019,110 @@ class MasterCascadeTagWorker(QRunnable):
                             _put_safe(ai_queue, ai_batch_fps)
                         return
 
-                    # 2C. Full Mode: polite per-ID `/ajax/illust/{id}` for omitted R-18 / single-work items
+                    # 2C. Full Mode: defer remaining R-18 / single-work items so ALL 48-ID artist batches sweep first!
                     for iid, fps in remaining_after_batch:
-                        self._wait_if_paused()
-                        if not self.running or counters["px_ratelimited"]:
-                            break
-                        _polite_px_wait()
-                        if not self.running:
-                            break
-                        res_meta = fetch_single_fn(iid, session=px_session)
-                        last_px_ts = time.time()
-                        px_req_cnt += 1
-                        status = res_meta.get("status")
+                        deferred_single_items.append((artist_id, iid, fps))
 
-                        if status == "ok":
-                            consecutive_429 = 0
-                            with self._db_lock:
-                                DanbooruTagResolverWorker._save_cache_entries(conn_p, cur_p, {f"pixiv_meta:{iid}": res_meta})
-                            pending_ok[iid] = (res_meta, fps)
-                            if len(pending_ok) >= 12:
-                                _flush_pending_ok()
-                        elif status == "not_found":
-                            consecutive_429 = 0
-                            with self._db_lock:
-                                DanbooruTagResolverWorker._save_cache_entries(conn_p, cur_p, {f"pixiv_meta:{iid}": {"status": "not_found"}})
-                            _put_safe(ai_queue, fps)
-                        elif status == "rate_limited":
-                            consecutive_429 += 1
-                            wait_s = min(120.0, 30.0 * (2 ** (consecutive_429 - 1)))
-                            _safe_emit(
-                                self.signals.log,
-                                f"⚠️ [Lane 2 Pixiv] จำกัดความเร็ว (HTTP {res_meta.get('http_status', 429)}) ครั้งที่ {consecutive_429}/3 — พักรอ {int(wait_s)} วิ..."
-                            )
-                            if consecutive_429 >= 3:
-                                counters["px_ratelimited"] = True
-                                _safe_emit(
-                                    self.signals.log,
-                                    "🛑 [Lane 2 Pixiv] ติด 429 ติดต่อกัน 3 ครั้ง — หยุดสาย Pixiv ชั่วคราวอย่างปลอดภัย (Danbooru และงานที่แคชแล้วถูกบันทึกครบ)"
-                                )
-                                break
-                            self._interruptible_sleep(wait_s)
-                        else:
-                            with self._stat_lock:
-                                counters["errors"] += 1
-                            _put_safe(ai_queue, fps)
+                def _fetch_single_item(artist_id, iid, fps):
+                    """Stage 2C: Polite per-ID `/ajax/illust/{id}` for deferred R-18 / single-work items."""
+                    nonlocal last_px_ts, px_req_cnt
+                    if artist_id and artist_id in deleted_artist_ids:
+                        with self._stat_lock:
+                            counters["px_deleted_artist_skipped"] += len(fps)
+                        _put_safe(ai_queue, fps)
+                        return
+                    self._wait_if_paused()
+                    if not self.running or counters["px_ratelimited"]:
+                        return
+                    _polite_px_wait()
+                    if not self.running:
+                        return
+                    res_meta = fetch_single_fn(iid, session=px_session)
+                    last_px_ts = time.time()
+                    px_req_cnt += 1
+                    status = res_meta.get("status")
+
+                    if status == "ok":
+                        _on_px_clean()
+                        with self._db_lock:
+                            DanbooruTagResolverWorker._save_cache_entries(conn_p, cur_p, {f"pixiv_meta:{iid}": res_meta})
+                        pending_ok[iid] = (res_meta, fps)
+                        if len(pending_ok) >= 12:
+                            _flush_pending_ok()
+                    elif status == "not_found":
+                        _on_px_clean()
+                        with self._db_lock:
+                            DanbooruTagResolverWorker._save_cache_entries(conn_p, cur_p, {f"pixiv_meta:{iid}": {"status": "not_found"}})
+                        _put_safe(ai_queue, fps)
+                    elif status == "rate_limited":
+                        keep_going = _on_px_rate_limited(res_meta.get("http_status", 429), "Lane 2 Pixiv")
+                        if keep_going and self.running:
+                            # Re-queue so this R-18 item is retried cleanly after cooldown
+                            deferred_single_items.append((artist_id, iid, fps))
+                    else:
+                        with self._stat_lock:
+                            counters["errors"] += 1
+                        _put_safe(ai_queue, fps)
 
                 try:
-                    # 1. Start immediately with already-cached Danbooru misses (t=0!)
+                    # Send non-Pixiv files to GPU AI immediately so Lane 3 starts working at t=0
+                    if non_pixiv_files and self.running:
+                        _put_safe(ai_queue, non_pixiv_files)
+
+                    # 1. Sweep all already-cached Danbooru misses via fast 48-ID artist batches first (t=0!)
                     for aid, items_list in pre_cached_pixiv_groups:
                         if not self.running or counters["px_ratelimited"]:
                             break
-                        _process_artist_group(aid, items_list)
+                        _sweep_artist_batch(aid, items_list)
 
-                    # 2. Drain live misses streamed from Lane 1 (Danbooru)
-                    while self.running:
+                    # 2. Priority drain live misses from Lane 1 (Danbooru):
+                    #    Always prioritize 48-ID artist batches from pixiv_queue; if pixiv_queue is
+                    #    momentarily empty, opportunistically work on deferred R-18 per-ID items!
+                    danbooru_done = False
+                    while self.running and not danbooru_done:
+                        item = None
                         try:
-                            item = pixiv_queue.get(timeout=0.2)
+                            item = pixiv_queue.get_nowait()
                         except queue.Empty:
-                            continue
+                            if deferred_single_items and not counters["px_ratelimited"]:
+                                d_aid, d_iid, d_fps = deferred_single_items.popleft()
+                                _fetch_single_item(d_aid, d_iid, d_fps)
+                                continue
+                            try:
+                                item = pixiv_queue.get(timeout=0.2)
+                            except queue.Empty:
+                                continue
                         if item is None:
+                            danbooru_done = True
                             break
                         if not counters["px_ratelimited"]:
                             aid, items_list = item
-                            _process_artist_group(aid, items_list)
+                            _sweep_artist_batch(aid, items_list)
 
                     _flush_pending_ok()
-                    if non_pixiv_files and self.running:
-                        _put_safe(ai_queue, non_pixiv_files)
+
+                    # 3. Drain all remaining deferred R-18 / single-work items politely via /ajax/illust/{id}
+                    if deferred_single_items and self.running and not counters["px_ratelimited"]:
+                        total_def = len(deferred_single_items)
+                        _safe_emit(
+                            self.signals.log,
+                            f"🔄 [Lane 2 Pixiv] กวาดชุดเหมา 48 ID ครบทุกศิลปินแล้ว — เริ่มเก็บตกงาน R-18 / รายชิ้นจาก Pixiv อีก {total_def:,} IDs (ไม่ใช้ Cookie | Adaptive ×{pace_mult:.2f})..."
+                        )
+                        done_def = 0
+                        while deferred_single_items and self.running and not counters["px_ratelimited"]:
+                            d_aid, d_iid, d_fps = deferred_single_items.popleft()
+                            _fetch_single_item(d_aid, d_iid, d_fps)
+                            done_def += 1
+                            if done_def % 50 == 0:
+                                _flush_pending_ok()
+                                with self._stat_lock:
+                                    t1, t2, t3, proc = counters["t1"], counters["t2"], counters["t3"], counters["processed"]
+                                _safe_emit(
+                                    self.signals.log,
+                                    f"🔍 [Lane 2 Pixiv R-18] เก็บตกแล้ว {done_def:,}/{total_def:,} IDs (×{pace_mult:.2f}) | Danbooru: {t1:,} | Pixiv: {t2:,} | AI: {t3:,} ({min(proc, total_target_files):,}/{total_target_files:,})"
+                                )
+
+                    _flush_pending_ok()
                 finally:
                     try:
                         px_session.close()
