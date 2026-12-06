@@ -22,6 +22,11 @@
 
 ## Screenshots
 
+### Main Library Vault (Artist Folder Grid, Boolean Search & SFW Safety Filter)
+<p align="center">
+  <img src="docs/screenshots/main_gallery.png" alt="PixKura Main Library Vault" width="880">
+</p>
+
 ### AI & Booru Tag Scanner (3-Tier Parallel Cascade & Speed Duo 2-in-1)
 <p align="center">
   <img src="docs/screenshots/ai_tag_scanner.png" alt="PixKura AI & Booru Tag Scanner" width="820">
