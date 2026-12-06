@@ -22,10 +22,15 @@
 
 ## Screenshots
 
-### Main Library Vault (Artist Folder Grid, Boolean Search & SFW Safety Filter)
+### Main Library Vault (Artist Folder Grid — 17,000+ Folders)
 <p align="center">
   <img src="docs/screenshots/main_gallery.png" alt="PixKura Main Library Vault" width="880">
 </p>
+
+### All Files View (277,000+ Artworks & Full Filters) & All Animate View (GIF / MP4 Ugoira)
+| All Files View (`Safety` / `Size` / `Date` / `Character`) | All Animate View (`GIF` & `▶` MP4 Ugoira Badges) |
+| :---: | :---: |
+| <img src="docs/screenshots/all_files_view.png" alt="PixKura All Files View" width="430"> | <img src="docs/screenshots/animate_view.png" alt="PixKura All Animate View" width="430"> |
 
 ### AI & Booru Tag Scanner (3-Tier Parallel Cascade & Speed Duo 2-in-1)
 <p align="center">
