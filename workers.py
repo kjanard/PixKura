@@ -2676,8 +2676,9 @@ def load_local_danbooru_vocab(models_dir=AI_MODELS_DIR) -> dict:
         except Exception as e:
             logging.debug(f"Could not read local CSV vocab {csv_path}: {e}")
 
-    # Build 0ms offline single-word & series-scoped Latin character lookup indices
+    # Build 0ms offline single-word, multi-word-base & series-scoped Latin character lookup indices
     base_to_char_tags = {}
+    multiword_base_to_char_tags = {}
     first_token_to_char_tags = {}
     multiword_char_tokens = set()
     for c in chars:
@@ -2685,6 +2686,7 @@ def load_local_danbooru_vocab(models_dir=AI_MODELS_DIR) -> dict:
         if len(base) >= 4 and base.isalpha():
             base_to_char_tags.setdefault(base, []).append(c)
         elif "_" in base:
+            multiword_base_to_char_tags.setdefault(base, []).append(c)
             parts = base.split("_")
             tok0 = parts[0]
             if len(tok0) >= 5 and tok0.isalpha():
@@ -2735,6 +2737,7 @@ def load_local_danbooru_vocab(models_dir=AI_MODELS_DIR) -> dict:
         "general": general,
         "ips": ips_map,
         "base_to_char_tags": base_to_char_tags,
+        "multiword_base_to_char_tags": multiword_base_to_char_tags,
         "first_token_to_char_tags": first_token_to_char_tags,
         "single_unambig_chars": single_unambig_chars,
         "series_phrase_to_tag": series_phrase_to_tag,
@@ -2742,6 +2745,49 @@ def load_local_danbooru_vocab(models_dir=AI_MODELS_DIR) -> dict:
     with _LOCAL_VOCAB_LOCK:
         _LOCAL_VOCAB_CACHE[key] = vocab
     return vocab
+
+
+def resolve_multiword_latin_group_offline(grp, series_hints, vocab):
+    """
+    0ms offline resolution of a multi-word Latin candidate group (e.g. ['hu_tao', 'tao_hu'])
+    against local 63k Danbooru vocab, including tags with franchise qualifiers
+    (e.g. 'hu_tao' -> 'hu_tao_(genshin_impact)', 'silver_wolf' -> 'silver_wolf_(honkai:_star_rail)').
+    Returns canonical character tag or None.
+    """
+    if not grp or not vocab:
+        return None
+    local_chars = vocab.get("characters") or ()
+    mw_map = vocab.get("multiword_base_to_char_tags") or {}
+    ips_map = vocab.get("ips") or {}
+    hints = [str(h).strip().lower() for h in (series_hints or ()) if str(h).strip()]
+
+    # 1. Exact tag match first
+    exact_hits = [s for s in grp if s in local_chars]
+    if exact_hits:
+        return collapse_same_character_tags(exact_hits)
+
+    # 2. Multi-word base match with franchise suffix (e.g. 'hu_tao' -> 'hu_tao_(genshin_impact)')
+    cand_tags = []
+    for s in grp:
+        for t in mw_map.get(s, ()):
+            if t not in cand_tags:
+                cand_tags.append(t)
+    if not cand_tags:
+        return None
+
+    if hints and len(cand_tags) > 1:
+        scoped = []
+        for t in cand_tags:
+            t_ips = ips_map.get(t, ())
+            if any(
+                (h in t) or (h.replace(":", "") in t) or any((h in ip or h.replace(":", "") in ip) for ip in t_ips)
+                for h in hints
+            ):
+                scoped.append(t)
+        if scoped:
+            cand_tags = scoped
+
+    return collapse_same_character_tags(cand_tags)
 
 
 def resolve_single_and_series_latin_offline(single_words, series_hints, vocab) -> list:
@@ -3198,6 +3244,8 @@ class DanbooruTagResolverWorker(QRunnable):
                     ):
                         file_candidates[fp] = cand
                         for grp in cand["latin_groups"]:
+                            if resolve_multiword_latin_group_offline(grp, cand.get("series_hints"), local_vocab):
+                                continue
                             for s in grp:
                                 if s not in seen_slugs:
                                     seen_slugs.add(s)
@@ -3391,6 +3439,12 @@ class DanbooruTagResolverWorker(QRunnable):
                         found_chars = []
                         seen_fc = set()
                         for grp in cand["latin_groups"]:
+                            off_mw = resolve_multiword_latin_group_offline(grp, cand.get("series_hints"), local_vocab)
+                            if off_mw:
+                                if off_mw not in seen_fc:
+                                    seen_fc.add(off_mw)
+                                    found_chars.append(off_mw)
+                                continue
                             valid_in_grp = [s for s in grp if slug_valid.get(s)]
                             collapsed = collapse_same_character_tags(valid_in_grp)
                             if collapsed and collapsed not in seen_fc:
@@ -3784,8 +3838,19 @@ class MasterCascadeTagWorker(QRunnable):
 
         found_chars = []
         if has_char_cands:
-            # Resolve Latin slugs (Local 63k Danbooru vocab -> RAM -> SQLite -> Danbooru)
-            all_slugs = list(dict.fromkeys(s for grp in latin_groups for s in grp))
+            # Resolve Latin slugs (Local 63k Danbooru vocab incl. multiword _(series) -> RAM -> SQLite -> Danbooru)
+            offline_mw_hits = {}
+            all_slugs = []
+            seen_mw_s = set()
+            for grp in latin_groups:
+                off_mw = resolve_multiword_latin_group_offline(grp, active_series_hints, local_vocab)
+                if off_mw:
+                    offline_mw_hits[tuple(grp)] = off_mw
+                    continue
+                for s in grp:
+                    if s not in seen_mw_s:
+                        seen_mw_s.add(s)
+                        all_slugs.append(s)
             slugs_missing_ram = []
             for s in all_slugs:
                 if s in self._mem_slug:
@@ -3915,6 +3980,12 @@ class MasterCascadeTagWorker(QRunnable):
 
             seen_fc = set()
             for grp in latin_groups:
+                off_mw = offline_mw_hits.get(tuple(grp))
+                if off_mw:
+                    if off_mw not in seen_fc:
+                        seen_fc.add(off_mw)
+                        found_chars.append(off_mw)
+                    continue
                 collapsed = collapse_same_character_tags([s for s in grp if self._mem_slug.get(s)])
                 if collapsed and collapsed not in seen_fc:
                     seen_fc.add(collapsed)

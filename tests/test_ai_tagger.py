@@ -1660,6 +1660,71 @@ class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
             workers.close_all_thread_local_conns()
             shutil.rmtree(temp_dir, ignore_errors=True)
 
+    def test_09_multilingual_korean_chinese_accent_folding(self):
+        from danbooru_api import extract_character_candidates_from_title, extract_series_hints_from_title
+        from workers import load_local_danbooru_vocab, resolve_multiword_latin_group_offline
+
+        # 1. Korean series & character extraction (1-syllable surnames, spaced full name, joined + underscored, particle strip)
+        c_kr_full = extract_character_candidates_from_title("나나쿠사 나즈나")
+        self.assertIn("나나쿠사나즈나", c_kr_full["cjk_names"])
+        self.assertIn("나나쿠사_나즈나", c_kr_full["cjk_names"])
+
+        c_kr_1syl = extract_character_candidates_from_title("한 주리")
+        self.assertIn("한주리", c_kr_1syl["cjk_names"])
+        c_kr_ju = extract_character_candidates_from_title("주 래피드")
+        self.assertIn("주래피드", c_kr_ju["cjk_names"])
+        # Non-surname 1-syllable word + stopword must NOT false-match
+        c_kr_nonsur = extract_character_candidates_from_title("그 만화")
+        self.assertEqual(c_kr_nonsur["cjk_names"], [])
+
+        c_kr_cp = extract_character_candidates_from_title("사펑_엣지러너 레베카")
+        self.assertIn("cyberpunk_edgerunners", c_kr_cp["series_hints"])
+        self.assertIn("레베카", c_kr_cp["short_cjk_hints"])
+        self.assertIn("레베카", c_kr_cp["katakana_names"])
+
+        c_kr_ba = extract_character_candidates_from_title("블루아카 호시노의 꿈속 짧 만화")
+        self.assertIn("blue_archive", c_kr_ba["series_hints"])
+        self.assertIn("호시노", c_kr_ba["short_cjk_hints"])
+        self.assertNotIn("만화", c_kr_ba["short_cjk_hints"])
+
+        c_kr_juri = extract_character_candidates_from_title("【R18ver】ハン・ジュリ-Han Juri-한주리")
+        self.assertIn("한주리", c_kr_juri["katakana_names"])
+        self.assertIn(["han_juri", "juri_han"], c_kr_juri["latin_groups"])
+
+        c_kr_noise = extract_character_candidates_from_title("낙서 무제 자캐")
+        self.assertEqual(c_kr_noise["cjk_names"], [])
+        self.assertEqual(c_kr_noise["katakana_names"], [])
+        self.assertTrue(c_kr_noise["is_original"])
+
+        # 2. Chinese (Simplified & Traditional) series aliases, middle dot · (U+00B7), & OC detection
+        self.assertIn("honkai_impact_3rd", extract_series_hints_from_title("崩坏三女武神：帕朵菲莉丝"))
+        self.assertIn("blue_archive", extract_series_hints_from_title("蔚蓝档案 爱丽丝"))
+        self.assertIn("honkai:_star_rail", extract_series_hints_from_title("崩坏星穹铁道 银狼"))
+        self.assertIn("chainsaw_man", extract_series_hints_from_title("電鋸人 三鷹アサ"))
+        self.assertIn("米卡莎·阿克曼", extract_character_candidates_from_title("米卡莎·阿克曼")["cjk_names"])
+        self.assertTrue(extract_character_candidates_from_title("原创少女")["is_original"])
+
+        # 3. Extended Latin accent folding without breaking Japanese dakuten or ×
+        c_vl = extract_character_candidates_from_title("Vladilena Milizé")
+        self.assertIn(["vladilena_milize", "milize_vladilena"], c_vl["latin_groups"])
+        c_pk = extract_character_candidates_from_title("Pokémon Scarlet")
+        self.assertIn("pokemon", c_pk["series_hints"])
+        c_jp = extract_character_candidates_from_title("火宮木乃香×競泳水着")
+        self.assertIn("火宮木乃香", c_jp["cjk_names"])
+
+        # 4. Offline 0ms multi-word character base resolution with _(series) suffix (e.g. Hu Tao -> hu_tao_(genshin_impact))
+        vocab = load_local_danbooru_vocab()
+        if "hu_tao_(genshin_impact)" in vocab["characters"]:
+            self.assertEqual(
+                resolve_multiword_latin_group_offline(["hu_tao", "tao_hu"], [], vocab),
+                "hu_tao_(genshin_impact)"
+            )
+        if "silver_wolf_(honkai:_star_rail)" in vocab["characters"]:
+            self.assertEqual(
+                resolve_multiword_latin_group_offline(["silver_wolf", "wolf_silver"], [], vocab),
+                "silver_wolf_(honkai:_star_rail)"
+            )
+
 class TestMainWindowAIIntegration(unittest.TestCase):
     def test_main_window_has_ai_tagger(self):
         window = PixivManagerApp()

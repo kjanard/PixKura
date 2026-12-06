@@ -4,6 +4,7 @@ import json
 import time
 import logging
 import threading
+import unicodedata
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Set
 from collections import Counter
@@ -18,7 +19,7 @@ _PIXIV_FILENAME_RE = re.compile(r'^(\d{5,12})(?:_p(\d+)|(_ugoira[^\s-]*))?(?:\s*
 _SPLIT_DELIM_RE = re.compile(r'(?:\s+_\s+|[,/|;~～()\[\]{}【】「」『』〈〉《》+＋&×!！?？:：]+)')
 _LATIN_PHRASE_RE = re.compile(r"[A-Za-z][A-Za-z'\-]*(?:\s+[A-Za-z][A-Za-z'\-]*)+")
 _LATIN_SINGLE_RE = re.compile(r"\b[A-Za-z]{4,24}\b")
-_CJK_RUN_RE = re.compile(r'[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF・＝ー]+')
+_CJK_RUN_RE = re.compile(r'[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF・·＝ー]+')
 _CJK_SPACED_NAME_RE = re.compile(r'(?<![\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF])([\u4E00-\u9FFF]{1,3})[\s　]+([\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF]{1,4})(?![\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF])')
 _CJK_HONORIFIC_SUFFIX_RE = re.compile(r'(?:ちゃん|さん|くん|様|さま|殿|先生|先輩)+$')
 _KANJI_PREFIX_KANA_RE = re.compile(
@@ -40,7 +41,17 @@ _NOISE_BRACKET_RE = re.compile(
 )
 _NOISE_PREFIX_RE = re.compile(r'^(?:[0-9a-f]{24,64}(?:_p\d+)?\s*-\s*|\d{8}[\s_]+|#\s*\d+\s*)', re.IGNORECASE)
 _NOISE_SYMBOL_RE = re.compile(r'[🔞♫♪♡★☆♥◆◇※#]+')
-_OC_MARKER_RE = re.compile(r'(?:(?<![a-z0-9])(?:oc|original)(?![a-z0-9])|オリジナル)', re.IGNORECASE)
+_OC_MARKER_RE = re.compile(r'(?:(?<![a-z0-9])(?:oc|original)(?![a-z0-9])|オリジナル|原创|原創|오리지널|자캐)', re.IGNORECASE)
+_KR_RUN_RE = re.compile(r'[\uAC00-\uD7AF]+')
+_KR_SPACED_FULL_RE = re.compile(r'(?<![\uAC00-\uD7AF])([\uAC00-\uD7AF]{1,5})[\s_]+([\uAC00-\uD7AF]{2,5})(?![\uAC00-\uD7AF])')
+_KR_PARTICLE_SUFFIX_RE = re.compile(r'(?:의|은|는|이|가|을|를|와|과|도|만|님|짱|씨|군|양)$')
+_KR_COMMON_SURNAMES = {
+    "김", "이", "박", "최", "정", "강", "조", "윤", "장", "임",
+    "한", "오", "서", "신", "권", "황", "안", "송", "유", "홍",
+    "전", "고", "문", "양", "손", "배", "백", "허", "남", "심",
+    "노", "하", "곽", "성", "차", "주", "우", "구", "민", "진",
+    "엄", "채", "원", "천", "방", "공", "현", "함", "변", "염",
+}
 
 LATIN_STOPWORDS = {
     "the", "and", "for", "with", "from", "into", "onto", "over", "under", "without",
@@ -111,7 +122,20 @@ KATAKANA_BLOCKLIST = {
     "ダンサー", "シリーズ", "コレクション", "バージョン", "デジタル", "ファンタジー"
 }
 
+KOREAN_STOPWORDS = {
+    "낙서", "무제", "팬아트", "만화", "그림", "그린거", "그린것", "오리지널", "자캐",
+    "커미션", "리퀘스트", "리퀘", "스케치", "연습", "완성", "수정", "차분", "버전",
+    "빨강", "파랑", "노랑", "검정", "하양", "고양이", "강아지", "소녀", "여자", "남자",
+    "선생", "선생님", "학생", "메이드", "바니걸", "수영복", "교복", "짧은", "꿈속",
+    "기념", "복귀", "간만에", "너무", "귀여어", "귀여워", "사랑", "행복", "생일", "축하",
+    "할로윈", "크리스마스", "발렌타인", "여름", "겨울", "봄", "가을", "일러스트", "표지",
+    "모음", "습작", "채색", "선화", "러프", "배경", "얼굴", "전신", "반신", "포즈",
+    "그냥", "오늘", "어제", "내일", "요즘", "근황", "일기", "테스트", "샘플", "프리뷰",
+    "스카이", "안아죠요", "복귀기념", "넷플에", "언제나와", "학년"
+}
+
 TITLE_SERIES_ALIASES = {
+    # Japanese / English
     "原神": "genshin_impact",
     "genshin": "genshin_impact",
     "genshin impact": "genshin_impact",
@@ -131,6 +155,7 @@ TITLE_SERIES_ALIASES = {
     "touhou": "touhou",
     "ウマ娘": "umamusume",
     "umamusume": "umamusume",
+    "崩壊3rd": "honkai_impact_3rd",
     "崩壊スターレイル": "honkai:_star_rail",
     "スターレイル": "honkai:_star_rail",
     "スタレ": "honkai:_star_rail",
@@ -170,6 +195,81 @@ TITLE_SERIES_ALIASES = {
     "リゼロ": "re:zero_kara_hajimeru_isekai_seikatsu",
     "チェンソーマン": "chainsaw_man",
     "葬送のフリーレン": "sousou_no_frieren",
+    "鬼滅の刃": "kimetsu_no_yaiba",
+    "呪術廻戦": "jujutsu_kaisen",
+    "ぼっち・ざ・ろっく": "bocchi_the_rock!",
+    # Chinese (Simplified & Traditional)
+    "崩坏三": "honkai_impact_3rd",
+    "崩坏3": "honkai_impact_3rd",
+    "崩壞3": "honkai_impact_3rd",
+    "崩坏星穹铁道": "honkai:_star_rail",
+    "崩壞星穹鐵道": "honkai:_star_rail",
+    "星穹铁道": "honkai:_star_rail",
+    "星穹鐵道": "honkai:_star_rail",
+    "碧蓝档案": "blue_archive",
+    "蔚蓝档案": "blue_archive",
+    "碧藍檔案": "blue_archive",
+    "蔚藍檔案": "blue_archive",
+    "碧蓝航线": "azur_lane",
+    "碧藍航線": "azur_lane",
+    "绝区零": "zenless_zone_zero",
+    "絕區零": "zenless_zone_zero",
+    "胜利女神": "goddess_of_victory:_nikke",
+    "勝利女神": "goddess_of_victory:_nikke",
+    "鸣潮": "wuthering_waves",
+    "电锯人": "chainsaw_man",
+    "電鋸人": "chainsaw_man",
+    "少女前线": "girls'_frontline",
+    "公主连结": "princess_connect!",
+    "公主連結": "princess_connect!",
+    "赛马娘": "umamusume",
+    "賽馬娘": "umamusume",
+    "鬼灭之刃": "kimetsu_no_yaiba",
+    "鬼滅之刃": "kimetsu_no_yaiba",
+    "咒术回战": "jujutsu_kaisen",
+    "咒術迴戰": "jujutsu_kaisen",
+    "孤独摇滚": "bocchi_the_rock!",
+    "孤獨搖滾": "bocchi_the_rock!",
+    "葬送的芙莉莲": "sousou_no_frieren",
+    "葬送的芙莉蓮": "sousou_no_frieren",
+    "间谍过家家": "spy_x_family",
+    "間諜家家酒": "spy_x_family",
+    "舰队collection": "kantai_collection",
+    "艦隊收藏": "kantai_collection",
+    "东方project": "touhou",
+    "命运冠位指定": "fate/grand_order",
+    "宝可梦": "pokemon",
+    "寶可夢": "pokemon",
+    # Korean (Hangul)
+    "블루아카": "blue_archive",
+    "블루 아카이브": "blue_archive",
+    "블루아카이브": "blue_archive",
+    "원신": "genshin_impact",
+    "명일방주": "arknights",
+    "니케": "goddess_of_victory:_nikke",
+    "승리의 여신": "goddess_of_victory:_nikke",
+    "붕괴3rd": "honkai_impact_3rd",
+    "붕괴3": "honkai_impact_3rd",
+    "스타레일": "honkai:_star_rail",
+    "붕괴 스타레일": "honkai:_star_rail",
+    "젠레스": "zenless_zone_zero",
+    "젠레스 존 제로": "zenless_zone_zero",
+    "사펑": "cyberpunk_edgerunners",
+    "엣지러너": "cyberpunk_edgerunners",
+    "사이버펑크 엣지러너": "cyberpunk_edgerunners",
+    "림버스": "limbus_company",
+    "림버스 컴퍼니": "limbus_company",
+    "우마무스메": "umamusume",
+    "체인소맨": "chainsaw_man",
+    "동방프로젝트": "touhou",
+    "페그오": "fate/grand_order",
+    "벽람항로": "azur_lane",
+    "소녀전선": "girls'_frontline",
+    "명조": "wuthering_waves",
+    "포켓몬": "pokemon",
+    "홀로라이브": "hololive",
+    "프리코네": "princess_connect!",
+    "대마인": "taimanin_(series)",
 }
 
 _DANBOORU_RATING_MAP = {
@@ -384,11 +484,28 @@ def parse_pixiv_filename_info(filename: str) -> Dict[str, Any]:
     }
 
 
+def _fold_latin_accents(text: str) -> str:
+    """Folds accented Latin letters (é->e, ā->a, ñ->n) without touching Japanese kana, Kanji, Hangul, or ×."""
+    if not text:
+        return ""
+    out = []
+    for ch in text:
+        cp = ord(ch)
+        if ((0x00C0 <= cp <= 0x024F) or (0x1E00 <= cp <= 0x1EFF)) and cp not in (0x00D7, 0x00F7):
+            decomp = unicodedata.normalize("NFD", ch)
+            base = "".join(c for c in decomp if unicodedata.category(c) != "Mn")
+            out.append(base if base else ch)
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def _clean_title_noise(title: str) -> str:
-    """Strips common Pixiv meta brackets ([skeb], (Commission), (naked ver)), date prefixes, and emojis."""
+    """Strips common Pixiv meta brackets ([skeb], (Commission), (naked ver)), date/MD5 prefixes, emojis, and folds Latin accents."""
     s = str(title or "").strip()
     if not s:
         return ""
+    s = _fold_latin_accents(s)
     s = _NOISE_BRACKET_RE.sub(" ", s)
     s = _NOISE_SYMBOL_RE.sub(" ", s)
     s = _NOISE_PREFIX_RE.sub("", s.strip())
@@ -401,23 +518,24 @@ def extract_series_hints_from_title(
 ) -> List[str]:
     """
     Extracts known canonical Danbooru copyright/series tags mentioned in an artwork title:
-      1) Curated CJK / short-alias map (`TITLE_SERIES_ALIASES`: e.g. '原神', 'ブルアカ', 'FGO', 'NIKKE')
+      1) Curated JP / ZH / KO / EN alias map (`TITLE_SERIES_ALIASES`: e.g. '原神', 'ブルアカ', '碧蓝档案', '블루아카', 'FGO', 'NIKKE')
       2) Optional 0ms offline multi-word series map from local 5,364-series Danbooru vocab
          (`series_phrase_map`: e.g. 'Cyberpunk Edgerunners', 'Lycoris Recoil', 'Little Witch Academia')
     """
     cleaned = _clean_title_noise(title)
     if not cleaned:
         return []
+    cleaned_sp = cleaned.replace("_", " ")
     low = cleaned.lower()
     hints = []
     seen = set()
     for alias, series_tag in TITLE_SERIES_ALIASES.items():
         matched = False
         if alias.isascii():
-            if re.search(rf'(?<![a-z0-9\u3040-\u30FF\u4E00-\u9FFF]){re.escape(alias)}(?![a-z0-9\u3040-\u30FF\u4E00-\u9FFF])', low):
+            if re.search(rf'(?<![a-z0-9\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]){re.escape(alias)}(?![a-z0-9\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF])', low):
                 matched = True
         else:
-            if alias in cleaned:
+            if alias in cleaned or alias in cleaned_sp:
                 matched = True
         if matched and series_tag not in seen:
             seen.add(series_tag)
@@ -563,8 +681,8 @@ def extract_character_candidates_from_title(
 
         # 2. CJK runs (strict full names + particle-split sentence extraction + unique Katakana >= 4 + short hints)
         for m in _CJK_RUN_RE.finditer(seg):
-            raw = m.group(0).strip("・＝")
-            cleaned = _CJK_HONORIFIC_SUFFIX_RE.sub("", raw).strip("・＝")
+            raw = m.group(0).strip("・·＝")
+            cleaned = _CJK_HONORIFIC_SUFFIX_RE.sub("", raw).strip("・·＝")
             if not cleaned or cleaned in series_alias_keys:
                 continue
 
@@ -572,7 +690,7 @@ def extract_character_candidates_from_title(
             direct_ok = False
             if 3 <= len(cleaned) <= 14 and not any(b in cleaned for b in CJK_BLOCK_SUBSTRINGS):
                 is_valid_name = (
-                    (("・" in cleaned or "＝" in cleaned) and len(cleaned) >= 4)
+                    (("・" in cleaned or "·" in cleaned or "＝" in cleaned) and len(cleaned) >= 4)
                     or bool(_PURE_KANJI_RE.match(cleaned))
                     or bool(_KANJI_PREFIX_KANA_RE.match(cleaned))
                 )
@@ -588,11 +706,11 @@ def extract_character_candidates_from_title(
             # 2b. Extract full names hidden inside long Japanese sentences (e.g. '...見られる橘ありす')
             if not direct_ok and len(cleaned) >= 6:
                 for piece in _CJK_SENTENCE_SPLIT_RE.split(cleaned):
-                    p_clean = _CJK_HONORIFIC_SUFFIX_RE.sub("", piece.strip("・＝")).strip("・＝")
+                    p_clean = _CJK_HONORIFIC_SUFFIX_RE.sub("", piece.strip("・·＝")).strip("・·＝")
                     if not p_clean or p_clean in series_alias_keys or any(b in p_clean for b in CJK_BLOCK_SUBSTRINGS):
                         continue
                     if (
-                        (("・" in p_clean or "＝" in p_clean) and len(p_clean) >= 4)
+                        (("・" in p_clean or "·" in p_clean or "＝" in p_clean) and len(p_clean) >= 4)
                         or bool(_PURE_KANJI_4_6_RE.match(p_clean))
                         or bool(_KANJI_PREFIX_KANA_RE.match(p_clean))
                     ):
@@ -612,6 +730,59 @@ def extract_character_candidates_from_title(
                 if cleaned not in seen_short_cjk:
                     seen_short_cjk.add(cleaned)
                     short_cjk_hints.append(cleaned)
+
+        # 3. Korean (Hangul) character names:
+        #    3a. Spaced 2-word full names (e.g. '나나쿠사 나즈나' -> '나나쿠사_나즈나') -> `cjk_names`
+        #    3b. Standalone 3-6 syllable names (e.g. '한주리', '레베카', '호시노') -> `katakana_names` (min_post_count=50)
+        #        AND `short_cjk_hints` (for series-scoped disambiguation like '사펑_엣지러너 레베카')
+        #    3c. 2-syllable names (e.g. '파워', '덴지') -> `short_cjk_hints` ONLY (requires series context)
+        def _strip_kr_particle(tok: str) -> str:
+            if len(tok) >= 3:
+                stripped = _KR_PARTICLE_SUFFIX_RE.sub("", tok)
+                if len(stripped) >= 2:
+                    return stripped
+            return tok
+
+        kr_series_tokens = {
+            part for k in series_alias_keys if _KR_RUN_RE.search(k) for part in k.split()
+        }
+        for m_ksp in _KR_SPACED_FULL_RE.finditer(seg):
+            kp1 = _strip_kr_particle(m_ksp.group(1))
+            kp2 = _strip_kr_particle(m_ksp.group(2))
+            if len(kp1) == 1 and kp1 not in _KR_COMMON_SURNAMES:
+                continue
+            if (
+                kp1 in KOREAN_STOPWORDS or kp2 in KOREAN_STOPWORDS
+                or kp1 in kr_series_tokens or kp2 in kr_series_tokens
+                or f"{kp1} {kp2}" in series_alias_keys
+            ):
+                continue
+            # Danbooru Wiki stores Korean full names both joined ('한주리', '나나쿠사나즈나') and underscored ('나나쿠사_나즈나')
+            _add_cjk_name(f"{kp1}{kp2}")
+            if len(kp1) >= 2:
+                _add_cjk_name(f"{kp1}_{kp2}")
+
+        for m_kr in _KR_RUN_RE.finditer(seg):
+            kr_raw = m_kr.group(0)
+            kr_clean = _strip_kr_particle(kr_raw)
+            if (
+                not kr_clean
+                or kr_clean in KOREAN_STOPWORDS
+                or kr_clean in series_alias_keys
+                or kr_clean in kr_series_tokens
+            ):
+                continue
+            if 3 <= len(kr_clean) <= 6:
+                if kr_clean not in seen_kata:
+                    seen_kata.add(kr_clean)
+                    katakana_names.append(kr_clean)
+                if kr_clean not in seen_short_cjk:
+                    seen_short_cjk.add(kr_clean)
+                    short_cjk_hints.append(kr_clean)
+            elif len(kr_clean) == 2:
+                if kr_clean not in seen_short_cjk:
+                    seen_short_cjk.add(kr_clean)
+                    short_cjk_hints.append(kr_clean)
 
     return {
         "latin_groups": latin_groups,
