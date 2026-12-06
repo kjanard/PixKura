@@ -1,4 +1,8 @@
 import os
+import re
+import csv
+import json
+import ast
 import shutil
 import tempfile
 import sqlite3
@@ -26,7 +30,7 @@ from pixivpy3 import AppPixivAPI
 
 from config import (
     DB_FILE, ALL_MEDIA_EXT, EXT_IMG, EXT_GIF, EXT_VID, EXT_ZIP,
-    DEFAULT_CHARACTER_THRESHOLD, DEFAULT_GENERAL_THRESHOLD,
+    AI_MODELS_DIR, DEFAULT_CHARACTER_THRESHOLD, DEFAULT_GENERAL_THRESHOLD,
     MAX_UGOIRA_FRAME_BYTES, MAX_UGOIRA_TOTAL_BYTES, MAX_UGOIRA_FRAMES,
     load_app_config
 )
@@ -34,7 +38,15 @@ from utils import (
     load_media_thumbnail, make_thumbnail_rgb, overlay_avatar_on_grid,
     detect_drive_media_type, compute_dhash, hamming_distance_hex
 )
-from danbooru_api import DanbooruClient
+from danbooru_api import (
+    DanbooruClient, parse_pixiv_filename_info,
+    extract_character_candidates_from_title, collapse_same_character_tags,
+    normalize_pixiv_tag_to_general, fetch_pixiv_public_illust_tags,
+    fetch_pixiv_artist_illusts_batch, LATIN_STOPWORDS,
+    COMMON_AMBIGUOUS_SINGLE_NAMES, SERIES_PHRASE_STOPWORDS,
+    SERIES_PHRASE_BLOCKLIST
+)
+from database import invalidate_tag_stats_cache
 
 import threading
 _thread_local = threading.local()
@@ -2117,7 +2129,9 @@ class AiTaggingWorker(QRunnable):
                  rescan_existing=False,
                  rescan_unknown_chars=False,
                  batch_size=50, throttle=0.0,
-                 inference_batch=16):
+                 inference_batch=16,
+                 threshold_mode=None,
+                 use_danbooru_fallback=False):
         super().__init__()
         self.root_path = root_path
         self.db_file = db_file
@@ -2127,6 +2141,8 @@ class AiTaggingWorker(QRunnable):
         self.storage_mode = storage_mode.lower() if storage_mode else "auto"
         self.char_threshold = char_threshold
         self.gen_threshold = gen_threshold
+        self.threshold_mode = threshold_mode
+        self.use_danbooru_fallback = bool(use_danbooru_fallback)
         self.rescan_existing = rescan_existing
         self.rescan_unknown_chars = rescan_unknown_chars
         self.batch_size = batch_size
@@ -2134,9 +2150,12 @@ class AiTaggingWorker(QRunnable):
         self.inference_batch = max(1, int(inference_batch or 16))
         self.signals = AiTagWorkerSignals()
         self.running = True
+        self._user_stopped = False
         self.is_paused = False
         self._pause_cond = threading.Condition()
         self.tagger = None
+        self._active_fallback_worker = None
+        self._emit_finished = True
 
     def _cleanup_tagger(self):
         if getattr(self, 'tagger', None) is not None:
@@ -2150,18 +2169,25 @@ class AiTaggingWorker(QRunnable):
         with self._pause_cond:
             self.is_paused = True
             _safe_emit(self.signals.paused, True)
+        if self._active_fallback_worker is not None:
+            self._active_fallback_worker.pause()
 
     def resume(self):
         with self._pause_cond:
             self.is_paused = False
             self._pause_cond.notify_all()
             _safe_emit(self.signals.paused, False)
+        if self._active_fallback_worker is not None:
+            self._active_fallback_worker.resume()
 
     def stop(self):
+        self._user_stopped = True
         self.running = False
         with self._pause_cond:
             self.is_paused = False
             self._pause_cond.notify_all()
+        if self._active_fallback_worker is not None:
+            self._active_fallback_worker.stop()
 
     @pyqtSlot()
     def run(self):
@@ -2179,6 +2205,15 @@ class AiTaggingWorker(QRunnable):
             tagger.load_model()
             self.tagger = tagger
             _safe_emit(self.signals.log, f"✅ โหลดโมเดล {model_meta['short_name']} สำเร็จ (ทำงานบน: {tagger.active_provider} | {precision_label})")
+            if self.threshold_mode in ("recommended", "strict"):
+                mode_label = "แนะนำอัตโนมัติ (Recommended)" if self.threshold_mode == "recommended" else "เข้มงวดพิเศษ (Strict)"
+                if getattr(tagger, "is_heterogeneous", False):
+                    _safe_emit(self.signals.log, f"🎯 เกณฑ์ความมั่นใจ: {mode_label} [ปรับจูนแยกตามแต่ละโมเดลอัตโนมัติ]")
+                else:
+                    rec_c, rec_g = WD14Tagger.get_recommended_thresholds(self.model_key, mode=self.threshold_mode)
+                    _safe_emit(self.signals.log, f"🎯 เกณฑ์ความมั่นใจ: {mode_label} (Character ≥ {rec_c:.2f}, General ≥ {rec_g:.2f})")
+            else:
+                _safe_emit(self.signals.log, f"🎯 เกณฑ์ความมั่นใจ: กำหนดเอง (Custom ≥ {self.char_threshold:.2f})")
         except Exception as e:
             _safe_emit(self.signals.log, f"❌ โหลดโมเดลไม่สำเร็จ: {e}")
             _safe_emit(self.signals.finished, 0, 1, 0.0)
@@ -2278,9 +2313,21 @@ class AiTaggingWorker(QRunnable):
 
         total_files = len(target_files)
         if total_files == 0:
-            _safe_emit(self.signals.log, "✨ ไม่มีไฟล์ใหม่ที่ต้องสแกนแท็ก (ไฟล์ทั้งหมดมีแท็กครบแล้ว)")
-            _safe_emit(self.signals.finished, 0, 0, 0.0)
+            _safe_emit(self.signals.log, "✨ ไม่มีไฟล์ใหม่ที่ต้องสแกนแท็กด้วย AI (ไฟล์ทั้งหมดมีแท็กแล้ว)")
             self._cleanup_tagger()
+            if self.use_danbooru_fallback and not self._user_stopped:
+                _safe_emit(self.signals.log, "🌐 กำลังส่งต่อภาพ Unknown Character ให้ Danbooru Tag Resolver ตรวจสอบ...")
+                resolver = DanbooruTagResolverWorker(
+                    root_path=self.root_path,
+                    db_file=self.db_file,
+                    external_signals=self.signals
+                )
+                self._active_fallback_worker = resolver
+                resolved_cnt, err_cnt, elapsed_db = resolver.resolve()
+                self._active_fallback_worker = None
+                _safe_emit(self.signals.finished, resolved_cnt, err_cnt, elapsed_db)
+            elif self._emit_finished:
+                _safe_emit(self.signals.finished, 0, 0, 0.0)
             return
 
         # Storage profile determination & Auto-detect
@@ -2304,14 +2351,17 @@ class AiTaggingWorker(QRunnable):
         else:
             num_prefetchers = min(16, max(8, (os.cpu_count() or 8) * 2))
 
-        # Auto-cap effective batch size for heterogeneous 3-model ensemble to prevent VRAM spillover into Shared RAM
+        # Auto-cap effective batch size for heterogeneous ensembles to prevent VRAM spillover into Shared RAM
+        # (Lightweight 2-model Speed Duo allows Batch up to 8; heavy 3-model All Best caps at 4)
         is_heterogeneous = getattr(tagger, "is_heterogeneous", False)
-        INFERENCE_BATCH = min(self.inference_batch, 4) if is_heterogeneous else self.inference_batch
+        sub_specs = tagger.get_sub_preprocess_specs() if is_heterogeneous else []
+        het_cap = 8 if len(sub_specs) <= 2 else 4
+        INFERENCE_BATCH = min(self.inference_batch, het_cap) if is_heterogeneous else self.inference_batch
 
         _safe_emit(
             self.signals.log,
             f"🚀 เริ่มการสแกน Turbo Batch Pipeline ทั้งหมด {total_files:,} ไฟล์ "
-            f"(GPU Batch={INFERENCE_BATCH}{' [Auto-VRAM Cap สำหรับ 3 ค่าย]' if is_heterogeneous and self.inference_batch > 4 else ''} | Storage: {profile_label} [{num_prefetchers} I/O Threads])..."
+            f"(GPU Batch={INFERENCE_BATCH}{f' [Auto-VRAM Cap {len(sub_specs)} ค่าย]' if is_heterogeneous and self.inference_batch > het_cap else ''} | Storage: {profile_label} [{num_prefetchers} I/O Threads])..."
         )
 
         start_time = time.time()
@@ -2320,7 +2370,6 @@ class AiTaggingWorker(QRunnable):
         batch_tags = []
 
         # Determine model input size, dtype, preprocess_mode, and NCHW flag dynamically
-        sub_specs = tagger.get_sub_preprocess_specs() if is_heterogeneous else []
         preprocess_mode = getattr(tagger, "preprocess_mode", "wd")
         target_size = getattr(tagger, "default_input_size", 448)
         is_nchw = preprocess_mode in ("pixai", "camie")
@@ -2440,7 +2489,8 @@ class AiTaggingWorker(QRunnable):
                     batch_results = tagger.predict_tensor_batch(
                         stacked,
                         char_threshold=self.char_threshold,
-                        gen_threshold=self.gen_threshold
+                        gen_threshold=self.gen_threshold,
+                        threshold_mode=self.threshold_mode
                     )
                     for fp, res in zip(fps_list, batch_results):
                         per_file_results[fp] = res
@@ -2498,6 +2548,7 @@ class AiTaggingWorker(QRunnable):
                     logging.error(f"Error committing tags batch: {e}")
 
         # Signal prefetch workers to finish
+        was_stopped = self._user_stopped or (not self.running)
         self.running = False
         while not idx_queue.empty():
             try: idx_queue.get_nowait(); idx_queue.task_done()
@@ -2517,10 +2568,2462 @@ class AiTaggingWorker(QRunnable):
             except Exception as e:
                 logging.error(f"Error committing final tags batch: {e}")
 
+        if processed_count > 0:
+            invalidate_tag_stats_cache(self.db_file)
+
         total_elapsed = time.time() - start_time
-        _safe_emit(self.signals.log, f"🎉 สแกนเสร็จสิ้น: สำเร็จ {processed_count:,} ไฟล์, ข้อผิดพลาด {error_count} (เวลา {total_elapsed:.1f} วินาที)")
-        _safe_emit(self.signals.finished, processed_count, error_count, total_elapsed)
+        _safe_emit(self.signals.log, f"🎉 สแกน AI เสร็จสิ้น: สำเร็จ {processed_count:,} ไฟล์, ข้อผิดพลาด {error_count} (เวลา {total_elapsed:.1f} วินาที)")
         self._cleanup_tagger()
+
+        if self.use_danbooru_fallback and not was_stopped:
+            _safe_emit(self.signals.log, "🌐 เริ่มขั้นตอนที่ 2: ค้นหาตัวละครที่ยังเป็น Unknown Character ผ่าน Danbooru API (ไม่แตะ Pixiv)...")
+            resolver = DanbooruTagResolverWorker(
+                root_path=self.root_path,
+                db_file=self.db_file,
+                external_signals=self.signals
+            )
+            self._active_fallback_worker = resolver
+            fb_resolved, fb_err, fb_elapsed = resolver.resolve()
+            self._active_fallback_worker = None
+            processed_count += fb_resolved
+            error_count += fb_err
+            total_elapsed += fb_elapsed
+
+        if self._emit_finished:
+            _safe_emit(self.signals.finished, processed_count, error_count, total_elapsed)
+
+
+_LOCAL_VOCAB_LOCK = threading.Lock()
+_LOCAL_VOCAB_CACHE = {}
+
+
+def load_local_danbooru_vocab(models_dir=AI_MODELS_DIR) -> dict:
+    """
+    Loads and caches the offline Danbooru tag vocabulary (~63,000+ official tags across
+    Characters, Series/Copyright, General, plus PixAI Character->Series `ips`) from installed
+    local AI model metadata files (`camie-tagger-v2-metadata.json`, `selected_tags.csv`).
+    Eliminates unnecessary Danbooru /tags.json and /wiki_pages.json requests for known tags.
+    """
+    key = os.path.abspath(models_dir or AI_MODELS_DIR)
+    with _LOCAL_VOCAB_LOCK:
+        if key in _LOCAL_VOCAB_CACHE:
+            return _LOCAL_VOCAB_CACHE[key]
+
+    chars = set()
+    series = set()
+    general = set()
+    ips_map = {}
+
+    # 1. Camie v2 JSON metadata (~70,527 Danbooru tags)
+    camie_json = os.path.join(key, "camie_tagger_v2", "camie-tagger-v2-metadata.json")
+    if os.path.exists(camie_json):
+        try:
+            with open(camie_json, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+            t2c = (meta.get("dataset_info") or {}).get("tag_mapping", {}).get("tag_to_category") or {}
+            for tag_name, cat_name in t2c.items():
+                if not tag_name:
+                    continue
+                if cat_name == "character":
+                    chars.add(tag_name)
+                elif cat_name == "copyright":
+                    series.add(tag_name)
+                elif cat_name == "general":
+                    general.add(tag_name)
+        except Exception as e:
+            logging.debug(f"Could not read local Camie metadata for offline vocab: {e}")
+
+    # 2. PixAI v0.9 & WD14/WD v3 CSV tag files (+ PixAI Character->Series `ips`)
+    csv_candidates = [
+        os.path.join(key, "pixai_tagger_v0_9", "selected_tags.csv"),
+        os.path.join(key, "wd_v3_eva02_large", "selected_tags.csv"),
+        os.path.join(key, "wd_v3_convnext", "selected_tags.csv"),
+        os.path.join(key, "wd_v3_swinv2", "selected_tags.csv"),
+        os.path.join(key, "wd_v3_vit", "selected_tags.csv"),
+        os.path.join(key, "wd_v3_vit_large", "selected_tags.csv"),
+        os.path.join(key, "selected_tags.csv"),
+    ]
+    for csv_path in csv_candidates:
+        if not os.path.exists(csv_path):
+            continue
+        try:
+            with open(csv_path, "r", encoding="utf-8") as f:
+                reader = csv.DictReader(f)
+                has_ips_col = "ips" in (reader.fieldnames or [])
+                for row in reader:
+                    cat = str(row.get("category") or "").strip()
+                    name = (row.get("name") or "").strip()
+                    if not name:
+                        continue
+                    if cat == "4":
+                        chars.add(name)
+                        if has_ips_col and name not in ips_map:
+                            raw_ips = (row.get("ips") or "").strip()
+                            if raw_ips and raw_ips != "[]":
+                                try:
+                                    parsed = json.loads(raw_ips)
+                                except Exception:
+                                    try:
+                                        parsed = ast.literal_eval(raw_ips)
+                                    except Exception:
+                                        parsed = []
+                                if isinstance(parsed, (list, tuple)) and parsed:
+                                    ips_map[name] = [str(x).strip() for x in parsed if str(x).strip()]
+                    elif cat == "3":
+                        series.add(name)
+                    elif cat == "0":
+                        general.add(name)
+        except Exception as e:
+            logging.debug(f"Could not read local CSV vocab {csv_path}: {e}")
+
+    # Build 0ms offline single-word & series-scoped Latin character lookup indices
+    base_to_char_tags = {}
+    first_token_to_char_tags = {}
+    multiword_char_tokens = set()
+    for c in chars:
+        base = c.split("_(", 1)[0]
+        if len(base) >= 4 and base.isalpha():
+            base_to_char_tags.setdefault(base, []).append(c)
+        elif "_" in base:
+            parts = base.split("_")
+            tok0 = parts[0]
+            if len(tok0) >= 5 and tok0.isalpha():
+                first_token_to_char_tags.setdefault(tok0, []).append(c)
+            if (
+                len(parts) == 2
+                and parts[0].isalpha()
+                and parts[1].isalpha()
+                and parts[0] not in general
+                and parts[0] not in LATIN_STOPWORDS
+            ):
+                for p in parts:
+                    if len(p) >= 5:
+                        multiword_char_tokens.add(p)
+
+    single_unambig_chars = {}
+    for base, tag_list in base_to_char_tags.items():
+        if (
+            len(base) < 5
+            or base in general
+            or base in series
+            or base in LATIN_STOPWORDS
+            or base in COMMON_AMBIGUOUS_SINGLE_NAMES
+            or base in multiword_char_tokens
+        ):
+            continue
+        collapsed = collapse_same_character_tags(tag_list)
+        if collapsed:
+            single_unambig_chars[base] = collapsed
+
+    # Build 0ms offline multi-word series/copyright phrase lookup map (~4,000+ Danbooru series)
+    series_phrase_to_tag = {}
+    for s in series:
+        if "_" not in s or len(s) < 6 or "(" in s or s in general or s in chars:
+            continue
+        s_words = re.findall(r"[a-z0-9']+", s.lower())
+        if len(s_words) < 2 or all(w in SERIES_PHRASE_STOPWORDS for w in s_words):
+            continue
+        p_key = "_".join(s_words)
+        if len(p_key) < 6 or p_key in SERIES_PHRASE_BLOCKLIST or p_key in general or p_key in chars:
+            continue
+        if p_key not in series_phrase_to_tag or s == p_key:
+            series_phrase_to_tag[p_key] = s
+
+    vocab = {
+        "characters": chars,
+        "series": series,
+        "general": general,
+        "ips": ips_map,
+        "base_to_char_tags": base_to_char_tags,
+        "first_token_to_char_tags": first_token_to_char_tags,
+        "single_unambig_chars": single_unambig_chars,
+        "series_phrase_to_tag": series_phrase_to_tag,
+    }
+    with _LOCAL_VOCAB_LOCK:
+        _LOCAL_VOCAB_CACHE[key] = vocab
+    return vocab
+
+
+def resolve_single_and_series_latin_offline(single_words, series_hints, vocab) -> list:
+    """
+    0ms offline resolution of standalone single Latin character tokens using the local 63k Danbooru vocab:
+      1) Series-scoped disambiguation (when series_hints is non-empty, len >= 4):
+         e.g. 'generic' + ['helltaker'] -> 'generic_(helltaker)',
+              'fubuki' + ['blue_archive'] -> 'fubuki_(blue_archive)',
+              'yuffie' + ['final_fantasy'] -> 'yuffie_kisaragi'.
+      2) Context-free unambiguous single-word character (len >= 5):
+         e.g. 'widowmaker' -> 'widowmaker_(overwatch)',
+              'pandemonica' -> 'pandemonica_(helltaker)',
+              'skyla' -> 'skyla_(pokemon)'.
+    """
+    if not single_words or not vocab:
+        return []
+    base_map = vocab.get("base_to_char_tags") or {}
+    first_tok_map = vocab.get("first_token_to_char_tags") or {}
+    unambig_map = vocab.get("single_unambig_chars") or {}
+    ips_map = vocab.get("ips") or {}
+    local_general = vocab.get("general") or ()
+    local_series = vocab.get("series") or ()
+    hints = [str(h).strip().lower() for h in (series_hints or ()) if str(h).strip()]
+
+    def _matches_series(tag: str) -> bool:
+        tag_ips = ips_map.get(tag, ())
+        for h in hints:
+            h_norm = h.replace(":", "")
+            if h in tag or h_norm in tag or any((h in ip or h_norm in ip) for ip in tag_ips):
+                return True
+        return False
+
+    found = []
+    seen = set()
+    for raw_w in single_words:
+        w = str(raw_w or "").strip().lower()
+        if not w or not w.isalpha() or w in LATIN_STOPWORDS:
+            continue
+        resolved = None
+
+        # 1. Series-scoped disambiguation (works even for ambiguous single names like 'fubuki', 'generic', 'yuffie')
+        if hints and len(w) >= 4:
+            base_cands = base_map.get(w)
+            if base_cands:
+                scoped = [t for t in base_cands if _matches_series(t)]
+                resolved = collapse_same_character_tags(scoped)
+            if not resolved and len(w) >= 5 and w not in local_general and w not in local_series:
+                tok_cands = first_tok_map.get(w)
+                if tok_cands:
+                    scoped_tok = [t for t in tok_cands if _matches_series(t)]
+                    resolved = collapse_same_character_tags(scoped_tok)
+
+        # 2. Context-free unambiguous single-word character (strict len >= 5)
+        if not resolved and len(w) >= 5:
+            resolved = unambig_map.get(w)
+
+        if resolved and resolved not in seen:
+            seen.add(resolved)
+            found.append(resolved)
+    return found
+
+
+def classify_pixiv_tag_offline(raw_tag: str, en_trans: str, vocab: dict):
+    """
+    Attempts 0ms offline classification of a Pixiv (raw_tag, en_trans) pair against the
+    local Danbooru vocabulary (`characters`, `series`, `general`).
+    Returns (category_int, canonical_danbooru_tag) or None if not found locally.
+    """
+    if not vocab:
+        return None
+    local_chars = vocab.get("characters") or ()
+    local_series = vocab.get("series") or ()
+    local_general = vocab.get("general") or ()
+
+    candidates = []
+    for src in (en_trans, raw_tag if (raw_tag and raw_tag.isascii()) else ""):
+        txt = str(src or "").strip().lower()
+        if not txt:
+            continue
+        primary = "_".join(txt.split())
+        if primary and primary not in candidates:
+            candidates.append(primary)
+        # Also try cleaned punctuation variant (e.g., "Blue Archive" -> "blue_archive")
+        parts = [p for p in txt.replace("_", " ").split() if p]
+        if len(parts) == 2:
+            rev = f"{parts[1]}_{parts[0]}"
+            if rev not in candidates:
+                candidates.append(rev)
+
+    if not candidates:
+        return None
+
+    for c in candidates:
+        if c in local_chars:
+            return (4, c)
+    # Only check primary non-reversed slugs for series & general
+    primary_cands = []
+    for src in (en_trans, raw_tag if (raw_tag and raw_tag.isascii()) else ""):
+        txt = str(src or "").strip().lower()
+        if txt:
+            p = "_".join(txt.split())
+            if p and p not in primary_cands:
+                primary_cands.append(p)
+    for p in primary_cands:
+        if p in local_series:
+            return (3, p)
+    for p in primary_cands:
+        if p in local_general:
+            return (0, p)
+    return None
+
+
+class DanbooruTagResolverWorker(QRunnable):
+    """
+    Safe Danbooru-only resolver for Unknown Character images (zero Pixiv API requests):
+      Stage 1: Batch `pixiv:id1,id2,...` post lookup matching exact page numbers or uniform albums.
+      Stage 2: Strict title/filename full-name & CJK wiki `other_names` lookup verified as category=4.
+    Results are cached persistently in `danbooru_tag_cache` and merged additively into `file_tags`.
+    """
+    NEGATIVE_CACHE_TTL = 14 * 86400  # Re-check uncached/missing items only after 14 days
+
+    def __init__(self, root_path=None, db_file=DB_FILE, client=None, external_signals=None):
+        super().__init__()
+        self.root_path = root_path
+        self.db_file = db_file
+        self._external_client = client
+        self.signals = external_signals if external_signals is not None else AiTagWorkerSignals()
+        self.running = True
+        self.is_paused = False
+        self._pause_cond = threading.Condition()
+
+    def pause(self):
+        with self._pause_cond:
+            self.is_paused = True
+            _safe_emit(self.signals.paused, True)
+
+    def resume(self):
+        with self._pause_cond:
+            self.is_paused = False
+            self._pause_cond.notify_all()
+            _safe_emit(self.signals.paused, False)
+
+    def stop(self):
+        self.running = False
+        with self._pause_cond:
+            self.is_paused = False
+            self._pause_cond.notify_all()
+
+    def _wait_if_paused(self):
+        with self._pause_cond:
+            while self.is_paused and self.running:
+                self._pause_cond.wait(0.2)
+
+    @staticmethod
+    def _ensure_cache_table(cursor):
+        cursor.execute('''CREATE TABLE IF NOT EXISTS danbooru_tag_cache (
+            cache_key TEXT PRIMARY KEY,
+            payload_json TEXT,
+            updated_at REAL
+        )''')
+
+    @staticmethod
+    def _load_local_pixai_ips() -> dict:
+        return load_local_danbooru_vocab().get("ips", {})
+
+    @staticmethod
+    def _load_cache_entries(cursor, keys) -> dict:
+        cached = {}
+        key_list = list(keys)
+        for i in range(0, len(key_list), 500):
+            chunk = key_list[i:i + 500]
+            placeholders = ",".join(["?"] * len(chunk))
+            cursor.execute(
+                f"SELECT cache_key, payload_json, updated_at FROM danbooru_tag_cache WHERE cache_key IN ({placeholders})",
+                chunk
+            )
+            for ck, pj, ts in cursor.fetchall():
+                try:
+                    cached[ck] = (json.loads(pj), float(ts or 0.0))
+                except Exception:
+                    pass
+        return cached
+
+    @staticmethod
+    def _save_cache_entries(conn, cursor, entries: dict):
+        if not entries:
+            return
+        now = time.time()
+        rows = [(k, json.dumps(v, ensure_ascii=False), now) for k, v in entries.items()]
+        cursor.executemany(
+            "INSERT OR REPLACE INTO danbooru_tag_cache (cache_key, payload_json, updated_at) VALUES (?, ?, ?)",
+            rows
+        )
+        conn.commit()
+
+    def _collect_unknown_char_files(self, cursor):
+        search_folder = self.root_path
+        if not search_folder and self.db_file == DB_FILE:
+            try:
+                search_folder = load_app_config().get('last_folder')
+            except Exception:
+                pass
+
+        disk_files = []
+        if search_folder and os.path.exists(search_folder):
+            for dirpath, _, filenames in os.walk(search_folder):
+                if not self.running:
+                    break
+                for fn in filenames:
+                    if not fn.startswith('.') and os.path.splitext(fn)[1].lower() in ALL_MEDIA_EXT:
+                        disk_files.append(os.path.join(dirpath, fn))
+
+        if not disk_files:
+            if self.root_path:
+                prefix = self.root_path + os.sep
+                prefix_upper = prefix + "\uffff"
+                cursor.execute("SELECT path FROM file_index WHERE path >= ? AND path < ? ORDER BY mtime DESC", (prefix, prefix_upper))
+            else:
+                cursor.execute("SELECT path FROM file_index ORDER BY mtime DESC")
+            disk_files = [row[0] for row in cursor.fetchall()]
+
+        if self.root_path:
+            prefix = self.root_path + os.sep
+            prefix_upper = prefix + "\uffff"
+            cursor.execute(
+                "SELECT DISTINCT path FROM file_tags WHERE path >= ? AND path < ? AND category = 4 AND tag_name != '__none__'",
+                (prefix, prefix_upper)
+            )
+        else:
+            cursor.execute("SELECT DISTINCT path FROM file_tags WHERE category = 4 AND tag_name != '__none__'")
+        known_char_set = {row[0] for row in cursor.fetchall()}
+
+        unknown_files = [f for f in disk_files if f not in known_char_set]
+        return unknown_files, len(disk_files), len(known_char_set)
+
+    @staticmethod
+    def _match_post_for_file(posts, page_index):
+        if not posts:
+            return None
+
+        # 1. Exact _p<N> page match
+        if page_index is not None:
+            for p in posts:
+                if p.get("page") == page_index and p.get("characters"):
+                    return {
+                        "characters": list(p["characters"]),
+                        "series": list(p.get("series") or []),
+                        "rating": p.get("rating"),
+                    }
+
+        # 2. Single-post / unnumbered source match for standalone artwork or p0
+        if page_index in (None, 0):
+            for p in posts:
+                if p.get("page") is None and p.get("characters"):
+                    return {
+                        "characters": list(p["characters"]),
+                        "series": list(p.get("series") or []),
+                        "rating": p.get("rating"),
+                    }
+
+        # 3. Uniform-character album fallback (all character-bearing posts agree on identical cast)
+        char_posts = [p for p in posts if p.get("characters")]
+        if char_posts:
+            casts = {tuple(sorted(set(p["characters"]))) for p in char_posts}
+            if len(casts) == 1:
+                chars = sorted(set(char_posts[0]["characters"]))
+                series = []
+                seen_s = set()
+                for p in char_posts:
+                    for s in p.get("series") or []:
+                        if s not in seen_s:
+                            seen_s.add(s)
+                            series.append(s)
+                return {
+                    "characters": chars,
+                    "series": series,
+                    "rating": char_posts[0].get("rating"),
+                }
+
+        return None
+
+    def _lookup_series_from_db(self, cursor, char_tags) -> dict:
+        found = {}
+        for c in char_tags:
+            cursor.execute(
+                """
+                SELECT s.tag_name, COUNT(*) as cnt
+                FROM file_tags c
+                JOIN file_tags s ON c.path = s.path
+                WHERE c.tag_name = ? AND c.category = 4 AND s.category = 3
+                GROUP BY s.tag_name
+                ORDER BY cnt DESC
+                LIMIT 3
+                """,
+                (c,)
+            )
+            rows = [r[0] for r in cursor.fetchall() if r[0]]
+            if rows:
+                found[c] = rows
+        return found
+
+    def resolve(self):
+        start_time = time.time()
+        conn = get_thread_local_conn(self.db_file, timeout=30.0)
+        cursor = conn.cursor()
+        self._ensure_cache_table(cursor)
+        conn.commit()
+
+        _safe_emit(self.signals.model_loading, "🌐 กำลังรวบรวมภาพ Unknown Character เพื่อค้นหาบน Danbooru...")
+        unknown_files, total_scanned, known_count = self._collect_unknown_char_files(cursor)
+        if not self.running:
+            return 0, 0, 0.0
+
+        total_unknown = len(unknown_files)
+        _safe_emit(
+            self.signals.log,
+            f"🌐 พบภาพที่ยังไม่ทราบชื่อตัวละคร {total_unknown:,} ไฟล์ (ข้าม {known_count:,} ไฟล์ที่มีตัวละครแล้ว จาก {total_scanned:,} ไฟล์)"
+        )
+        if total_unknown == 0:
+            _safe_emit(self.signals.log, "✨ ไม่มีภาพ Unknown Character ที่ต้องค้นหาเพิ่มเติม")
+            return 0, 0, 0.0
+
+        own_client = self._external_client is None
+        client = self._external_client if self._external_client is not None else DanbooruClient()
+        resolved_records = []  # (path, chars, series, rating, confidence, source_label)
+        errors = 0
+        now = time.time()
+
+        try:
+            # Parse filenames once
+            parsed_info = {}
+            unique_ids = []
+            seen_ids = set()
+            for fp in unknown_files:
+                info = parse_pixiv_filename_info(os.path.basename(fp))
+                parsed_info[fp] = info
+                iid = info.get("illust_id")
+                if iid and iid not in seen_ids:
+                    seen_ids.add(iid)
+                    unique_ids.append(iid)
+
+            # --- Stage 1: Batch Pixiv ID post lookup on Danbooru ---
+            _safe_emit(self.signals.model_loading, f"🌐 Stage 1: ค้นหาโพสต์บน Danbooru ({len(unique_ids):,} Illust IDs)...")
+            _safe_emit(self.signals.log, f"📡 Stage 1: กำลังตรวจ {len(unique_ids):,} Illust ID บน Danbooru (Cache + Batch `pixiv:` API, ไม่แตะ Pixiv)...")
+
+            post_cache_keys = [f"pixiv:{iid}" for iid in unique_ids]
+            cached_posts = self._load_cache_entries(cursor, post_cache_keys)
+
+            posts_by_id = {}
+            ids_to_query = []
+            for iid in unique_ids:
+                ck = f"pixiv:{iid}"
+                if ck in cached_posts:
+                    payload, ts = cached_posts[ck]
+                    if payload or (now - ts < self.NEGATIVE_CACHE_TTL):
+                        posts_by_id[iid] = payload
+                        continue
+                ids_to_query.append(iid)
+
+            cached_hit_ids = len(unique_ids) - len(ids_to_query)
+            if cached_hit_ids > 0:
+                _safe_emit(self.signals.log, f"⚡ Stage 1 Cache Hit: ใช้ผลลัพธ์เดิมในเครื่อง {cached_hit_ids:,} IDs (เหลือยิง API {len(ids_to_query):,} IDs)")
+
+            batch_chunk = 40
+            for idx in range(0, len(ids_to_query), batch_chunk):
+                self._wait_if_paused()
+                if not self.running:
+                    break
+                chunk = ids_to_query[idx:idx + batch_chunk]
+                try:
+                    fetched = client.fetch_posts_by_pixiv_ids(chunk, cancel_check=lambda: not self.running)
+                    to_save = {}
+                    for iid in chunk:
+                        plist = fetched.get(iid, [])
+                        posts_by_id[iid] = plist
+                        to_save[f"pixiv:{iid}"] = plist
+                    self._save_cache_entries(conn, cursor, to_save)
+                except Exception as e:
+                    errors += 1
+                    logging.warning(f"Danbooru Stage 1 batch error: {e}")
+
+                done_ids = min(len(ids_to_query), idx + batch_chunk)
+                elapsed_now = max(0.001, time.time() - start_time)
+                rate = done_ids / elapsed_now
+                eta = (len(ids_to_query) - done_ids) / rate if rate > 0 else 0.0
+                _safe_emit(
+                    self.signals.progress,
+                    done_ids,
+                    max(1, len(ids_to_query)),
+                    f"Danbooru Posts Batch {done_ids:,}/{len(ids_to_query):,}",
+                    rate,
+                    eta
+                )
+
+            stage1_resolved_paths = set()
+            for fp in unknown_files:
+                info = parsed_info[fp]
+                iid = info.get("illust_id")
+                if not iid:
+                    continue
+                match = self._match_post_for_file(posts_by_id.get(iid, []), info.get("page_index"))
+                if match and match.get("characters"):
+                    stage1_resolved_paths.add(fp)
+                    resolved_records.append((
+                        fp,
+                        match["characters"],
+                        match.get("series") or [],
+                        match.get("rating"),
+                        1.0,
+                        "Danbooru Post"
+                    ))
+
+            _safe_emit(self.signals.log, f"✅ Stage 1 จับคู่จากโพสต์ Danbooru ได้ {len(stage1_resolved_paths):,} ไฟล์")
+
+            # --- Stage 2: Strict Title / Wiki other_names Lookup ---
+            remaining_files = [fp for fp in unknown_files if fp not in stage1_resolved_paths]
+            if self.running and remaining_files:
+                _safe_emit(self.signals.model_loading, f"🌐 Stage 2: วิเคราะห์ชื่อไฟล์ & Danbooru Wiki ({len(remaining_files):,} ไฟล์)...")
+                local_vocab = load_local_danbooru_vocab()
+                local_chars = local_vocab["characters"]
+                local_non_chars = local_vocab["series"] | local_vocab["general"]
+                local_ips_map = local_vocab.get("ips", {})
+                series_phrase_map = local_vocab.get("series_phrase_to_tag")
+
+                title_candidates_memo = {}
+                file_candidates = {}
+                all_slugs = []
+                seen_slugs = set()
+                all_cjk = []
+                seen_cjk = set()
+                all_kata = []
+                seen_kata = set()
+                all_scoped_cjk = []  # (c_name, hints_tuple)
+                seen_scoped_cjk = set()
+
+                for fp in remaining_files:
+                    title = parsed_info[fp].get("title", "")
+                    if not title:
+                        continue
+                    if title not in title_candidates_memo:
+                        title_candidates_memo[title] = extract_character_candidates_from_title(
+                            title, series_phrase_map=series_phrase_map
+                        )
+                    cand = title_candidates_memo[title]
+                    has_scoped = bool(cand.get("series_hints") and cand.get("short_cjk_hints"))
+                    if (
+                        cand["latin_groups"]
+                        or cand.get("single_latin_words")
+                        or cand["cjk_names"]
+                        or cand.get("katakana_names")
+                        or cand.get("series_hints")
+                        or cand.get("is_original")
+                        or has_scoped
+                    ):
+                        file_candidates[fp] = cand
+                        for grp in cand["latin_groups"]:
+                            for s in grp:
+                                if s not in seen_slugs:
+                                    seen_slugs.add(s)
+                                    all_slugs.append(s)
+                        for c_name in cand["cjk_names"]:
+                            if c_name not in seen_cjk:
+                                seen_cjk.add(c_name)
+                                all_cjk.append(c_name)
+                        for k_name in cand.get("katakana_names") or ():
+                            if k_name not in seen_kata and k_name not in seen_cjk:
+                                seen_kata.add(k_name)
+                                all_kata.append(k_name)
+                        if has_scoped:
+                            hints_tuple = tuple(sorted(cand["series_hints"]))
+                            cjk_set_for_title = set(cand["cjk_names"])
+                            for sc_name in cand["short_cjk_hints"]:
+                                if sc_name in cjk_set_for_title:
+                                    continue
+                                skey = (sc_name, hints_tuple)
+                                if skey not in seen_scoped_cjk:
+                                    seen_scoped_cjk.add(skey)
+                                    all_scoped_cjk.append(skey)
+
+                _safe_emit(
+                    self.signals.log,
+                    f"📝 Stage 2: สกัดชื่อตัวละครที่เข้าเกณฑ์ได้ {len(all_slugs):,} ชื่ออังกฤษ + "
+                    f"{len(all_cjk):,} ชื่อญี่ปุ่น/CJK + {len(all_kata):,} คาตาคานะ + "
+                    f"{len(all_scoped_cjk):,} ชื่ออ้างอิงเรื่อง จาก {len(file_candidates):,} ไฟล์"
+                )
+
+                # Resolve Latin slugs (Local 63k Danbooru vocab -> persistent SQLite cache -> Danbooru API)
+                slug_keys = [f"slug:{s}" for s in all_slugs]
+                cached_slugs = self._load_cache_entries(cursor, slug_keys)
+                slug_valid = {}
+                slugs_to_query = []
+                for s in all_slugs:
+                    if s in local_chars:
+                        slug_valid[s] = True
+                        continue
+                    if s in local_non_chars:
+                        slug_valid[s] = False
+                        continue
+                    ck = f"slug:{s}"
+                    if ck in cached_slugs:
+                        val, ts = cached_slugs[ck]
+                        if val or (now - ts < self.NEGATIVE_CACHE_TTL):
+                            slug_valid[s] = bool(val)
+                            continue
+                    slugs_to_query.append(s)
+
+                for i in range(0, len(slugs_to_query), 60):
+                    self._wait_if_paused()
+                    if not self.running:
+                        break
+                    chunk = slugs_to_query[i:i + 60]
+                    try:
+                        matched = client.resolve_character_slugs_batch(chunk, cancel_check=lambda: not self.running)
+                        to_save = {}
+                        for s in chunk:
+                            ok = s in matched
+                            slug_valid[s] = ok
+                            to_save[f"slug:{s}"] = 1 if ok else 0
+                        self._save_cache_entries(conn, cursor, to_save)
+                    except Exception as e:
+                        errors += 1
+                        logging.warning(f"Danbooru Stage 2 slug batch error: {e}")
+
+                # Resolve CJK names via Wiki other_names (with persistent cache)
+                cjk_keys = [f"cjk:{n}" for n in all_cjk]
+                cached_cjk = self._load_cache_entries(cursor, cjk_keys)
+                cjk_resolved = {}
+                cjk_to_query = []
+                for n in all_cjk:
+                    ck = f"cjk:{n}"
+                    if ck in cached_cjk:
+                        val, ts = cached_cjk[ck]
+                        if val or (now - ts < self.NEGATIVE_CACHE_TTL):
+                            cjk_resolved[n] = val
+                            continue
+                    cjk_to_query.append(n)
+
+                for i in range(0, len(cjk_to_query), 20):
+                    self._wait_if_paused()
+                    if not self.running:
+                        break
+                    chunk = cjk_to_query[i:i + 20]
+                    try:
+                        matched_map = client.resolve_cjk_character_names_batch(chunk, cancel_check=lambda: not self.running)
+                        to_save = {}
+                        for n in chunk:
+                            res_tag = matched_map.get(n)
+                            cjk_resolved[n] = res_tag
+                            to_save[f"cjk:{n}"] = res_tag
+                        self._save_cache_entries(conn, cursor, to_save)
+                    except Exception as e:
+                        errors += 1
+                        logging.warning(f"Danbooru Stage 2 wiki batch error: {e}")
+
+                # Resolve unique Katakana >= 4 via Wiki with min_post_count=50 (isolated cjk_kata: cache)
+                kata_resolved = {}
+                if all_kata and self.running:
+                    kata_keys = [f"cjk_kata:{n}" for n in all_kata]
+                    cached_kata = self._load_cache_entries(cursor, kata_keys)
+                    kata_to_query = []
+                    for n in all_kata:
+                        ck = f"cjk_kata:{n}"
+                        if ck in cached_kata:
+                            val, ts = cached_kata[ck]
+                            if val or (now - ts < self.NEGATIVE_CACHE_TTL):
+                                kata_resolved[n] = val
+                                continue
+                        kata_to_query.append(n)
+                    for i in range(0, len(kata_to_query), 20):
+                        self._wait_if_paused()
+                        if not self.running:
+                            break
+                        chunk = kata_to_query[i:i + 20]
+                        try:
+                            matched_map = client.resolve_cjk_character_names_batch(
+                                chunk,
+                                cancel_check=lambda: not self.running,
+                                min_post_count=50,
+                                local_ips_map=local_ips_map,
+                            )
+                            to_save = {}
+                            for n in chunk:
+                                res_tag = matched_map.get(n)
+                                kata_resolved[n] = res_tag
+                                to_save[f"cjk_kata:{n}"] = res_tag
+                            self._save_cache_entries(conn, cursor, to_save)
+                        except TypeError:
+                            break
+                        except Exception as e:
+                            errors += 1
+                            logging.warning(f"Danbooru Stage 2 katakana wiki batch error: {e}")
+
+                # Resolve series-scoped short CJK names (e.g. '[リクエスト]原神 - 宵宮', '原神 蛍')
+                scoped_cjk_resolved = {}
+                if all_scoped_cjk and self.running:
+                    scoped_keys = [f"cjk_s:{','.join(ht)}:{n}" for n, ht in all_scoped_cjk]
+                    cached_scoped = self._load_cache_entries(cursor, scoped_keys)
+                    scoped_by_hints = {}
+                    for n, ht in all_scoped_cjk:
+                        ck = f"cjk_s:{','.join(ht)}:{n}"
+                        if ck in cached_scoped:
+                            val, ts = cached_scoped[ck]
+                            if val or (now - ts < self.NEGATIVE_CACHE_TTL):
+                                scoped_cjk_resolved[(n, ht)] = val
+                                continue
+                        scoped_by_hints.setdefault(ht, []).append(n)
+                    for ht, names_list in scoped_by_hints.items():
+                        hints_list = list(ht)
+                        hints_str = ",".join(ht)
+                        for i in range(0, len(names_list), 20):
+                            self._wait_if_paused()
+                            if not self.running:
+                                break
+                            chunk = names_list[i:i + 20]
+                            try:
+                                matched_map = client.resolve_cjk_character_names_batch(
+                                    chunk,
+                                    cancel_check=lambda: not self.running,
+                                    min_post_count=1,
+                                    series_hints_by_name={n: hints_list for n in chunk},
+                                    local_ips_map=local_ips_map,
+                                )
+                                to_save = {}
+                                for n in chunk:
+                                    res_tag = matched_map.get(n)
+                                    scoped_cjk_resolved[(n, ht)] = res_tag
+                                    to_save[f"cjk_s:{hints_str}:{n}"] = res_tag
+                                self._save_cache_entries(conn, cursor, to_save)
+                            except TypeError:
+                                break
+                            except Exception as e:
+                                errors += 1
+                                logging.warning(f"Danbooru Stage 2 series-scoped CJK wiki batch error: {e}")
+
+                # Collect matched characters per file & resolve Series/Copyright
+                stage2_matches = []  # (fp, char_list, cand)
+                stage2_series_only = []  # (fp, title_series_list)
+                chars_needing_series = []
+                seen_new_chars = set()
+                title_resolved_memo = {}
+
+                for fp, cand in file_candidates.items():
+                    title = parsed_info[fp].get("title", "")
+                    if title in title_resolved_memo:
+                        char_list = title_resolved_memo[title]
+                    else:
+                        found_chars = []
+                        seen_fc = set()
+                        for grp in cand["latin_groups"]:
+                            valid_in_grp = [s for s in grp if slug_valid.get(s)]
+                            collapsed = collapse_same_character_tags(valid_in_grp)
+                            if collapsed and collapsed not in seen_fc:
+                                seen_fc.add(collapsed)
+                                found_chars.append(collapsed)
+                        # 0ms offline single-word & series-scoped Latin character resolution
+                        for sl_tag in resolve_single_and_series_latin_offline(
+                            cand.get("single_latin_words"), cand.get("series_hints"), local_vocab
+                        ):
+                            if sl_tag not in seen_fc:
+                                seen_fc.add(sl_tag)
+                                found_chars.append(sl_tag)
+                        for c_name in cand["cjk_names"]:
+                            res_tag = cjk_resolved.get(c_name)
+                            if res_tag and res_tag not in seen_fc:
+                                seen_fc.add(res_tag)
+                                found_chars.append(res_tag)
+                        for k_name in cand.get("katakana_names") or ():
+                            res_tag = kata_resolved.get(k_name)
+                            if res_tag and res_tag not in seen_fc:
+                                seen_fc.add(res_tag)
+                                found_chars.append(res_tag)
+                        if cand.get("series_hints") and cand.get("short_cjk_hints"):
+                            ht = tuple(sorted(cand["series_hints"]))
+                            for sc_name in cand["short_cjk_hints"]:
+                                res_tag = scoped_cjk_resolved.get((sc_name, ht))
+                                if res_tag and res_tag not in seen_fc:
+                                    seen_fc.add(res_tag)
+                                    found_chars.append(res_tag)
+                        title_resolved_memo[title] = found_chars
+                        char_list = found_chars
+
+                    if char_list:
+                        stage2_matches.append((fp, char_list, cand))
+                        for c in char_list:
+                            if c not in seen_new_chars:
+                                seen_new_chars.add(c)
+                                chars_needing_series.append(c)
+                    else:
+                        t_series = list(cand.get("series_hints") or ())
+                        if not t_series and cand.get("is_original"):
+                            t_series = ["original"]
+                        if t_series:
+                            stage2_series_only.append((fp, t_series))
+
+                series_by_char = {}
+                if chars_needing_series and self.running:
+                    local_ips_map = self._load_local_pixai_ips()
+                    cs_keys = [f"char_series:{c}" for c in chars_needing_series]
+                    cached_cs = self._load_cache_entries(cursor, cs_keys)
+                    uncached_for_series = []
+                    for c in chars_needing_series:
+                        ck = f"char_series:{c}"
+                        if ck in cached_cs:
+                            val, ts = cached_cs[ck]
+                            if val or (now - ts < self.NEGATIVE_CACHE_TTL):
+                                series_by_char[c] = list(val or [])
+                                continue
+                        if c in local_ips_map:
+                            series_by_char[c] = list(local_ips_map[c])
+                        else:
+                            uncached_for_series.append(c)
+
+                    if uncached_for_series:
+                        db_series = self._lookup_series_from_db(cursor, uncached_for_series)
+                        to_api = []
+                        to_save_series = {}
+                        for c in uncached_for_series:
+                            if c in db_series:
+                                series_by_char[c] = db_series[c]
+                                to_save_series[f"char_series:{c}"] = db_series[c]
+                            else:
+                                to_api.append(c)
+                        if to_api and self.running:
+                            api_series = client.resolve_series_for_characters(
+                                to_api,
+                                local_ips_map=local_ips_map,
+                                cancel_check=lambda: not self.running
+                            )
+                            for c in to_api:
+                                s_list = api_series.get(c, [])
+                                series_by_char[c] = s_list
+                                to_save_series[f"char_series:{c}"] = s_list
+                        self._save_cache_entries(conn, cursor, to_save_series)
+
+                for fp, char_list, cand in stage2_matches:
+                    merged_series = []
+                    seen_s = set()
+                    for c in char_list:
+                        for s_tag in series_by_char.get(c, []):
+                            if s_tag not in seen_s:
+                                seen_s.add(s_tag)
+                                merged_series.append(s_tag)
+                    if not merged_series:
+                        for s_tag in cand.get("series_hints") or ():
+                            if s_tag not in seen_s:
+                                seen_s.add(s_tag)
+                                merged_series.append(s_tag)
+                    resolved_records.append((
+                        fp,
+                        char_list,
+                        merged_series,
+                        None,
+                        0.95,
+                        "Danbooru Wiki"
+                    ))
+
+                # Also rescue Unknown Series files whose title explicitly names the series or OC/Original
+                series_only_added = 0
+                if stage2_series_only and self.running:
+                    so_paths = [fp for fp, _ in stage2_series_only]
+                    paths_with_series = set()
+                    for i in range(0, len(so_paths), 500):
+                        chunk_p = so_paths[i:i + 500]
+                        placeholders = ",".join(["?"] * len(chunk_p))
+                        cursor.execute(
+                            f"SELECT DISTINCT path FROM file_tags WHERE path IN ({placeholders}) AND category = 3 AND tag_name != '__none__'",
+                            chunk_p
+                        )
+                        paths_with_series.update(r[0] for r in cursor.fetchall())
+                    for fp, t_series in stage2_series_only:
+                        if fp not in paths_with_series:
+                            resolved_records.append((fp, [], t_series, None, 0.95, "Title Series"))
+                            series_only_added += 1
+
+                _safe_emit(
+                    self.signals.log,
+                    f"✅ Stage 2 จับคู่จากชื่อไฟล์ & Danbooru Wiki ได้อีก {len(stage2_matches):,} ไฟล์"
+                    + (f" (+เติมชื่อเรื่องให้ไฟล์ Unknown Series อีก {series_only_added:,} ไฟล์)" if series_only_added else "")
+                )
+
+            # --- Additive Safe Database Commit ---
+            total_resolved = len(resolved_records)
+            if total_resolved > 0 and self.running:
+                _safe_emit(self.signals.model_loading, f"💾 กำลังบันทึกผลลัพธ์จาก Danbooru ลงฐานข้อมูล ({total_resolved:,} ไฟล์)...")
+                resolved_paths = [r[0] for r in resolved_records]
+                paths_with_rating = set()
+                for i in range(0, len(resolved_paths), 500):
+                    chunk_p = resolved_paths[i:i + 500]
+                    placeholders = ",".join(["?"] * len(chunk_p))
+                    cursor.execute(
+                        f"SELECT DISTINCT path FROM file_tags WHERE path IN ({placeholders}) AND category IN (5, 9)",
+                        chunk_p
+                    )
+                    paths_with_rating.update(r[0] for r in cursor.fetchall())
+
+                insert_rows = []
+                committed_count = 0
+                for idx, (fp, chars, series, rating, conf, src_label) in enumerate(resolved_records):
+                    if not self.running:
+                        break
+                    for c in chars:
+                        insert_rows.append((fp, c, 4, conf))
+                    for s in series:
+                        insert_rows.append((fp, s, 3, conf))
+                    if rating and fp not in paths_with_rating:
+                        insert_rows.append((fp, rating, 5, 0.90))
+                        paths_with_rating.add(fp)
+
+                    _safe_emit(
+                        self.signals.item_tagged,
+                        fp,
+                        [(c, conf) for c in chars],
+                        [(s, conf) for s in series],
+                        [],
+                        rating or "general"
+                    )
+                    done = idx + 1
+                    elapsed_now = max(0.001, time.time() - start_time)
+                    fps = done / elapsed_now
+                    eta = (total_resolved - done) / fps if fps > 0 else 0.0
+                    _safe_emit(self.signals.progress, done, total_resolved, os.path.basename(fp), fps, eta)
+
+                    if len(insert_rows) >= 500 or done == total_resolved:
+                        cursor.executemany(
+                            "INSERT OR REPLACE INTO file_tags (path, tag_name, category, confidence) VALUES (?, ?, ?, ?)",
+                            insert_rows
+                        )
+                        conn.commit()
+                        insert_rows = []
+                        committed_count = done
+                        _safe_emit(self.signals.batch_saved, committed_count)
+
+                invalidate_tag_stats_cache(self.db_file)
+            else:
+                _safe_emit(self.signals.log, "ℹ️ ไม่พบชื่อตัวละครเพิ่มเติมจาก Danbooru สำหรับไฟล์ชุดนี้")
+
+            total_elapsed = time.time() - start_time
+            _safe_emit(
+                self.signals.log,
+                f"🎉 Danbooru Tag Resolver เสร็จสิ้น: ระบุตัวละครได้ {total_resolved:,} / {total_unknown:,} ไฟล์ (ใช้เวลา {total_elapsed:.1f} วินาที)"
+            )
+            return total_resolved, errors, total_elapsed
+
+        except Exception as e:
+            logging.error(f"DanbooruTagResolverWorker error: {e}")
+            _safe_emit(self.signals.log, f"❌ เกิดข้อผิดพลาดในการค้นหาผ่าน Danbooru: {e}")
+            return len(resolved_records), errors + 1, time.time() - start_time
+        finally:
+            if own_client:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+
+    @pyqtSlot()
+    def run(self):
+        resolved_count, error_count, total_elapsed = self.resolve()
+        _safe_emit(self.signals.finished, resolved_count, error_count, total_elapsed)
+
+
+class MasterCascadeTagWorker(QRunnable):
+    """
+    Resumable Wave-Interleaved 3-Tier Master Tagging Cascade:
+      Processes artworks in rolling waves (default 40 Illust IDs per wave, ordered by artist folder):
+        1) Tier 1 (Danbooru Full Tags): 1 batch `pixiv:` request per wave -> full human-curated tags.
+        2) Tier 2 (Anonymous Pixiv Public API + Danbooru Wiki): Only IDs missed by Danbooru in this wave.
+        3) Tier 3 (Local AI All Best 3-in-1 Ensemble): Runs inline immediately on files missed by both
+           Danbooru & Pixiv (overlapping GPU inference time with Pixiv rate-limit cooldown!), then
+           returns to Danbooru for the next wave.
+      This naturally spaces out API traffic to both Danbooru & Pixiv, eliminates idle cooldown waits,
+      keeps AI models warm in VRAM (lazy-loaded once), and completes artist folders end-to-end.
+    """
+    NEGATIVE_CACHE_TTL = 14 * 86400
+
+    def __init__(
+        self,
+        root_path=None,
+        db_file=DB_FILE,
+        use_gpu=True,
+        use_fp16=True,
+        model_key="speed-duo-ensemble",
+        storage_mode="auto",
+        char_threshold=DEFAULT_CHARACTER_THRESHOLD,
+        gen_threshold=DEFAULT_GENERAL_THRESHOLD,
+        threshold_mode="recommended",
+        inference_batch=16,
+        danbooru_client=None,
+        pixiv_fetcher=None,
+        pixiv_batch_fetcher=None,
+        pixiv_delay_range=(1.1, 1.8),
+        run_ai_tier=True,
+        wave_size=60,
+        pixiv_batch_only=False,
+    ):
+        super().__init__()
+        self.root_path = root_path
+        self.db_file = db_file
+        self.use_gpu = use_gpu
+        self.use_fp16 = use_fp16
+        self.model_key = model_key or "speed-duo-ensemble"
+        self.storage_mode = storage_mode
+        self.char_threshold = char_threshold
+        self.gen_threshold = gen_threshold
+        self.threshold_mode = threshold_mode
+        self.inference_batch = max(1, int(inference_batch or 16))
+        self._external_danbooru_client = danbooru_client
+        self._pixiv_fetcher = pixiv_fetcher
+        self._pixiv_batch_fetcher = pixiv_batch_fetcher
+        self.pixiv_delay_range = pixiv_delay_range
+        self.run_ai_tier = bool(run_ai_tier)
+        self.wave_size = max(1, min(60, int(wave_size or 60)))
+        self.pixiv_batch_only = bool(pixiv_batch_only)
+
+        self.signals = AiTagWorkerSignals()
+        self.running = True
+        self._user_stopped = False
+        self.is_paused = False
+        self._pause_cond = threading.Condition()
+        self._db_lock = threading.Lock()
+        self._stat_lock = threading.Lock()
+        self._mem_cjk_char = {}
+        self._mem_cjk_kata = {}
+        self._mem_cjk_scoped = {}
+        self._mem_cjk_series = {}
+        self._mem_slug = {}
+        self._mem_char_series = {}
+        self._ai_tagger = None
+        self._ai_tagger_init_attempted = False
+        self._ai_is_heterogeneous = False
+        self._ai_sub_specs = []
+        self._ai_preprocess_mode = "wd"
+        self._ai_target_size = 448
+        self._ai_is_nchw = False
+        self._ai_target_dtype = np.float32
+        self._ai_batch_cap = self.inference_batch
+
+    def _cleanup_ai_tagger(self):
+        if getattr(self, "_ai_tagger", None) is not None:
+            try:
+                self._ai_tagger.unload()
+            except Exception:
+                pass
+            self._ai_tagger = None
+
+    def _ensure_ai_tagger(self):
+        """Lazy-loads Tier 3 AI tagger once on first miss and keeps it warm across all waves."""
+        if self._ai_tagger is not None:
+            return self._ai_tagger
+        if self._ai_tagger_init_attempted or not self.run_ai_tier:
+            return None
+        self._ai_tagger_init_attempted = True
+
+        from tagger import WD14Tagger, get_model_paths
+        chosen_model = self.model_key
+        if not WD14Tagger.is_model_installed(chosen_model):
+            for fallback_key in ("speed-duo-ensemble", "all-best-ensemble", "camie-tagger-v2", "wd-v3-eva02-large", "pixai-tagger-v0.9", "wd-v3-convnext", "wd-v1-4-convnext-v2"):
+                if WD14Tagger.is_model_installed(fallback_key):
+                    chosen_model = fallback_key
+                    break
+
+        if not WD14Tagger.is_model_installed(chosen_model):
+            _safe_emit(self.signals.log, "⚠️ [Tier 3 AI] ไม่พบโมเดล AI ในเครื่อง กรุณาดาวน์โหลดโมเดลก่อนใช้งาน")
+            return None
+
+        meta = get_model_paths(chosen_model)["meta"]
+        _safe_emit(self.signals.model_loading, f"🤖 กำลังโหลด {meta['short_name']} เข้า GPU สำหรับ Tier 3 (โหลดครั้งเดียวใช้ทุก Wave)...")
+        try:
+            tagger = WD14Tagger(model_key=chosen_model, use_gpu=self.use_gpu, use_fp16=self.use_fp16 if self.use_gpu else False)
+            tagger.load_model()
+            self._ai_tagger = tagger
+            self._ai_is_heterogeneous = getattr(tagger, "is_heterogeneous", False)
+            self._ai_sub_specs = tagger.get_sub_preprocess_specs() if self._ai_is_heterogeneous else []
+            self._ai_preprocess_mode = getattr(tagger, "preprocess_mode", "wd")
+            self._ai_target_size = getattr(tagger, "default_input_size", 448)
+            self._ai_is_nchw = self._ai_preprocess_mode in ("pixai", "camie")
+            if not self._ai_is_heterogeneous and len(tagger.input_shape) == 4:
+                if tagger.input_shape[1] == 3:
+                    self._ai_is_nchw = True
+                    if isinstance(tagger.input_shape[2], int) and tagger.input_shape[2] > 3:
+                        self._ai_target_size = tagger.input_shape[2]
+                elif isinstance(tagger.input_shape[1], int) and tagger.input_shape[1] > 3:
+                    self._ai_target_size = tagger.input_shape[1]
+            self._ai_target_dtype = tagger.input_dtype
+            het_cap = 8 if len(self._ai_sub_specs) <= 2 else 4
+            self._ai_batch_cap = min(self.inference_batch, het_cap) if self._ai_is_heterogeneous else self.inference_batch
+            _safe_emit(self.signals.log, f"✅ [Tier 3 AI] โหลด {meta['short_name']} สำเร็จ ({tagger.active_provider}) — พร้อมสลับทำงานทันทีในทุก Wave")
+            return tagger
+        except Exception as e:
+            _safe_emit(self.signals.log, f"❌ [Tier 3 AI] โหลดโมเดลไม่สำเร็จ: {e}")
+            return None
+
+    def _enrich_unknown_chars_from_title(self, conn, cursor, danbooru_client, local_ips_map, fp, res, now):
+        """
+        When Tier 3 AI misses characters OR series on a file (e.g. rare/new character, cropped art, or OC),
+        checks filename title strictly against:
+          1) Local 63k Danbooru vocab (0ms offline: 5,364 series phrases, multi-word character slugs,
+             unambiguous single Latin names, and series-scoped Latin disambiguation using both
+             title series hints and AI-detected series)
+          2) Danbooru Tags & Wiki (cached in RAM + SQLite: full CJK names, spaced/sentence-extracted CJK,
+             unique Katakana >= 4 with min_post_count=50, and series-scoped short CJK names)
+          3) Explicit OC / Original markers ('オリジナル' / 'OC' / 'Original') -> 'original' series tag
+        and adds verified character (cat 4) + series (cat 3) alongside AI's general/rating tags.
+        """
+        if not res:
+            return
+        need_chars = not res.get("characters")
+        need_series = not res.get("series")
+        if not need_chars and not need_series:
+            return
+        info = parse_pixiv_filename_info(os.path.basename(fp))
+        title = info.get("title", "")
+        if not title:
+            return
+
+        local_vocab = load_local_danbooru_vocab()
+        cand = extract_character_candidates_from_title(
+            title, series_phrase_map=local_vocab.get("series_phrase_to_tag")
+        )
+        title_series_hints = cand.get("series_hints") or []
+        is_original_title = bool(cand.get("is_original"))
+        latin_groups = cand.get("latin_groups") or []
+        single_latin = cand.get("single_latin_words") or []
+        cjk_names = cand.get("cjk_names") or []
+        katakana_names = cand.get("katakana_names") or []
+        short_cjk_hints = cand.get("short_cjk_hints") or []
+        active_series_hints = list(dict.fromkeys(
+            title_series_hints + [s[0] for s in (res.get("series") or []) if s and s[0]]
+        ))
+
+        has_char_cands = need_chars and bool(
+            latin_groups or single_latin or cjk_names or katakana_names or (active_series_hints and short_cjk_hints)
+        )
+        has_series_cands = need_series and bool(title_series_hints or is_original_title)
+        if not has_char_cands and not has_series_cands:
+            return
+
+        local_chars = local_vocab["characters"]
+        local_non_chars = local_vocab["series"] | local_vocab["general"]
+        eff_ips_map = local_ips_map if local_ips_map else local_vocab.get("ips", {})
+
+        found_chars = []
+        if has_char_cands:
+            # Resolve Latin slugs (Local 63k Danbooru vocab -> RAM -> SQLite -> Danbooru)
+            all_slugs = list(dict.fromkeys(s for grp in latin_groups for s in grp))
+            slugs_missing_ram = []
+            for s in all_slugs:
+                if s in self._mem_slug:
+                    continue
+                if s in local_chars:
+                    self._mem_slug[s] = True
+                    continue
+                if s in local_non_chars:
+                    self._mem_slug[s] = False
+                    continue
+                slugs_missing_ram.append(s)
+            if slugs_missing_ram:
+                db_c = DanbooruTagResolverWorker._load_cache_entries(cursor, [f"slug:{s}" for s in slugs_missing_ram])
+                slugs_api = []
+                for s in slugs_missing_ram:
+                    ck = f"slug:{s}"
+                    if ck in db_c:
+                        val, ts = db_c[ck]
+                        if val or (now - ts < self.NEGATIVE_CACHE_TTL):
+                            self._mem_slug[s] = bool(val)
+                            continue
+                    slugs_api.append(s)
+                if slugs_api and danbooru_client is not None and self.running:
+                    matched = danbooru_client.resolve_character_slugs_batch(slugs_api, cancel_check=lambda: not self.running)
+                    to_save = {}
+                    for s in slugs_api:
+                        ok = s in matched
+                        self._mem_slug[s] = ok
+                        to_save[f"slug:{s}"] = 1 if ok else 0
+                    with self._db_lock:
+                        DanbooruTagResolverWorker._save_cache_entries(conn, cursor, to_save)
+
+            # Resolve strict CJK full names (RAM -> SQLite -> Danbooru Wiki)
+            cjk_missing_ram = [n for n in cjk_names if n not in self._mem_cjk_char]
+            if cjk_missing_ram:
+                db_c = DanbooruTagResolverWorker._load_cache_entries(cursor, [f"cjk:{n}" for n in cjk_missing_ram])
+                cjk_api = []
+                for n in cjk_missing_ram:
+                    ck = f"cjk:{n}"
+                    if ck in db_c:
+                        val, ts = db_c[ck]
+                        if val or (now - ts < self.NEGATIVE_CACHE_TTL):
+                            self._mem_cjk_char[n] = val
+                            continue
+                    cjk_api.append(n)
+                if cjk_api and danbooru_client is not None and self.running:
+                    matched_map = danbooru_client.resolve_cjk_character_names_batch(cjk_api, cancel_check=lambda: not self.running)
+                    to_save = {}
+                    for n in cjk_api:
+                        v = matched_map.get(n)
+                        self._mem_cjk_char[n] = v
+                        to_save[f"cjk:{n}"] = v
+                    with self._db_lock:
+                        DanbooruTagResolverWorker._save_cache_entries(conn, cursor, to_save)
+
+            # Resolve unique Katakana >= 4 (RAM -> SQLite cjk_kata: -> Danbooru Wiki min_post_count=50)
+            kata_missing_ram = [n for n in katakana_names if n not in self._mem_cjk_kata]
+            if kata_missing_ram:
+                db_k = DanbooruTagResolverWorker._load_cache_entries(cursor, [f"cjk_kata:{n}" for n in kata_missing_ram])
+                kata_api = []
+                for n in kata_missing_ram:
+                    ck = f"cjk_kata:{n}"
+                    if ck in db_k:
+                        val, ts = db_k[ck]
+                        if val or (now - ts < self.NEGATIVE_CACHE_TTL):
+                            self._mem_cjk_kata[n] = val
+                            continue
+                    kata_api.append(n)
+                if kata_api and danbooru_client is not None and self.running:
+                    try:
+                        matched_k = danbooru_client.resolve_cjk_character_names_batch(
+                            kata_api,
+                            cancel_check=lambda: not self.running,
+                            min_post_count=50,
+                            local_ips_map=eff_ips_map,
+                        )
+                        to_save = {}
+                        for n in kata_api:
+                            v = matched_k.get(n)
+                            self._mem_cjk_kata[n] = v
+                            to_save[f"cjk_kata:{n}"] = v
+                        with self._db_lock:
+                            DanbooruTagResolverWorker._save_cache_entries(conn, cursor, to_save)
+                    except TypeError:
+                        pass
+
+            # Resolve series-scoped short CJK names when title OR AI gave a series hint
+            scoped_hints_tuple = tuple(sorted(active_series_hints)) if active_series_hints else ()
+            scoped_hints_str = ",".join(scoped_hints_tuple)
+            if scoped_hints_tuple and short_cjk_hints:
+                already_found_cjk = {n for n in cjk_names if self._mem_cjk_char.get(n)} | {
+                    n for n in katakana_names if self._mem_cjk_kata.get(n)
+                }
+                scoped_cands = [n for n in short_cjk_hints if n not in already_found_cjk]
+                scoped_missing_ram = [n for n in scoped_cands if (n, scoped_hints_tuple) not in self._mem_cjk_scoped]
+                if scoped_missing_ram:
+                    db_sc = DanbooruTagResolverWorker._load_cache_entries(
+                        cursor, [f"cjk_s:{scoped_hints_str}:{n}" for n in scoped_missing_ram]
+                    )
+                    scoped_api = []
+                    for n in scoped_missing_ram:
+                        ck = f"cjk_s:{scoped_hints_str}:{n}"
+                        if ck in db_sc:
+                            val, ts = db_sc[ck]
+                            if val or (now - ts < self.NEGATIVE_CACHE_TTL):
+                                self._mem_cjk_scoped[(n, scoped_hints_tuple)] = val
+                                continue
+                        scoped_api.append(n)
+                    if scoped_api and danbooru_client is not None and self.running:
+                        try:
+                            matched_sc = danbooru_client.resolve_cjk_character_names_batch(
+                                scoped_api,
+                                cancel_check=lambda: not self.running,
+                                min_post_count=1,
+                                series_hints_by_name={n: list(scoped_hints_tuple) for n in scoped_api},
+                                local_ips_map=eff_ips_map,
+                            )
+                            to_save = {}
+                            for n in scoped_api:
+                                v = matched_sc.get(n)
+                                self._mem_cjk_scoped[(n, scoped_hints_tuple)] = v
+                                to_save[f"cjk_s:{scoped_hints_str}:{n}"] = v
+                            with self._db_lock:
+                                DanbooruTagResolverWorker._save_cache_entries(conn, cursor, to_save)
+                        except TypeError:
+                            pass
+
+            seen_fc = set()
+            for grp in latin_groups:
+                collapsed = collapse_same_character_tags([s for s in grp if self._mem_slug.get(s)])
+                if collapsed and collapsed not in seen_fc:
+                    seen_fc.add(collapsed)
+                    found_chars.append(collapsed)
+            for sl_tag in resolve_single_and_series_latin_offline(single_latin, active_series_hints, local_vocab):
+                if sl_tag not in seen_fc:
+                    seen_fc.add(sl_tag)
+                    found_chars.append(sl_tag)
+            for n in cjk_names:
+                v = self._mem_cjk_char.get(n)
+                if v and v not in seen_fc:
+                    seen_fc.add(v)
+                    found_chars.append(v)
+            for n in katakana_names:
+                v = self._mem_cjk_kata.get(n)
+                if v and v not in seen_fc:
+                    seen_fc.add(v)
+                    found_chars.append(v)
+            if scoped_hints_tuple and short_cjk_hints:
+                for n in short_cjk_hints:
+                    v = self._mem_cjk_scoped.get((n, scoped_hints_tuple))
+                    if v and v not in seen_fc:
+                        seen_fc.add(v)
+                        found_chars.append(v)
+
+        # Resolve series for found characters + fallback to verified title series hints / OC original
+        existing_series = {s[0] for s in res.get("series", [])}
+        series_to_add = []
+        chars_api_series = []
+        for c in found_chars:
+            if c in self._mem_char_series:
+                for s_tag in self._mem_char_series[c]:
+                    if s_tag not in existing_series:
+                        existing_series.add(s_tag)
+                        series_to_add.append(s_tag)
+            elif c in eff_ips_map:
+                self._mem_char_series[c] = list(eff_ips_map[c])
+                for s_tag in self._mem_char_series[c]:
+                    if s_tag not in existing_series:
+                        existing_series.add(s_tag)
+                        series_to_add.append(s_tag)
+            else:
+                chars_api_series.append(c)
+
+        if chars_api_series and self.running:
+            db_cs = DanbooruTagResolverWorker._load_cache_entries(cursor, [f"char_series:{c}" for c in chars_api_series])
+            still_api = []
+            for c in chars_api_series:
+                ck = f"char_series:{c}"
+                if ck in db_cs:
+                    val, ts = db_cs[ck]
+                    if val or (now - ts < self.NEGATIVE_CACHE_TTL):
+                        self._mem_char_series[c] = list(val or [])
+                        continue
+                still_api.append(c)
+            if still_api and danbooru_client is not None and self.running:
+                api_s = danbooru_client.resolve_series_for_characters(
+                    still_api, local_ips_map=eff_ips_map, cancel_check=lambda: not self.running
+                )
+                to_save = {}
+                for c in still_api:
+                    s_list = api_s.get(c, [])
+                    self._mem_char_series[c] = s_list
+                    to_save[f"char_series:{c}"] = s_list
+                with self._db_lock:
+                    DanbooruTagResolverWorker._save_cache_entries(conn, cursor, to_save)
+            for c in chars_api_series:
+                for s_tag in self._mem_char_series.get(c, []):
+                    if s_tag not in existing_series:
+                        existing_series.add(s_tag)
+                        series_to_add.append(s_tag)
+
+        # Fill Unknown Series directly from verified title series hints (0ms offline)
+        if not existing_series and title_series_hints:
+            for s_tag in title_series_hints:
+                if s_tag not in existing_series:
+                    existing_series.add(s_tag)
+                    series_to_add.append(s_tag)
+
+        # Tag explicit OC / Original titles as 'original' when no character or other series matched
+        if not existing_series and is_original_title and not res.get("characters") and not found_chars:
+            existing_series.add("original")
+            series_to_add.append("original")
+
+        if not found_chars and not series_to_add:
+            return
+
+        for c in found_chars:
+            res["characters"].append((c, 0.95))
+            res["all_tags"].append((c, 4, 0.95))
+        for s_tag in series_to_add:
+            res["series"].append((s_tag, 0.95))
+            res["all_tags"].append((s_tag, 3, 0.95))
+
+    def _tag_files_with_ai(self, conn, cursor, file_paths, on_tagged_cb, danbooru_client=None, local_ips_map=None):
+        """Runs Tier 3 AI inference on missed files (+ optional Filename/Wiki character assist) and commits thread-safely."""
+        if not file_paths or not self.running or not self.run_ai_tier:
+            return 0, 0
+        tagger = self._ensure_ai_tagger()
+        if tagger is None:
+            return 0, 0
+
+        tagged_cnt = 0
+        err_cnt = 0
+        b_size = self._ai_batch_cap
+        now = time.time()
+        ips_map = local_ips_map if local_ips_map is not None else {}
+
+        for start_i in range(0, len(file_paths), b_size):
+            self._wait_if_paused()
+            if not self.running:
+                break
+            chunk_paths = file_paths[start_i:start_i + b_size]
+            valid_items = []
+            for fp in chunk_paths:
+                tensor = None
+                try:
+                    if os.path.exists(fp):
+                        ext = os.path.splitext(fp)[1].lower()
+                        if _CV2_AVAILABLE and ext in ('.jpg', '.jpeg', '.png', '.webp', '.bmp'):
+                            if self._ai_is_heterogeneous:
+                                tensor = decode_image_cv2_multi(fp, self._ai_sub_specs)
+                            else:
+                                tensor = decode_image_cv2_for_wd14(
+                                    fp,
+                                    target_size=self._ai_target_size,
+                                    target_dtype=self._ai_target_dtype,
+                                    nchw=self._ai_is_nchw,
+                                    preprocess_mode=self._ai_preprocess_mode,
+                                )
+                            if tensor is None:
+                                tensor = tagger.prepare_media_tensor(fp)
+                        else:
+                            tensor = tagger.prepare_media_tensor(fp)
+                except Exception:
+                    tensor = None
+
+                if tensor is not None:
+                    valid_items.append((fp, tensor))
+                else:
+                    err_cnt += 1
+                    on_tagged_cb(fp, None)
+
+            if not valid_items:
+                continue
+
+            try:
+                fps_list, tensors = zip(*valid_items)
+                if isinstance(tensors[0], dict):
+                    stacked = {k: np.concatenate([td[k] for td in tensors], axis=0) for k in tensors[0].keys()}
+                else:
+                    stacked = np.concatenate(tensors, axis=0)
+
+                batch_results = tagger.predict_tensor_batch(
+                    stacked,
+                    char_threshold=self.char_threshold,
+                    gen_threshold=self.gen_threshold,
+                    threshold_mode=self.threshold_mode,
+                )
+                insert_rows = []
+                for fp, res in zip(fps_list, batch_results):
+                    if res and res.get("all_tags"):
+                        if not res.get("characters") or not res.get("series"):
+                            try:
+                                self._enrich_unknown_chars_from_title(conn, cursor, danbooru_client, ips_map, fp, res, now)
+                            except Exception:
+                                pass
+                        for tag_name, cat_id, conf in res["all_tags"]:
+                            insert_rows.append((fp, tag_name, cat_id, conf))
+                        tagged_cnt += 1
+                    else:
+                        err_cnt += 1
+                    on_tagged_cb(fp, res)
+
+                if insert_rows:
+                    with self._db_lock:
+                        cursor.executemany(
+                            "INSERT OR REPLACE INTO file_tags (path, tag_name, category, confidence) VALUES (?, ?, ?, ?)",
+                            insert_rows
+                        )
+                        conn.commit()
+            except Exception as e:
+                logging.error(f"[Tier 3 AI Inline] Batch inference error: {e}")
+                err_cnt += len(valid_items)
+                for fp, _ in valid_items:
+                    on_tagged_cb(fp, None)
+
+        return tagged_cnt, err_cnt
+
+    def pause(self):
+        with self._pause_cond:
+            self.is_paused = True
+            _safe_emit(self.signals.paused, True)
+
+    def resume(self):
+        with self._pause_cond:
+            self.is_paused = False
+            self._pause_cond.notify_all()
+            _safe_emit(self.signals.paused, False)
+
+    def stop(self):
+        self._user_stopped = True
+        self.running = False
+        with self._pause_cond:
+            self.is_paused = False
+            self._pause_cond.notify_all()
+
+    def _wait_if_paused(self):
+        with self._pause_cond:
+            while self.is_paused and self.running:
+                self._pause_cond.wait(0.2)
+
+    def _interruptible_sleep(self, seconds, step=0.2):
+        elapsed = 0.0
+        while self.running and elapsed < seconds:
+            self._wait_if_paused()
+            if not self.running:
+                break
+            time.sleep(min(step, seconds - elapsed))
+            elapsed += step
+
+    def _collect_untagged_files(self, cursor):
+        search_folder = self.root_path
+        if not search_folder and self.db_file == DB_FILE:
+            try:
+                search_folder = load_app_config().get('last_folder')
+            except Exception:
+                pass
+
+        disk_files = []
+        if search_folder and os.path.exists(search_folder):
+            for dirpath, _, filenames in os.walk(search_folder):
+                if not self.running:
+                    break
+                for fn in filenames:
+                    if not fn.startswith('.') and os.path.splitext(fn)[1].lower() in ALL_MEDIA_EXT:
+                        disk_files.append(os.path.join(dirpath, fn))
+
+        if not disk_files:
+            if self.root_path:
+                prefix = self.root_path + os.sep
+                prefix_upper = prefix + "\uffff"
+                cursor.execute("SELECT path FROM file_index WHERE path >= ? AND path < ? ORDER BY mtime DESC", (prefix, prefix_upper))
+            else:
+                cursor.execute("SELECT path FROM file_index ORDER BY mtime DESC")
+            disk_files = [row[0] for row in cursor.fetchall()]
+
+        if self.root_path:
+            prefix = self.root_path + os.sep
+            prefix_upper = prefix + "\uffff"
+            cursor.execute(
+                "SELECT DISTINCT path FROM file_tags WHERE path >= ? AND path < ? AND tag_name != '__none__' AND category NOT IN (10, 11, 99)",
+                (prefix, prefix_upper)
+            )
+        else:
+            cursor.execute("SELECT DISTINCT path FROM file_tags WHERE tag_name != '__none__' AND category NOT IN (10, 11, 99)")
+        tagged_set = {row[0] for row in cursor.fetchall()}
+
+        untagged = [f for f in disk_files if f not in tagged_set]
+        return untagged, len(disk_files), len(tagged_set)
+
+    @staticmethod
+    def _match_full_danbooru_post(posts, page_index):
+        """
+        Matches a Danbooru post with FULL tags (character/series/general/rating) to a local file.
+        Strictly avoids copying page-specific general tags from _p0 onto a different page _pK.
+        """
+        if not posts:
+            return None
+
+        def _has_tags(p):
+            return bool(p.get("characters") or p.get("series") or p.get("general"))
+
+        # 1. Exact _p<N> match
+        if page_index is not None:
+            for p in posts:
+                if p.get("page") == page_index and _has_tags(p):
+                    return p
+
+        # 2. Standalone file (no _pN suffix or ugoira) -> match unnumbered or page 0 post
+        if page_index is None:
+            for p in posts:
+                if p.get("page") is None and _has_tags(p):
+                    return p
+            for p in posts:
+                if p.get("page") == 0 and _has_tags(p):
+                    return p
+
+        # 3. _p0 matching an unnumbered Danbooru source URL (e.g. pixiv.net/artworks/ID)
+        if page_index == 0:
+            for p in posts:
+                if p.get("page") is None and _has_tags(p):
+                    return p
+
+        return None
+
+    def _normalize_pixiv_batch(self, conn, cursor, client, local_ips_map, pixiv_payloads_by_id, now, local_vocab=None):
+        """
+        Normalizes a batch of Pixiv public API payloads into Danbooru-compatible
+        (characters, series, general, rating) using:
+          1) Local offline Danbooru vocabulary (~63k official tags in RAM — 0ms, 0 API calls)
+          2) In-memory + SQLite persistent Danbooru Wiki & Tag cache
+          3) Danbooru Wiki / Tags API ONLY for remaining uncached rare/Japanese terms
+        """
+        vocab = local_vocab if local_vocab is not None else load_local_danbooru_vocab()
+        local_chars = vocab.get("characters") or set()
+        local_non_chars = (vocab.get("series") or set()) | (vocab.get("general") or set())
+
+        all_cjk_terms = []
+        seen_cjk = set()
+        all_latin_slugs = []
+        seen_slugs = set()
+        offline_hits = {}  # (raw, en) -> (cat, tag)
+
+        for pid, payload in pixiv_payloads_by_id.items():
+            if not payload or payload.get("status") != "ok":
+                continue
+            for t in payload.get("tags") or []:
+                raw = str(t.get("tag") or "").strip()
+                en = str(t.get("en") or "").strip()
+                raw_low = raw.lower()
+                if not raw or raw_low in ("r-18", "r-18g", "r18", "r18g") or raw in ("オリジナル",) or raw_low == "original":
+                    continue
+
+                pair_key = (raw, en)
+                if pair_key not in offline_hits:
+                    offline_hits[pair_key] = classify_pixiv_tag_offline(raw, en, vocab)
+
+                # If already classified offline via 63k Danbooru vocab, skip Danbooru Wiki/Tags API completely!
+                if offline_hits[pair_key] is not None:
+                    continue
+
+                if not raw.isascii() and len(raw) >= 2 and raw not in seen_cjk:
+                    seen_cjk.add(raw)
+                    all_cjk_terms.append(raw)
+                if en:
+                    cand = extract_character_candidates_from_title(en)
+                    for grp in cand["latin_groups"]:
+                        for s in grp:
+                            if s not in seen_slugs and s not in local_chars and s not in local_non_chars:
+                                seen_slugs.add(s)
+                                all_latin_slugs.append(s)
+
+        # 1. Resolve CJK -> Character (cat 4) via RAM -> SQLite -> Danbooru Wiki
+        cjk_char_map = {}
+        cjk_missing_ram = []
+        for term in all_cjk_terms:
+            if term in self._mem_cjk_char:
+                cjk_char_map[term] = self._mem_cjk_char[term]
+            else:
+                cjk_missing_ram.append(term)
+        cjk_char_cached = DanbooruTagResolverWorker._load_cache_entries(cursor, [f"cjk:{t}" for t in cjk_missing_ram]) if cjk_missing_ram else {}
+        cjk_char_query = []
+        for term in cjk_missing_ram:
+            ck = f"cjk:{term}"
+            if ck in cjk_char_cached:
+                val, ts = cjk_char_cached[ck]
+                if val or (now - ts < self.NEGATIVE_CACHE_TTL):
+                    cjk_char_map[term] = val
+                    self._mem_cjk_char[term] = val
+                    continue
+            cjk_char_query.append(term)
+        if cjk_char_query and self.running:
+            fetched_cjk_char = client.resolve_cjk_character_names_batch(cjk_char_query, cancel_check=lambda: not self.running)
+            to_save = {}
+            for term in cjk_char_query:
+                v = fetched_cjk_char.get(term)
+                cjk_char_map[term] = v
+                self._mem_cjk_char[term] = v
+                to_save[f"cjk:{term}"] = v
+            with self._db_lock:
+                DanbooruTagResolverWorker._save_cache_entries(conn, cursor, to_save)
+
+        # 2. Resolve remaining CJK -> Copyright/Series (cat 3) via RAM -> SQLite -> Danbooru Wiki
+        remaining_cjk_for_series = [t for t in all_cjk_terms if not cjk_char_map.get(t)]
+        cjk_series_map = {}
+        cjk_ser_missing_ram = []
+        for term in remaining_cjk_for_series:
+            if term in self._mem_cjk_series:
+                cjk_series_map[term] = self._mem_cjk_series[term]
+            else:
+                cjk_ser_missing_ram.append(term)
+        cjk_ser_cached = DanbooruTagResolverWorker._load_cache_entries(cursor, [f"cjk_series:{t}" for t in cjk_ser_missing_ram]) if cjk_ser_missing_ram else {}
+        cjk_ser_query = []
+        for term in cjk_ser_missing_ram:
+            ck = f"cjk_series:{term}"
+            if ck in cjk_ser_cached:
+                val, ts = cjk_ser_cached[ck]
+                if val or (now - ts < self.NEGATIVE_CACHE_TTL):
+                    cjk_series_map[term] = val
+                    self._mem_cjk_series[term] = val
+                    continue
+            cjk_ser_query.append(term)
+        if cjk_ser_query and self.running:
+            fetched_cjk_ser = client.resolve_cjk_copyright_names_batch(cjk_ser_query, cancel_check=lambda: not self.running)
+            to_save = {}
+            for term in cjk_ser_query:
+                v = fetched_cjk_ser.get(term)
+                cjk_series_map[term] = v
+                self._mem_cjk_series[term] = v
+                to_save[f"cjk_series:{term}"] = v
+            with self._db_lock:
+                DanbooruTagResolverWorker._save_cache_entries(conn, cursor, to_save)
+
+        # 3. Resolve Latin character slugs from Pixiv English translations
+        slug_valid = {}
+        slug_missing_ram = []
+        for s in all_latin_slugs:
+            if s in self._mem_slug:
+                slug_valid[s] = self._mem_slug[s]
+            else:
+                slug_missing_ram.append(s)
+        slug_cached = DanbooruTagResolverWorker._load_cache_entries(cursor, [f"slug:{s}" for s in slug_missing_ram]) if slug_missing_ram else {}
+        slug_query = []
+        for s in slug_missing_ram:
+            ck = f"slug:{s}"
+            if ck in slug_cached:
+                val, ts = slug_cached[ck]
+                if val or (now - ts < self.NEGATIVE_CACHE_TTL):
+                    slug_valid[s] = bool(val)
+                    self._mem_slug[s] = bool(val)
+                    continue
+            slug_query.append(s)
+        if slug_query and self.running:
+            matched_slugs = client.resolve_character_slugs_batch(slug_query, cancel_check=lambda: not self.running)
+            to_save = {}
+            for s in slug_query:
+                ok = s in matched_slugs
+                slug_valid[s] = ok
+                self._mem_slug[s] = ok
+                to_save[f"slug:{s}"] = 1 if ok else 0
+            with self._db_lock:
+                DanbooruTagResolverWorker._save_cache_entries(conn, cursor, to_save)
+
+        # 4. Assemble normalized tag sets per Illust ID
+        from query_parser import NSFW_EXPLICIT_TAGS, SENSITIVE_ECCHI_TAGS
+        explicit_set = set(NSFW_EXPLICIT_TAGS)
+        sensitive_set = set(SENSITIVE_ECCHI_TAGS)
+
+        normalized_by_id = {}
+        for pid, payload in pixiv_payloads_by_id.items():
+            if not payload or payload.get("status") != "ok":
+                continue
+            chars, seen_c = [], set()
+            series, seen_s = [], set()
+            general, seen_g = [], set()
+            has_original = False
+            raw_r18 = int(payload.get("x_restrict") or 0) >= 1
+
+            for t in payload.get("tags") or []:
+                raw = str(t.get("tag") or "").strip()
+                en = str(t.get("en") or "").strip()
+                raw_low = raw.lower()
+                if raw_low in ("r-18", "r-18g", "r18", "r18g"):
+                    raw_r18 = True
+                    continue
+                if raw in ("オリジナル",) or raw_low == "original":
+                    has_original = True
+                    continue
+
+                # 0ms Offline local Danbooru vocabulary classification
+                off_hit = offline_hits.get((raw, en))
+                if off_hit is not None:
+                    off_cat, off_tag = off_hit
+                    if off_cat == 4:
+                        if off_tag not in seen_c:
+                            seen_c.add(off_tag)
+                            chars.append(off_tag)
+                            for ip_s in local_ips_map.get(off_tag, ()):
+                                if ip_s not in seen_s:
+                                    seen_s.add(ip_s)
+                                    series.append(ip_s)
+                        continue
+                    elif off_cat == 3:
+                        if off_tag not in seen_s:
+                            seen_s.add(off_tag)
+                            series.append(off_tag)
+                        continue
+                    elif off_cat == 0:
+                        if off_tag not in seen_g:
+                            seen_g.add(off_tag)
+                            general.append(off_tag)
+                        continue
+
+                matched_char = cjk_char_map.get(raw)
+                if not matched_char and en:
+                    cand = extract_character_candidates_from_title(en)
+                    for grp in cand["latin_groups"]:
+                        valid_in_grp = [s for s in grp if slug_valid.get(s)]
+                        collapsed = collapse_same_character_tags(valid_in_grp)
+                        if collapsed:
+                            matched_char = collapsed
+                            break
+
+                if matched_char:
+                    if matched_char not in seen_c:
+                        seen_c.add(matched_char)
+                        chars.append(matched_char)
+                        for ip_s in local_ips_map.get(matched_char, ()):
+                            if ip_s not in seen_s:
+                                seen_s.add(ip_s)
+                                series.append(ip_s)
+                    continue
+
+                matched_series = cjk_series_map.get(raw)
+                if matched_series:
+                    if matched_series not in seen_s:
+                        seen_s.add(matched_series)
+                        series.append(matched_series)
+                    continue
+
+                gen_tag = normalize_pixiv_tag_to_general(raw, en)
+                if gen_tag and gen_tag not in seen_g:
+                    seen_g.add(gen_tag)
+                    general.append(gen_tag)
+
+            if has_original and not series:
+                series.append("original")
+
+            if not (chars or series or general):
+                continue
+
+            if raw_r18 or (seen_g & explicit_set):
+                rating = "explicit"
+            elif seen_g & sensitive_set:
+                rating = "sensitive"
+            else:
+                rating = "general"
+
+            normalized_by_id[pid] = {
+                "characters": chars,
+                "series": series,
+                "general": general,
+                "rating": rating,
+            }
+
+        return normalized_by_id
+
+    def run_cascade(self):
+        """
+        True 3-Lane Parallel Pipeline:
+          - Lane 1 (Danbooru Thread): Prioritizes uncached Danbooru folders (60 IDs/req) while
+            immediately routing cached-empty IDs to Lane 2 so Danbooru pulls ~48% of the library fast.
+          - Lane 2 (Pixiv Thread): Sweeps artist folders via 48-ID anonymous `profile/illusts` batch
+            first; remaining IDs either go to polite per-ID `/ajax/illust/{id}` (Standard) or jump
+            directly to Lane 3 (Fast Batch-Only mode).
+          - Lane 3 (GPU AI + Filename/Wiki Thread): Runs All Best 3-in-1 + strict Filename/Wiki
+            character matcher continuously in parallel with Danbooru & Pixiv.
+        """
+        start_time = time.time()
+        conn_main = get_thread_local_conn(self.db_file, timeout=30.0)
+        cursor_main = conn_main.cursor()
+        with self._db_lock:
+            DanbooruTagResolverWorker._ensure_cache_table(cursor_main)
+            conn_main.commit()
+
+        mode_desc = "⚡ โหมดเร่งสปีด (3-Lane ขนาน + Pixiv Batch 48 + Wiki/AI)" if self.pixiv_batch_only else "🚀 โหมด 3-Lane ขนานเต็มรูปแบบ (Danbooru || Pixiv Batch 48 + เก็บตก || AI)"
+        _safe_emit(self.signals.model_loading, f"{mode_desc}...")
+        untagged_files, total_files, already_tagged = self._collect_untagged_files(cursor_main)
+        if not self.running:
+            return 0, 0, 0.0
+
+        total_target_files = len(untagged_files)
+        _safe_emit(
+            self.signals.log,
+            f"{mode_desc}: พบไฟล์ที่ยังไม่มีแท็ก {total_target_files:,} ไฟล์ "
+            f"(ข้าม {already_tagged:,} ไฟล์ที่มีแท็กแล้ว จากทั้งหมด {total_files:,} ไฟล์)"
+        )
+        if total_target_files == 0:
+            _safe_emit(self.signals.log, "✨ ไฟล์ทั้งหมดในขอบเขตมีแท็กครบถ้วนแล้ว!")
+            return 0, 0, 0.0
+
+        untagged_files.sort(key=lambda p: (os.path.dirname(p), p))
+
+        own_danbooru = self._external_danbooru_client is None
+        danbooru_client = self._external_danbooru_client if self._external_danbooru_client is not None else DanbooruClient()
+        local_vocab = load_local_danbooru_vocab()
+        local_ips_map = local_vocab.get("ips", {})
+        if local_vocab["characters"] or local_vocab["general"]:
+            _safe_emit(
+                self.signals.log,
+                f"📚 โหลดคลังคำศัพท์ Danbooru ในเครื่องแล้ว: ตัวละคร {len(local_vocab['characters']):,} | "
+                f"เรื่อง {len(local_vocab['series']):,} | แท็กทั่วไป {len(local_vocab['general']):,} รายการ (เช็กออฟไลน์ 0ms)"
+            )
+        fetch_single_fn = self._pixiv_fetcher if self._pixiv_fetcher is not None else fetch_pixiv_public_illust_tags
+        fetch_batch_fn = self._pixiv_batch_fetcher if self._pixiv_batch_fetcher is not None else fetch_pixiv_artist_illusts_batch
+        d_min, d_max = self.pixiv_delay_range
+
+        counters = {
+            "t1": 0, "t2": 0, "t3": 0,
+            "errors": 0, "processed": 0,
+            "px_batch_hits": 0, "px_ratelimited": False,
+        }
+        now = time.time()
+
+        def _advance_progress(fp_or_label):
+            with self._stat_lock:
+                counters["processed"] += 1
+                done = counters["processed"]
+            elapsed_now = max(0.001, time.time() - start_time)
+            fps = done / elapsed_now
+            eta = max(0.0, (total_target_files - done) / fps) if fps > 0 else 0.0
+            _safe_emit(
+                self.signals.progress,
+                min(done, total_target_files),
+                total_target_files,
+                os.path.basename(fp_or_label),
+                fps,
+                eta
+            )
+
+        def _put_safe(q_obj, item):
+            while self.running:
+                try:
+                    q_obj.put(item, timeout=0.2)
+                    return True
+                except queue.Full:
+                    continue
+            return False
+
+        def _group_missed_by_artist(missed_pairs):
+            """Groups [(iid, fps)] into [(artist_id, [(iid, fps), ...])] chunks of <= 48 IDs."""
+            by_artist = {}
+            order = []
+            for iid, fps in missed_pairs:
+                parent_name = os.path.basename(os.path.dirname(fps[0])) if fps else ""
+                aid = parent_name if parent_name.isdigit() else ""
+                if aid not in by_artist:
+                    by_artist[aid] = []
+                    order.append(aid)
+                by_artist[aid].append((iid, fps))
+            out = []
+            for aid in order:
+                items = by_artist[aid]
+                for i in range(0, len(items), 48):
+                    out.append((aid, items[i:i + 48]))
+            return out
+
+        def _commit_danbooru_matches(conn, cursor, iid_list, posts_by_id_map):
+            dan_rows = []
+            missed_pairs = []
+            matched_cnt = 0
+            for iid in iid_list:
+                plist = posts_by_id_map.get(iid, [])
+                missed_fps = []
+                for fp in files_by_id.get(iid, []):
+                    match = self._match_full_danbooru_post(plist, parsed_info[fp].get("page_index")) if plist else None
+                    if match:
+                        chars = match.get("characters") or []
+                        series = match.get("series") or []
+                        general = match.get("general") or []
+                        rating = match.get("rating") or "general"
+                        for c in chars:
+                            dan_rows.append((fp, c, 4, 1.0))
+                        for s in series:
+                            dan_rows.append((fp, s, 3, 1.0))
+                        for g in general:
+                            dan_rows.append((fp, g, 0, 1.0))
+                        dan_rows.append((fp, rating, 5, 1.0))
+                        matched_cnt += 1
+                        with self._stat_lock:
+                            counters["t1"] += 1
+                        _safe_emit(
+                            self.signals.item_tagged,
+                            fp,
+                            [(c, 1.0) for c in chars],
+                            [(s, 1.0) for s in series],
+                            [(g, 1.0) for g in general[:8]],
+                            rating
+                        )
+                        _advance_progress(fp)
+                    else:
+                        missed_fps.append(fp)
+                if missed_fps:
+                    missed_pairs.append((iid, missed_fps))
+            if dan_rows:
+                with self._db_lock:
+                    cursor.executemany(
+                        "INSERT OR REPLACE INTO file_tags (path, tag_name, category, confidence) VALUES (?, ?, ?, ?)",
+                        dan_rows
+                    )
+                    conn.commit()
+            return matched_cnt, missed_pairs
+
+        try:
+            # Parse filenames once & group by Illust ID
+            parsed_info = {}
+            files_by_id = {}
+            unique_ids = []
+            non_pixiv_files = []
+            for fp in untagged_files:
+                info = parse_pixiv_filename_info(os.path.basename(fp))
+                parsed_info[fp] = info
+                iid = info.get("illust_id")
+                if iid:
+                    if iid not in files_by_id:
+                        files_by_id[iid] = []
+                        unique_ids.append(iid)
+                    files_by_id[iid].append(fp)
+                else:
+                    non_pixiv_files.append(fp)
+
+            # Smart Danbooru Priority Split:
+            # - Cached positive hits -> commit immediately
+            # - Cached empty ([]) -> route straight to Lane 2 (Pixiv) at t=0
+            # - Uncached IDs -> Lane 1 (Danbooru) fetches immediately without waiting behind cached misses!
+            cached_dan_all = DanbooruTagResolverWorker._load_cache_entries(
+                cursor_main, [f"danbooru_full:{iid}" for iid in unique_ids]
+            ) if unique_ids else {}
+
+            cached_hit_posts = {}
+            cached_hit_ids = []
+            cached_empty_missed = []
+            uncached_dan_ids = []
+
+            for iid in unique_ids:
+                ck = f"danbooru_full:{iid}"
+                if ck in cached_dan_all:
+                    payload, ts = cached_dan_all[ck]
+                    if payload:
+                        cached_hit_posts[iid] = payload
+                        cached_hit_ids.append(iid)
+                        continue
+                    if now - ts < self.NEGATIVE_CACHE_TTL:
+                        cached_empty_missed.append((iid, files_by_id[iid]))
+                        continue
+                uncached_dan_ids.append(iid)
+
+            if cached_hit_ids:
+                _, leftover_from_hits = _commit_danbooru_matches(conn_main, cursor_main, cached_hit_ids, cached_hit_posts)
+                cached_empty_missed.extend(leftover_from_hits)
+                invalidate_tag_stats_cache(self.db_file)
+
+            pre_cached_pixiv_groups = _group_missed_by_artist(cached_empty_missed)
+            _safe_emit(
+                self.signals.log,
+                f"⚡ แยกคิวขนาน 3 สาย: Danbooru ใหม่ {len(uncached_dan_ids):,} IDs || "
+                f"คิว Pixiv รอเก็บตกทันที {len(cached_empty_missed):,} IDs || ไฟล์ไม่มีเลข Pixiv {len(non_pixiv_files):,} ไฟล์"
+            )
+
+            pixiv_queue = queue.Queue(maxsize=400)
+            ai_queue = queue.Queue(maxsize=256)
+
+            # -----------------------------------------------------------------
+            # LANE 1: DANBOORU FULL TAGS THREAD (60 IDs/Req, Runs Independently)
+            # -----------------------------------------------------------------
+            def _danbooru_lane():
+                conn_d = get_thread_local_conn(self.db_file, timeout=30.0)
+                cur_d = conn_d.cursor()
+                total_batches = (len(uncached_dan_ids) + self.wave_size - 1) // self.wave_size if uncached_dan_ids else 0
+                try:
+                    for b_idx, start_i in enumerate(range(0, len(uncached_dan_ids), self.wave_size), start=1):
+                        self._wait_if_paused()
+                        if not self.running:
+                            break
+                        chunk = uncached_dan_ids[start_i:start_i + self.wave_size]
+                        fetched = {}
+                        try:
+                            fetched = danbooru_client.fetch_posts_by_pixiv_ids(
+                                chunk,
+                                cancel_check=lambda: not self.running,
+                                include_general=True
+                            )
+                            to_cache = {f"danbooru_full:{iid}": fetched.get(iid, []) for iid in chunk}
+                            with self._db_lock:
+                                DanbooruTagResolverWorker._save_cache_entries(conn_d, cur_d, to_cache)
+                        except Exception as e:
+                            with self._stat_lock:
+                                counters["errors"] += 1
+                            logging.warning(f"[Lane 1 Danbooru] Batch {b_idx} error: {e}")
+                            fetched = {iid: [] for iid in chunk}
+
+                        _, missed_pairs = _commit_danbooru_matches(conn_d, cur_d, chunk, fetched)
+                        for grp in _group_missed_by_artist(missed_pairs):
+                            if not _put_safe(pixiv_queue, grp):
+                                break
+
+                        if b_idx % 5 == 0 or b_idx == total_batches:
+                            invalidate_tag_stats_cache(self.db_file)
+                            with self._stat_lock:
+                                t1, t2, t3, proc = counters["t1"], counters["t2"], counters["t3"], counters["processed"]
+                            _safe_emit(
+                                self.signals.log,
+                                f"🌐 [Lane 1 Danbooru] ชุด {b_idx}/{total_batches} | Danbooru: {t1:,} | Pixiv: {t2:,} | AI: {t3:,} ({min(proc, total_target_files):,}/{total_target_files:,})"
+                            )
+                finally:
+                    while True:
+                        try:
+                            pixiv_queue.put(None, timeout=0.2)
+                            break
+                        except queue.Full:
+                            if not self.running:
+                                try: pixiv_queue.get_nowait()
+                                except queue.Empty: pass
+
+            # -----------------------------------------------------------------
+            # LANE 2: PIXIV THREAD (48-ID Artist Batch First + Optional Per-ID)
+            # -----------------------------------------------------------------
+            def _pixiv_lane():
+                conn_p = get_thread_local_conn(self.db_file, timeout=30.0)
+                cur_p = conn_p.cursor()
+                px_session = requests.Session()
+                last_px_ts = 0.0
+                px_req_cnt = 0
+                consecutive_429 = 0
+                pending_ok = {}  # iid -> (payload, fps)
+
+                def _polite_px_wait():
+                    nonlocal last_px_ts, px_req_cnt
+                    if last_px_ts > 0.0 and d_max > 0.0:
+                        if px_req_cnt > 0 and px_req_cnt % 25 == 0:
+                            gap = random.uniform(max(d_max, 4.5), max(d_max * 2.8, 8.0))
+                        else:
+                            gap = random.uniform(d_min, d_max)
+                        elapsed_px = time.time() - last_px_ts
+                        if elapsed_px < gap:
+                            self._interruptible_sleep(gap - elapsed_px)
+
+                def _flush_pending_ok():
+                    if not pending_ok:
+                        return
+                    payload_only = {k: v[0] for k, v in pending_ok.items()}
+                    norm_map = self._normalize_pixiv_batch(conn_p, cur_p, danbooru_client, local_ips_map, payload_only, now, local_vocab=local_vocab)
+                    px_rows = []
+                    ai_fallback = []
+                    for pid, (_, fps_for_pid) in pending_ok.items():
+                        ntags = norm_map.get(pid)
+                        if not ntags:
+                            ai_fallback.extend(fps_for_pid)
+                            continue
+                        chars = ntags["characters"]
+                        series = ntags["series"]
+                        general = ntags["general"]
+                        rating = ntags["rating"]
+                        for fp in fps_for_pid:
+                            for c in chars:
+                                px_rows.append((fp, c, 4, 0.98))
+                            for s in series:
+                                px_rows.append((fp, s, 3, 0.98))
+                            for g in general:
+                                px_rows.append((fp, g, 0, 0.90))
+                            px_rows.append((fp, rating, 5, 0.95))
+                            with self._stat_lock:
+                                counters["t2"] += 1
+                            _safe_emit(
+                                self.signals.item_tagged,
+                                fp,
+                                [(c, 0.98) for c in chars],
+                                [(s, 0.98) for s in series],
+                                [(g, 0.90) for g in general[:8]],
+                                rating
+                            )
+                            _advance_progress(fp)
+
+                    if px_rows:
+                        with self._db_lock:
+                            cur_p.executemany(
+                                "INSERT OR REPLACE INTO file_tags (path, tag_name, category, confidence) VALUES (?, ?, ?, ?)",
+                                px_rows
+                            )
+                            conn_p.commit()
+                    pending_ok.clear()
+                    if ai_fallback:
+                        _put_safe(ai_queue, ai_fallback)
+
+                def _process_artist_group(artist_id, items_list):
+                    nonlocal last_px_ts, px_req_cnt, consecutive_429
+                    if not items_list or not self.running:
+                        return
+
+                    cached_px = DanbooruTagResolverWorker._load_cache_entries(
+                        cur_p, [f"pixiv_meta:{iid}" for iid, _ in items_list]
+                    )
+                    uncached_items = []
+                    for iid, fps in items_list:
+                        ck = f"pixiv_meta:{iid}"
+                        if ck in cached_px:
+                            payload, ts = cached_px[ck]
+                            if isinstance(payload, dict):
+                                if payload.get("status") == "ok":
+                                    pending_ok[iid] = (payload, fps)
+                                    if len(pending_ok) >= 12:
+                                        _flush_pending_ok()
+                                    continue
+                                if payload.get("status") == "not_found" and (now - ts < self.NEGATIVE_CACHE_TTL):
+                                    _put_safe(ai_queue, fps)
+                                    continue
+                        uncached_items.append((iid, fps))
+
+                    if not uncached_items or not self.running or counters["px_ratelimited"]:
+                        return
+
+                    # 2A. Try 48-ID Artist Batch Endpoint FIRST (1 anonymous request sweeps all SFW works!)
+                    remaining_after_batch = uncached_items
+                    if artist_id and artist_id.isdigit() and (len(uncached_items) >= 2 or self.pixiv_batch_only):
+                        self._wait_if_paused()
+                        if not self.running:
+                            return
+                        _polite_px_wait()
+                        if not self.running:
+                            return
+                        b_res = fetch_batch_fn(artist_id, [iid for iid, _ in uncached_items], session=px_session)
+                        last_px_ts = time.time()
+                        px_req_cnt += 1
+
+                        if b_res.get("status") == "rate_limited":
+                            consecutive_429 += 1
+                            wait_s = min(120.0, 30.0 * (2 ** (consecutive_429 - 1)))
+                            _safe_emit(self.signals.log, f"⚠️ [Lane 2 Pixiv Batch] 429 ครั้งที่ {consecutive_429}/3 — พัก {int(wait_s)} วิ...")
+                            if consecutive_429 >= 3:
+                                counters["px_ratelimited"] = True
+                                return
+                            self._interruptible_sleep(wait_s)
+                        else:
+                            consecutive_429 = 0
+                            works_map = b_res.get("works") or {}
+                            if works_map:
+                                to_save = {}
+                                still_left = []
+                                for iid, fps in uncached_items:
+                                    w_payload = works_map.get(iid)
+                                    if w_payload and w_payload.get("status") == "ok":
+                                        to_save[f"pixiv_meta:{iid}"] = w_payload
+                                        pending_ok[iid] = (w_payload, fps)
+                                        with self._stat_lock:
+                                            counters["px_batch_hits"] += 1
+                                    else:
+                                        still_left.append((iid, fps))
+                                if to_save:
+                                    with self._db_lock:
+                                        DanbooruTagResolverWorker._save_cache_entries(conn_p, cur_p, to_save)
+                                if len(pending_ok) >= 12:
+                                    _flush_pending_ok()
+                                remaining_after_batch = still_left
+
+                    if not remaining_after_batch or not self.running:
+                        return
+
+                    # 2B. Fast Batch-Only Mode: skip per-ID Pixiv requests -> route straight to Lane 3 (AI + Filename/Wiki)
+                    if self.pixiv_batch_only:
+                        ai_batch_fps = [fp for _, fps in remaining_after_batch for fp in fps]
+                        if ai_batch_fps:
+                            _put_safe(ai_queue, ai_batch_fps)
+                        return
+
+                    # 2C. Full Mode: polite per-ID `/ajax/illust/{id}` for omitted R-18 / single-work items
+                    for iid, fps in remaining_after_batch:
+                        self._wait_if_paused()
+                        if not self.running or counters["px_ratelimited"]:
+                            break
+                        _polite_px_wait()
+                        if not self.running:
+                            break
+                        res_meta = fetch_single_fn(iid, session=px_session)
+                        last_px_ts = time.time()
+                        px_req_cnt += 1
+                        status = res_meta.get("status")
+
+                        if status == "ok":
+                            consecutive_429 = 0
+                            with self._db_lock:
+                                DanbooruTagResolverWorker._save_cache_entries(conn_p, cur_p, {f"pixiv_meta:{iid}": res_meta})
+                            pending_ok[iid] = (res_meta, fps)
+                            if len(pending_ok) >= 12:
+                                _flush_pending_ok()
+                        elif status == "not_found":
+                            consecutive_429 = 0
+                            with self._db_lock:
+                                DanbooruTagResolverWorker._save_cache_entries(conn_p, cur_p, {f"pixiv_meta:{iid}": {"status": "not_found"}})
+                            _put_safe(ai_queue, fps)
+                        elif status == "rate_limited":
+                            consecutive_429 += 1
+                            wait_s = min(120.0, 30.0 * (2 ** (consecutive_429 - 1)))
+                            _safe_emit(
+                                self.signals.log,
+                                f"⚠️ [Lane 2 Pixiv] จำกัดความเร็ว (HTTP {res_meta.get('http_status', 429)}) ครั้งที่ {consecutive_429}/3 — พักรอ {int(wait_s)} วิ..."
+                            )
+                            if consecutive_429 >= 3:
+                                counters["px_ratelimited"] = True
+                                _safe_emit(
+                                    self.signals.log,
+                                    "🛑 [Lane 2 Pixiv] ติด 429 ติดต่อกัน 3 ครั้ง — หยุดสาย Pixiv ชั่วคราวอย่างปลอดภัย (Danbooru และงานที่แคชแล้วถูกบันทึกครบ)"
+                                )
+                                break
+                            self._interruptible_sleep(wait_s)
+                        else:
+                            with self._stat_lock:
+                                counters["errors"] += 1
+                            _put_safe(ai_queue, fps)
+
+                try:
+                    # 1. Start immediately with already-cached Danbooru misses (t=0!)
+                    for aid, items_list in pre_cached_pixiv_groups:
+                        if not self.running or counters["px_ratelimited"]:
+                            break
+                        _process_artist_group(aid, items_list)
+
+                    # 2. Drain live misses streamed from Lane 1 (Danbooru)
+                    while self.running:
+                        try:
+                            item = pixiv_queue.get(timeout=0.2)
+                        except queue.Empty:
+                            continue
+                        if item is None:
+                            break
+                        if not counters["px_ratelimited"]:
+                            aid, items_list = item
+                            _process_artist_group(aid, items_list)
+
+                    _flush_pending_ok()
+                    if non_pixiv_files and self.running:
+                        _put_safe(ai_queue, non_pixiv_files)
+                finally:
+                    try:
+                        px_session.close()
+                    except Exception:
+                        pass
+                    while True:
+                        try:
+                            ai_queue.put(None, timeout=0.2)
+                            break
+                        except queue.Full:
+                            if not self.running:
+                                try: ai_queue.get_nowait()
+                                except queue.Empty: pass
+
+            # -----------------------------------------------------------------
+            # LANE 3: GPU AI + FILENAME/WIKI THREAD (Runs Continuously in Parallel)
+            # -----------------------------------------------------------------
+            def _ai_lane():
+                conn_a = get_thread_local_conn(self.db_file, timeout=30.0)
+                cur_a = conn_a.cursor()
+                pending_ai_fps = []
+
+                def _on_ai_done(fp, res):
+                    if res and res.get("all_tags"):
+                        _safe_emit(
+                            self.signals.item_tagged,
+                            fp,
+                            res.get("characters", []),
+                            res.get("series", []),
+                            res.get("general", [])[:8],
+                            res.get("rating", "general")
+                        )
+                    _advance_progress(fp)
+
+                def _flush_ai_buf():
+                    if not pending_ai_fps or not self.running:
+                        return
+                    ok_cnt, err_cnt = self._tag_files_with_ai(
+                        conn_a, cur_a, pending_ai_fps, _on_ai_done,
+                        danbooru_client=danbooru_client, local_ips_map=local_ips_map
+                    )
+                    with self._stat_lock:
+                        counters["t3"] += ok_cnt
+                        counters["errors"] += err_cnt
+                    pending_ai_fps.clear()
+
+                done_received = False
+                while self.running and not done_received:
+                    try:
+                        batch_fps = ai_queue.get(timeout=0.25)
+                    except queue.Empty:
+                        if pending_ai_fps:
+                            _flush_ai_buf()
+                        continue
+                    if batch_fps is None:
+                        done_received = True
+                        break
+                    pending_ai_fps.extend(batch_fps)
+                    if len(pending_ai_fps) >= max(4, self._ai_batch_cap):
+                        _flush_ai_buf()
+
+                if pending_ai_fps and self.running:
+                    _flush_ai_buf()
+
+            # Launch all 3 parallel lanes simultaneously!
+            t_dan = threading.Thread(target=_danbooru_lane, name="Cascade-Danbooru", daemon=True)
+            t_pxv = threading.Thread(target=_pixiv_lane, name="Cascade-Pixiv", daemon=True)
+            t_ai = threading.Thread(target=_ai_lane, name="Cascade-AI", daemon=True)
+            t_dan.start()
+            t_pxv.start()
+            t_ai.start()
+
+            t_dan.join()
+            t_pxv.join()
+            t_ai.join()
+
+            total_tagged = counters["t1"] + counters["t2"] + counters["t3"]
+            total_elapsed = time.time() - start_time
+            invalidate_tag_stats_cache(self.db_file)
+            _safe_emit(
+                self.signals.log,
+                f"🎉 3-Lane Parallel เสร็จสิ้น: Danbooru {counters['t1']:,} | Pixiv {counters['t2']:,} (Batch 48 ฮิต {counters['px_batch_hits']:,} ID) | AI {counters['t3']:,} ไฟล์ "
+                f"(รวม {total_tagged:,} ไฟล์ ใน {total_elapsed:.1f} วินาที)"
+            )
+            return total_tagged, counters["errors"], total_elapsed
+        finally:
+            self._cleanup_ai_tagger()
+            if own_danbooru:
+                try:
+                    danbooru_client.close()
+                except Exception:
+                    pass
+
+    @pyqtSlot()
+    def run(self):
+        total_tagged, total_errors, total_elapsed = self.run_cascade()
+        _safe_emit(self.signals.finished, total_tagged, total_errors, total_elapsed)
 
 
 class DuplicateScannerSignals(QObject):

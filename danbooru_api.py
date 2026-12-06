@@ -5,13 +5,660 @@ import time
 import logging
 import threading
 from pathlib import Path
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Set
+from collections import Counter
 import requests
 from requests.auth import HTTPBasicAuth
 
 from config import AppConfig, CONFIG_FILE, load_app_config, decrypt_secret
 
 logger = logging.getLogger("PixKura.DanbooruClient")
+
+_PIXIV_FILENAME_RE = re.compile(r'^(\d{5,12})(?:_p(\d+)|(_ugoira[^\s-]*))?(?:\s*-\s*(.+))?$', re.IGNORECASE)
+_SPLIT_DELIM_RE = re.compile(r'(?:\s+_\s+|[,/|;~～()\[\]{}【】「」『』〈〉《》+＋&×!！?？:：]+)')
+_LATIN_PHRASE_RE = re.compile(r"[A-Za-z][A-Za-z'\-]*(?:\s+[A-Za-z][A-Za-z'\-]*)+")
+_LATIN_SINGLE_RE = re.compile(r"\b[A-Za-z]{4,24}\b")
+_CJK_RUN_RE = re.compile(r'[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF・＝ー]+')
+_CJK_SPACED_NAME_RE = re.compile(r'(?<![\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF])([\u4E00-\u9FFF]{1,3})[\s　]+([\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF]{1,4})(?![\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF])')
+_CJK_HONORIFIC_SUFFIX_RE = re.compile(r'(?:ちゃん|さん|くん|様|さま|殿|先生|先輩)+$')
+_KANJI_PREFIX_KANA_RE = re.compile(
+    r'^(?:[\u4E00-\u9FFF]{2,5}(?:[\u3040-\u309F]{1,5}|[\u30A0-\u30FFー]{1,5})|[\u4E00-\u9FFF](?:[\u3040-\u309F]{3,5}|[\u30A0-\u30FFー]{3,5}))$'
+)
+_PURE_KANJI_RE = re.compile(r'^[\u4E00-\u9FFF]{3,6}$')
+_PURE_KANJI_4_6_RE = re.compile(r'^[\u4E00-\u9FFF]{4,6}$')
+_PURE_KATAKANA_RE = re.compile(r'^[\u30A0-\u30FFー]{4,12}$')
+_SHORT_CJK_CHAR_RE = re.compile(r'^(?:[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFFー]{2,6}|[\u4E00-\u9FFF])$')
+_SINGLE_KANJI_BLOCKLIST = {
+    "絵", "図", "画", "作", "完", "前", "後", "上", "下", "中", "新", "旧",
+    "版", "集", "話", "巻", "編", "章", "枚", "人", "子", "女", "男", "本",
+    "日", "月", "年", "時", "今", "初", "次", "仮", "無", "有", "大", "小",
+}
+_CJK_SENTENCE_SPLIT_RE = re.compile(r'(?:られる|ている|ていた|された|捨てた|した|して|から|より|まで|って|ので|のに|[のをがはにでとへもや、。！？])+')
+_NOISE_BRACKET_RE = re.compile(
+    r'[\(\[【「『]\s*(?:skeb[^\)\]】」』]*|リクエスト|request|commission|comm|修正|無修正|差分[^\)\]】」』]*|アニメあり|r-?18g?|nsfw|sfw|naked(?:\s+ver\.?)?|topless|nude|preview|wip|fanart|sample|ver\.?\s*\d*|\d+_\d+)\s*[\)\]】」』]',
+    re.IGNORECASE
+)
+_NOISE_PREFIX_RE = re.compile(r'^(?:[0-9a-f]{24,64}(?:_p\d+)?\s*-\s*|\d{8}[\s_]+|#\s*\d+\s*)', re.IGNORECASE)
+_NOISE_SYMBOL_RE = re.compile(r'[🔞♫♪♡★☆♥◆◇※#]+')
+_OC_MARKER_RE = re.compile(r'(?:(?<![a-z0-9])(?:oc|original)(?![a-z0-9])|オリジナル)', re.IGNORECASE)
+
+LATIN_STOPWORDS = {
+    "the", "and", "for", "with", "from", "into", "onto", "over", "under", "without",
+    "calls", "call", "night", "day", "morning", "evening", "time", "love", "world",
+    "ver", "version", "part", "page", "pages", "vol", "volume", "chapter", "episode",
+    "illust", "illustration", "illustrations", "art", "artwork", "works", "work",
+    "fanart", "original", "commission", "request", "sketch", "doodle", "wip", "log",
+    "pack", "set", "extra", "bonus", "nsfw", "sfw", "r18", "ai", "generated",
+    "girl", "boy", "girls", "boys", "lady", "woman", "man", "maid", "nurse", "bunny",
+    "swimsuit", "bikini", "uniform", "dress", "costume", "outfit", "casual", "nude",
+    "naked", "topless", "preview", "sample", "dump", "defeat", "happy", "new", "year",
+    "summer", "winter", "spring", "autumn", "fall", "december", "january", "february",
+    "march", "april", "june", "july", "august", "september", "october", "november",
+    "christmas", "halloween", "valentine", "birthday", "anniversary", "cover",
+    "blue", "red", "white", "black", "green", "yellow", "pink", "purple", "gold", "silver",
+    "sweet", "devil", "angel", "princess", "queen", "king", "knight", "witch", "hero"
+}
+
+SERIES_PHRASE_STOPWORDS = LATIN_STOPWORDS | {
+    "you", "me", "my", "your", "it", "is", "be", "do", "go", "no", "so", "to",
+    "in", "on", "at", "by", "of", "or", "up", "us", "we", "he", "she", "his",
+    "her", "our", "all", "not", "but", "can", "are", "was", "has", "had", "did",
+    "out", "off", "too", "one", "two", "yourself", "myself", "this", "that",
+    "just", "more", "very", "here", "there", "when", "what", "how", "why", "who",
+    "thank", "thanks", "please", "sorry", "hello", "good", "bad", "best", "last",
+}
+
+SERIES_PHRASE_BLOCKLIST = {
+    "with_you", "do_it_yourself", "for_you", "to_you", "thank_you", "love_you",
+    "see_you", "my_love", "first_love", "true_love", "good_morning", "good_night",
+    "good_luck", "happy_birthday", "merry_christmas", "happy_halloween", "new_year",
+    "high_school", "school_days", "after_school", "hot_spring", "sweet_dreams",
+    "snow_white", "black_cat", "white_album", "bad_apple", "free_style", "real_life",
+    "last_order", "in_bed",
+}
+
+COMMON_AMBIGUOUS_SINGLE_NAMES = {
+    "hotaru", "sakura", "hinata", "akari", "hikari", "kaede", "mikoto", "ayaka",
+    "haruka", "mizuki", "yuzuki", "fubuki", "shizuka", "tsubaki", "kanade", "koharu",
+    "asuna", "kotori", "nadeshiko", "alice", "maria", "claire", "elena", "chloe",
+    "emily", "sophia", "hannah", "laura", "anna", "nina", "mina", "yuna", "rina",
+    "sara", "kara", "tina", "lisa", "maya", "kira", "aria", "luna", "stella", "iris",
+    "lily", "rose", "violet", "amber", "ruby", "jade", "pearl", "generic",
+    "grace", "nicole", "mikasa", "sarah", "rachel", "rebecca", "jessica", "jennifer",
+    "amanda", "ashley", "megan", "lauren", "olivia", "charlotte", "victoria", "diana",
+    "evelyn", "vivian", "catherine", "elizabeth", "isabelle", "stephanie", "natalie",
+    "vanessa", "samantha", "michelle", "veronica", "melissa", "abigail", "madeline",
+    "caroline", "eleanor", "josephine", "katherine", "margaret", "penelope", "scarlett",
+    "titan", "paradise", "demon", "desire", "shadow", "crystal", "dragon", "phoenix",
+    "crimson", "phantom", "mirage", "eclipse", "horizon", "genesis", "eternal",
+    "valkyrie", "paladin", "assassin", "samurai", "ninja", "pirate", "vampire",
+    "succubus", "monster", "goddess", "empress", "captain", "general", "admiral",
+    "commander", "doctor", "teacher", "student", "sister", "brother", "mother", "father"
+}
+
+CJK_BLOCK_SUBSTRINGS = (
+    "の", "を", "が", "は", "から", "より", "ない", "する", "した", "して",
+    "れる", "てる", "てた", "だす", "出す", "イラスト", "表紙", "設定画", "落書き",
+    "らくがき", "まとめ", "漫画", "小説", "無題", "練習", "差分", "ちゃんねる",
+    "リクエスト", "アニメ", "コミック", "依頼", "修正", "販売", "開始"
+)
+
+KATAKANA_BLOCKLIST = {
+    "イラスト", "リクエスト", "オリジナル", "スケッチ", "ハロウィン", "クリスマス",
+    "バレンタイン", "スイートデビル", "コミッション", "キャラクター", "アニメーション",
+    "ポートレート", "プロフィール", "コスプレ", "バニーガール", "サンプル", "プレビュー",
+    "ラクガキ", "ドクター", "ゴブリン", "サバイバル", "メイド", "バニー", "サンタ",
+    "ダンサー", "シリーズ", "コレクション", "バージョン", "デジタル", "ファンタジー"
+}
+
+TITLE_SERIES_ALIASES = {
+    "原神": "genshin_impact",
+    "genshin": "genshin_impact",
+    "genshin impact": "genshin_impact",
+    "ブルアカ": "blue_archive",
+    "ブルーアーカイブ": "blue_archive",
+    "blue archive": "blue_archive",
+    "アークナイツ": "arknights",
+    "明日方舟": "arknights",
+    "arknights": "arknights",
+    "fgo": "fate/grand_order",
+    "fate/grand order": "fate/grand_order",
+    "アズレン": "azur_lane",
+    "アズールレーン": "azur_lane",
+    "azur lane": "azur_lane",
+    "東方": "touhou",
+    "東方project": "touhou",
+    "touhou": "touhou",
+    "ウマ娘": "umamusume",
+    "umamusume": "umamusume",
+    "崩壊スターレイル": "honkai:_star_rail",
+    "スターレイル": "honkai:_star_rail",
+    "スタレ": "honkai:_star_rail",
+    "honkai star rail": "honkai:_star_rail",
+    "ゼンゼロ": "zenless_zone_zero",
+    "ゼンレスゾーンゼロ": "zenless_zone_zero",
+    "zenless zone zero": "zenless_zone_zero",
+    "艦これ": "kantai_collection",
+    "艦隊これくしょん": "kantai_collection",
+    "kancolle": "kantai_collection",
+    "ホロライブ": "hololive",
+    "hololive": "hololive",
+    "ポケモン": "pokemon",
+    "pokemon": "pokemon",
+    "helltaker": "helltaker",
+    "ヘルテイカー": "helltaker",
+    "リンバス": "limbus_company",
+    "limbus company": "limbus_company",
+    "nikke": "goddess_of_victory:_nikke",
+    "ニケ": "goddess_of_victory:_nikke",
+    "鳴潮": "wuthering_waves",
+    "wuthering waves": "wuthering_waves",
+    "ドルフロ": "girls'_frontline",
+    "少女前線": "girls'_frontline",
+    "プリコネ": "princess_connect!",
+    "グラブル": "granblue_fantasy",
+    "ff": "final_fantasy",
+    "ff7": "final_fantasy",
+    "final fantasy": "final_fantasy",
+    "転スラ": "tensei_shitara_slime_datta_ken",
+    "転生したらスライムだった件": "tensei_shitara_slime_datta_ken",
+    "ラブライブ": "love_live!",
+    "love live": "love_live!",
+    "アイマス": "idolmaster",
+    "デレマス": "idolmaster",
+    "シャニマス": "idolmaster",
+    "リゼロ": "re:zero_kara_hajimeru_isekai_seikatsu",
+    "チェンソーマン": "chainsaw_man",
+    "葬送のフリーレン": "sousou_no_frieren",
+}
+
+_DANBOORU_RATING_MAP = {
+    "g": "general",
+    "s": "sensitive",
+    "q": "questionable",
+    "e": "explicit",
+}
+
+_PIXIV_META_NOISE_TAGS = {
+    "r-18", "r-18g", "r18", "r18g", "pixiv", "original", "オリジナル",
+    "イラスト", "漫画", "マンガ", "落書き", "らくがき", "無題", "練習", "差分",
+    "ai", "ai生成", "aiイラスト", "ai-generated", "ai_generated", "novelai",
+    "stablediffusion", "stable_diffusion", "commission", "request", "fanart",
+    "sketch", "doodle", "work", "artwork", "illust", "illustration", "bookmarks"
+}
+_PIXIV_USERS_IRI_RE = re.compile(r'users入り$', re.IGNORECASE)
+_CLEAN_ASCII_TAG_RE = re.compile(r'^[a-z0-9][a-z0-9_\-\']{1,38}$')
+
+
+def normalize_pixiv_tag_to_general(raw_tag: str, en_trans: str = "") -> Optional[str]:
+    """
+    Converts a Pixiv tag + optional English translation into a clean lowercase snake_case
+    general tag, filtering out Pixiv bookmark/meta/AI noise and overly long phrases.
+    """
+    raw_clean = str(raw_tag or "").strip()
+    if not raw_clean:
+        return None
+    raw_low = raw_clean.lower()
+    if raw_low in _PIXIV_META_NOISE_TAGS or _PIXIV_USERS_IRI_RE.search(raw_clean):
+        return None
+
+    en_clean = str(en_trans or "").strip()
+    if en_clean:
+        words = [w for w in re.split(r'[\s/]+', re.sub(r'[^\w\s\'\-]', '', en_clean.lower())) if w]
+        if 1 <= len(words) <= 4:
+            slug = "_".join(words)
+            if slug not in _PIXIV_META_NOISE_TAGS and _CLEAN_ASCII_TAG_RE.match(slug):
+                return slug
+        return None
+
+    # No English translation: keep clean short ASCII/romaji general tag only
+    if raw_clean.isascii():
+        words = [w for w in re.split(r'[\s/]+', re.sub(r'[^\w\s\'\-]', '', raw_low)) if w]
+        if 1 <= len(words) <= 3:
+            slug = "_".join(words)
+            if slug not in _PIXIV_META_NOISE_TAGS and _CLEAN_ASCII_TAG_RE.match(slug):
+                return slug
+    return None
+
+
+def fetch_pixiv_public_illust_tags(
+    illust_id: str,
+    session: Optional[requests.Session] = None,
+    timeout: int = 12,
+) -> Dict[str, Any]:
+    """
+    Fetches public Pixiv artwork metadata/tags anonymously via /ajax/illust/{id}?lang=en
+    (NEVER sends PHPSESSID cookies — zero risk to user's Pixiv account).
+    Returns dict with status in {'ok', 'not_found', 'rate_limited', 'error'}.
+    """
+    pid = str(illust_id or "").strip()
+    if not pid.isdigit():
+        return {"status": "not_found", "illust_id": pid, "tags": []}
+
+    url = f"https://www.pixiv.net/ajax/illust/{pid}?lang=en"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Referer": f"https://www.pixiv.net/artworks/{pid}",
+        "Accept": "application/json",
+    }
+    requester = session if session is not None else requests
+    res = None
+    try:
+        res = requester.get(url, headers=headers, timeout=timeout)
+        if res.status_code == 200:
+            data = res.json()
+            if data.get("error"):
+                msg = str(data.get("message") or "").lower()
+                if "deleted" in msg or "not exist" in msg or "cannot be found" in msg or "404" in msg:
+                    return {"status": "not_found", "illust_id": pid, "tags": []}
+                return {"status": "error", "illust_id": pid, "tags": []}
+            body = data.get("body") or {}
+            raw_tags = (body.get("tags") or {}).get("tags") or []
+            parsed_tags = []
+            for t in raw_tags:
+                if not isinstance(t, dict):
+                    continue
+                t_name = str(t.get("tag") or "").strip()
+                if not t_name:
+                    continue
+                en_val = str((t.get("translation") or {}).get("en") or "").strip()
+                parsed_tags.append({"tag": t_name, "en": en_val})
+            return {
+                "status": "ok",
+                "illust_id": pid,
+                "title": str(body.get("illustTitle") or "").strip(),
+                "x_restrict": int(body.get("xRestrict") or 0),
+                "ai_type": int(body.get("aiType") or 0),
+                "tags": parsed_tags,
+            }
+        if res.status_code == 404:
+            return {"status": "not_found", "illust_id": pid, "tags": []}
+        if res.status_code in (429, 403):
+            return {"status": "rate_limited", "http_status": res.status_code, "illust_id": pid, "tags": []}
+        return {"status": "error", "http_status": res.status_code, "illust_id": pid, "tags": []}
+    except Exception as e:
+        logger.debug(f"Pixiv public illust fetch error for {pid}: {e}")
+        return {"status": "error", "illust_id": pid, "tags": []}
+    finally:
+        if res is not None:
+            try: res.close()
+            except Exception: pass
+
+
+def fetch_pixiv_artist_illusts_batch(
+    artist_id: str,
+    illust_ids: List[str],
+    session: Optional[requests.Session] = None,
+    timeout: int = 12,
+) -> Dict[str, Any]:
+    """
+    Fetches up to 48 public (SFW) Pixiv artworks + full tag arrays for one artist in ONE single
+    anonymous HTTP request via /ajax/user/{artist_id}/profile/illusts (NO Cookie / PHPSESSID).
+    Note: Pixiv omits R-18 works from anonymous profile grids; any omitted IDs simply stay
+    absent from `works` so callers can handle them via per-ID lookup or AI fallback.
+    Returns {'status': 'ok'|'rate_limited'|'error', 'works': {iid: payload_dict}}.
+    """
+    aid = str(artist_id or "").strip()
+    clean_ids = []
+    seen = set()
+    for raw_id in illust_ids or ():
+        pid = str(raw_id).strip()
+        if pid.isdigit() and pid not in seen:
+            seen.add(pid)
+            clean_ids.append(pid)
+            if len(clean_ids) >= 48:
+                break
+
+    if not aid.isdigit() or not clean_ids:
+        return {"status": "ok", "works": {}}
+
+    url = f"https://www.pixiv.net/ajax/user/{aid}/profile/illusts"
+    params = [("ids[]", pid) for pid in clean_ids] + [
+        ("work_category", "illustManga"),
+        ("is_first_page", "0"),
+        ("lang", "en"),
+    ]
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Referer": f"https://www.pixiv.net/users/{aid}/artworks",
+        "Accept": "application/json",
+    }
+    requester = session if session is not None else requests
+    res = None
+    try:
+        res = requester.get(url, params=params, headers=headers, timeout=timeout)
+        if res.status_code == 200:
+            data = res.json()
+            if data.get("error"):
+                return {"status": "ok", "works": {}}
+            raw_works = (data.get("body") or {}).get("works") or {}
+            works_out = {}
+            if isinstance(raw_works, dict):
+                for wid, w in raw_works.items():
+                    if not isinstance(w, dict):
+                        continue
+                    pid = str(w.get("id") or wid).strip()
+                    raw_tags = w.get("tags") or []
+                    parsed_tags = [
+                        {"tag": str(t).strip(), "en": ""}
+                        for t in raw_tags
+                        if isinstance(t, str) and t.strip()
+                    ]
+                    works_out[pid] = {
+                        "status": "ok",
+                        "illust_id": pid,
+                        "title": str(w.get("title") or "").strip(),
+                        "x_restrict": int(w.get("xRestrict") or 0),
+                        "ai_type": int(w.get("aiType") or 0),
+                        "tags": parsed_tags,
+                    }
+            return {"status": "ok", "works": works_out}
+        if res.status_code in (429, 403):
+            return {"status": "rate_limited", "http_status": res.status_code, "works": {}}
+        return {"status": "error", "http_status": res.status_code, "works": {}}
+    except Exception as e:
+        logger.debug(f"Pixiv artist batch fetch error for artist {aid}: {e}")
+        return {"status": "error", "works": {}}
+    finally:
+        if res is not None:
+            try: res.close()
+            except Exception: pass
+
+
+def parse_pixiv_filename_info(filename: str) -> Dict[str, Any]:
+    """Extracts Pixiv Illust ID, optional page index, ugoira flag, and title from a filename."""
+    stem, _ = os.path.splitext(os.path.basename(filename or ""))
+    m = _PIXIV_FILENAME_RE.match(stem)
+    if not m:
+        return {
+            "illust_id": None,
+            "page_index": None,
+            "is_ugoira": False,
+            "title": stem.strip(),
+        }
+    return {
+        "illust_id": m.group(1),
+        "page_index": int(m.group(2)) if m.group(2) is not None else None,
+        "is_ugoira": bool(m.group(3)),
+        "title": (m.group(4) or "").strip(),
+    }
+
+
+def _clean_title_noise(title: str) -> str:
+    """Strips common Pixiv meta brackets ([skeb], (Commission), (naked ver)), date prefixes, and emojis."""
+    s = str(title or "").strip()
+    if not s:
+        return ""
+    s = _NOISE_BRACKET_RE.sub(" ", s)
+    s = _NOISE_SYMBOL_RE.sub(" ", s)
+    s = _NOISE_PREFIX_RE.sub("", s.strip())
+    return s.strip()
+
+
+def extract_series_hints_from_title(
+    title: str,
+    series_phrase_map: Optional[Dict[str, str]] = None,
+) -> List[str]:
+    """
+    Extracts known canonical Danbooru copyright/series tags mentioned in an artwork title:
+      1) Curated CJK / short-alias map (`TITLE_SERIES_ALIASES`: e.g. '原神', 'ブルアカ', 'FGO', 'NIKKE')
+      2) Optional 0ms offline multi-word series map from local 5,364-series Danbooru vocab
+         (`series_phrase_map`: e.g. 'Cyberpunk Edgerunners', 'Lycoris Recoil', 'Little Witch Academia')
+    """
+    cleaned = _clean_title_noise(title)
+    if not cleaned:
+        return []
+    low = cleaned.lower()
+    hints = []
+    seen = set()
+    for alias, series_tag in TITLE_SERIES_ALIASES.items():
+        matched = False
+        if alias.isascii():
+            if re.search(rf'(?<![a-z0-9\u3040-\u30FF\u4E00-\u9FFF]){re.escape(alias)}(?![a-z0-9\u3040-\u30FF\u4E00-\u9FFF])', low):
+                matched = True
+        else:
+            if alias in cleaned:
+                matched = True
+        if matched and series_tag not in seen:
+            seen.add(series_tag)
+            hints.append(series_tag)
+
+    if series_phrase_map:
+        norm_title = cleaned.replace("_", " ")
+        for seg in _SPLIT_DELIM_RE.split(norm_title):
+            words = re.findall(r"[a-z0-9']+", seg.lower())
+            if len(words) < 2:
+                continue
+            used_pos = set()
+            max_n = min(5, len(words))
+            for n in range(max_n, 1, -1):
+                for i in range(0, len(words) - n + 1):
+                    if any(j in used_pos for j in range(i, i + n)):
+                        continue
+                    slug = "_".join(words[i:i + n])
+                    canonical = series_phrase_map.get(slug)
+                    if canonical:
+                        used_pos.update(range(i, i + n))
+                        if canonical not in seen:
+                            seen.add(canonical)
+                            hints.append(canonical)
+    return hints
+
+
+def extract_character_candidates_from_title(
+    title: str,
+    series_phrase_map: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """
+    Strictly extracts plausible character & series candidates from an artwork title across smart rules:
+      - Noise/bracket cleanup ([skeb], (Commission), emojis, date/MD5 prefixes)
+      - Multi-word Latin names ('Hinata Sakaguchi', 'hinata_sakaguchi') -> `latin_groups`
+      - Standalone single Latin words (len >= 4) for offline unambiguous lookup -> `single_latin_words`
+      - Full CJK names (3-6 Kanji, Kanji+Kana surnames, spaced CJK names like '白鳥 歌野',
+        nakaguro names like 'ヒナタ・サカグチ', and full names hidden inside long sentences like '橘ありす') -> `cjk_names`
+      - Unique pure-Katakana foreign names (len >= 4, e.g. 'エウルア', 'アーニャ') -> `katakana_names`
+      - Series hints ('原神' -> 'genshin_impact', plus 5,364 offline Danbooru series phrases) &
+        short CJK tokens for series-scoped disambiguation -> `series_hints`, `short_cjk_hints`
+      - Explicit OC / Original detection -> `is_original`
+    """
+    cleaned_title = _clean_title_noise(title)
+    is_oc_title = bool(_OC_MARKER_RE.search(cleaned_title))
+    series_hints = extract_series_hints_from_title(cleaned_title, series_phrase_map=series_phrase_map)
+
+    latin_groups: List[List[str]] = []
+    seen_latin_groups: Set[tuple] = set()
+    single_latin_words: List[str] = []
+    seen_single_latin: Set[str] = set()
+    cjk_names: List[str] = []
+    seen_cjk: Set[str] = set()
+    katakana_names: List[str] = []
+    seen_kata: Set[str] = set()
+    short_cjk_hints: List[str] = []
+    seen_short_cjk: Set[str] = set()
+
+    series_alias_keys = set(TITLE_SERIES_ALIASES.keys())
+
+    def _add_cjk_name(candidate: str):
+        if candidate and candidate not in seen_cjk and candidate not in series_alias_keys:
+            seen_cjk.add(candidate)
+            cjk_names.append(candidate)
+
+    for seg in _SPLIT_DELIM_RE.split(cleaned_title):
+        seg = seg.strip()
+        if not seg:
+            continue
+
+        # 0. Spaced CJK full names (e.g. '白鳥 歌野', '武部 沙織', '耳郎 響香')
+        for m_sp in _CJK_SPACED_NAME_RE.finditer(seg):
+            p1, p2 = m_sp.group(1), m_sp.group(2)
+            if p1 in series_alias_keys or p2 in series_alias_keys:
+                continue
+            joined = _CJK_HONORIFIC_SUFFIX_RE.sub("", p1 + p2)
+            if 3 <= len(joined) <= 7 and not any(b in joined for b in CJK_BLOCK_SUBSTRINGS):
+                if _PURE_KANJI_RE.match(joined) or _KANJI_PREFIX_KANA_RE.match(joined):
+                    _add_cjk_name(joined)
+
+        # 1. Latin multi-word phrases (2-4 alphabetic words, normalized underscores -> spaces)
+        # Strip any matched offline series phrases first so 'Chainsaw Man Mitaka Asa' -> 'Mitaka Asa'
+        # and 'Rebecca Cyberpunk Edgerunners' -> 'Rebecca' + series_hint 'cyberpunk_edgerunners'.
+        latin_seg = seg.replace("_", " ")
+        if series_phrase_map and series_hints:
+            s_words = re.findall(r"[A-Za-z0-9']+", latin_seg)
+            if len(s_words) >= 2:
+                used_pos = set()
+                max_n = min(5, len(s_words))
+                for n in range(max_n, 1, -1):
+                    for i in range(0, len(s_words) - n + 1):
+                        if any(j in used_pos for j in range(i, i + n)):
+                            continue
+                        slug = "_".join(w.lower() for w in s_words[i:i + n])
+                        if slug in series_phrase_map:
+                            used_pos.update(range(i, i + n))
+                if used_pos:
+                    # Rebuild segment keeping non-series tokens separated by a delimiter where series was removed
+                    rebuilt = []
+                    prev_removed = False
+                    for idx_w, tok in enumerate(s_words):
+                        if idx_w in used_pos:
+                            if not prev_removed and rebuilt:
+                                rebuilt.append(" | ")
+                            prev_removed = True
+                        else:
+                            rebuilt.append(tok)
+                            prev_removed = False
+                    latin_seg = " ".join(rebuilt)
+        matched_phrase_spans = []
+        for m in _LATIN_PHRASE_RE.finditer(latin_seg):
+            words = [w.strip("'-").lower() for w in m.group(0).split()]
+            words = [w for w in words if len(w) >= 2 and w.isalpha()]
+            if 2 <= len(words) <= 4 and not any(w in LATIN_STOPWORDS for w in words):
+                matched_phrase_spans.append(m.span())
+                joined_w = "_".join(words)
+                if series_phrase_map and joined_w in series_phrase_map:
+                    continue
+                group = [joined_w]
+                if len(words) == 2:
+                    rev = f"{words[1]}_{words[0]}"
+                    if rev not in group:
+                        group.append(rev)
+                key = tuple(group)
+                if key not in seen_latin_groups:
+                    seen_latin_groups.add(key)
+                    latin_groups.append(group)
+
+        # 1b. Single standalone Latin words (for 0ms offline unambiguous character lookup or series-scoped match)
+        # Skip tokens already inside a matched multi-word Latin phrase (e.g. 'Mikasa' in 'Mikasa Ackerman',
+        # 'Nicole' in 'Nicole Demara') and skip context-free single words on explicit OC/Original titles.
+        if not is_oc_title or series_hints:
+            for m_sw in _LATIN_SINGLE_RE.finditer(latin_seg):
+                sw_s, sw_e = m_sw.span()
+                if any(ps <= sw_s and sw_e <= pe for ps, pe in matched_phrase_spans):
+                    continue
+                w = m_sw.group(0).lower()
+                if w in LATIN_STOPWORDS or w in series_alias_keys:
+                    continue
+                if w not in seen_single_latin:
+                    seen_single_latin.add(w)
+                    single_latin_words.append(w)
+
+        # 2. CJK runs (strict full names + particle-split sentence extraction + unique Katakana >= 4 + short hints)
+        for m in _CJK_RUN_RE.finditer(seg):
+            raw = m.group(0).strip("・＝")
+            cleaned = _CJK_HONORIFIC_SUFFIX_RE.sub("", raw).strip("・＝")
+            if not cleaned or cleaned in series_alias_keys:
+                continue
+
+            # 2a. Direct strict full name
+            direct_ok = False
+            if 3 <= len(cleaned) <= 14 and not any(b in cleaned for b in CJK_BLOCK_SUBSTRINGS):
+                is_valid_name = (
+                    (("・" in cleaned or "＝" in cleaned) and len(cleaned) >= 4)
+                    or bool(_PURE_KANJI_RE.match(cleaned))
+                    or bool(_KANJI_PREFIX_KANA_RE.match(cleaned))
+                )
+                if is_valid_name:
+                    _add_cjk_name(cleaned)
+                    direct_ok = True
+                elif _PURE_KATAKANA_RE.match(cleaned) and cleaned not in KATAKANA_BLOCKLIST:
+                    if cleaned not in seen_kata:
+                        seen_kata.add(cleaned)
+                        katakana_names.append(cleaned)
+                    direct_ok = True
+
+            # 2b. Extract full names hidden inside long Japanese sentences (e.g. '...見られる橘ありす')
+            if not direct_ok and len(cleaned) >= 6:
+                for piece in _CJK_SENTENCE_SPLIT_RE.split(cleaned):
+                    p_clean = _CJK_HONORIFIC_SUFFIX_RE.sub("", piece.strip("・＝")).strip("・＝")
+                    if not p_clean or p_clean in series_alias_keys or any(b in p_clean for b in CJK_BLOCK_SUBSTRINGS):
+                        continue
+                    if (
+                        (("・" in p_clean or "＝" in p_clean) and len(p_clean) >= 4)
+                        or bool(_PURE_KANJI_4_6_RE.match(p_clean))
+                        or bool(_KANJI_PREFIX_KANA_RE.match(p_clean))
+                    ):
+                        _add_cjk_name(p_clean)
+                    elif _PURE_KATAKANA_RE.match(p_clean) and p_clean not in KATAKANA_BLOCKLIST:
+                        if p_clean not in seen_kata:
+                            seen_kata.add(p_clean)
+                            katakana_names.append(p_clean)
+
+            # 2c. Short CJK tokens for Series-Scoped disambiguation (e.g. '[リクエスト]原神 - 宵宮', '原神 蛍')
+            if (
+                _SHORT_CJK_CHAR_RE.match(cleaned)
+                and cleaned not in _SINGLE_KANJI_BLOCKLIST
+                and not any(b in cleaned for b in CJK_BLOCK_SUBSTRINGS)
+                and cleaned not in KATAKANA_BLOCKLIST
+            ):
+                if cleaned not in seen_short_cjk:
+                    seen_short_cjk.add(cleaned)
+                    short_cjk_hints.append(cleaned)
+
+    return {
+        "latin_groups": latin_groups,
+        "single_latin_words": single_latin_words,
+        "cjk_names": cjk_names,
+        "katakana_names": katakana_names,
+        "series_hints": series_hints,
+        "short_cjk_hints": short_cjk_hints,
+        "is_original": is_oc_title,
+    }
+
+
+def collapse_same_character_tags(tags: List[str]) -> Optional[str]:
+    """
+    If all matched Danbooru character tags belong to the same base character
+    (e.g. ['outis_(project_moon)', 'outis_(seven_association)_(project_moon)'] or
+    ['artoria_pendragon', 'artoria_pendragon_(swimsuit_ruler)']), returns the shortest canonical base tag.
+    Returns None if ambiguous across distinct characters.
+    """
+    unique_tags = []
+    seen = set()
+    for t in tags or ():
+        clean = str(t).strip()
+        if clean and clean not in seen:
+            seen.add(clean)
+            unique_tags.append(clean)
+
+    if not unique_tags:
+        return None
+    if len(unique_tags) == 1:
+        return unique_tags[0]
+
+    base = min(unique_tags, key=len)
+    if all(t == base or t.startswith(f"{base}_(") for t in unique_tags):
+        return base
+    # Also collapse costume variants within the exact same franchise suffix, e.g.
+    # ['skyla_(pokemon)', 'skyla_(holiday_2020)_(pokemon)'] or
+    # ['outis_(project_moon)', 'outis_(seven_association)_(project_moon)']
+    m_base = re.match(r'^([^()]+)_\(([^()]+)\)$', base)
+    if m_base:
+        prefix, series_sfx = m_base.group(1), f"_({m_base.group(2)})"
+        if all(
+            t == base or t.startswith(f"{base}_(") or (t.startswith(f"{prefix}_(") and t.endswith(series_sfx))
+            for t in unique_tags
+        ):
+            return base
+    return None
 
 
 class DanbooruClient:
@@ -29,16 +676,22 @@ class DanbooruClient:
     BASE_URL = "https://danbooru.donmai.us"
     SAFEBOORU_URL = "https://safebooru.donmai.us"
 
-    def __init__(self, username: str = "", api_key: str = "", delay: float = 0.8):
+    def __init__(self, username: str = "", api_key: str = "", delay: Optional[float] = None):
         self.username = username.strip()
         self.api_key = api_key.strip()
-        self.delay = max(0.5, delay)
         self.last_request_time = 0.0
         self._lock = threading.Lock()
+        self._req_lock = threading.Lock()
 
         # Auto-load credentials if not supplied
         if not self.username:
             self._load_credentials()
+
+        # Official Danbooru API allows 10 req/s for authenticated members vs ~1-2 req/s anonymous
+        if delay is not None:
+            self.delay = max(0.2, float(delay))
+        else:
+            self.delay = 0.25 if (self.username and self.api_key) else 0.75
 
         self.session = requests.Session()
         self._update_session_auth_and_headers()
@@ -107,7 +760,8 @@ class DanbooruClient:
         for attempt in range(max_retries):
             self._wait_rate_limit()
             try:
-                response = self.session.request(method, url, params=params, timeout=12, **kwargs)
+                with self._req_lock:
+                    response = self.session.request(method, url, params=params, timeout=12, **kwargs)
 
                 if response.status_code == 429:
                     retry_after = response.headers.get("Retry-After")
@@ -222,6 +876,389 @@ class DanbooruClient:
                     try: res.close()
                     except Exception: pass
         return None
+
+    def fetch_posts_by_pixiv_ids(
+        self,
+        illust_ids: List[str],
+        cancel_check=None,
+        include_general: bool = False,
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        """
+        Batch-queries Danbooru /posts.json using `pixiv:id1,id2,...` (up to 40 IDs per request)
+        with cursor pagination (`page=b<min_id>`) when dense multi-page logs fill a 200-post page.
+        Returns {pixiv_id_str: [{'id', 'page', 'characters', 'series', ('general'), 'rating'}, ...]}.
+        """
+        unique_ids = []
+        seen_ids: Set[str] = set()
+        for raw_id in illust_ids or ():
+            pid = str(raw_id).strip()
+            if pid.isdigit() and pid not in seen_ids:
+                seen_ids.add(pid)
+                unique_ids.append(pid)
+
+        results: Dict[str, List[Dict[str, Any]]] = {pid: [] for pid in unique_ids}
+        if not unique_ids:
+            return results
+
+        only_fields = (
+            "id,pixiv_id,source,tag_string_character,tag_string_copyright,tag_string_general,rating"
+            if include_general else
+            "id,pixiv_id,source,tag_string_character,tag_string_copyright,rating"
+        )
+
+        chunk_size = 60
+        for i in range(0, len(unique_ids), chunk_size):
+            if cancel_check and cancel_check():
+                break
+            chunk = unique_ids[i:i + chunk_size]
+            tag_query = "pixiv:" + ",".join(chunk)
+            next_page = None
+
+            for _ in range(5):
+                if cancel_check and cancel_check():
+                    break
+                params = {
+                    "tags": tag_query,
+                    "only": only_fields,
+                    "limit": 200,
+                }
+                if next_page:
+                    params["page"] = next_page
+
+                res = None
+                data = None
+                try:
+                    res = self._request_with_retry("GET", f"{self.BASE_URL}/posts.json", params=params)
+                    if res and res.status_code == 200:
+                        parsed = res.json()
+                        if isinstance(parsed, list):
+                            data = parsed
+                except Exception as e:
+                    logger.debug(f"Error fetching Danbooru posts batch: {e}")
+                finally:
+                    if res is not None:
+                        try: res.close()
+                        except Exception: pass
+
+                if not data:
+                    break
+
+                min_post_id = None
+                for post in data:
+                    if not isinstance(post, dict):
+                        continue
+                    post_id = post.get("id")
+                    if isinstance(post_id, int):
+                        min_post_id = post_id if min_post_id is None else min(min_post_id, post_id)
+
+                    pid = str(post.get("pixiv_id") or "").strip()
+                    src = str(post.get("source") or "")
+                    if not pid:
+                        m_src_id = re.search(r'(\d{5,12})_p\d+', src)
+                        if m_src_id:
+                            pid = m_src_id.group(1)
+                    if pid not in results:
+                        continue
+
+                    page_idx = None
+                    m_page = re.search(rf'(?:^|\D){re.escape(pid)}_p(\d+)(?:\D|$)', src)
+                    if m_page:
+                        page_idx = int(m_page.group(1))
+
+                    chars = [t for t in str(post.get("tag_string_character") or "").split() if t]
+                    series = [t for t in str(post.get("tag_string_copyright") or "").split() if t]
+                    rating_code = str(post.get("rating") or "g").lower()
+                    rating = _DANBOORU_RATING_MAP.get(rating_code, "general")
+
+                    entry = {
+                        "id": post_id,
+                        "page": page_idx,
+                        "characters": chars,
+                        "series": series,
+                        "rating": rating,
+                    }
+                    if include_general:
+                        entry["general"] = [t for t in str(post.get("tag_string_general") or "").split() if t]
+
+                    results[pid].append(entry)
+
+                if len(data) < 200 or min_post_id is None:
+                    break
+                next_page = f"b{min_post_id}"
+
+        return results
+
+    def resolve_character_slugs_batch(self, slugs: List[str], cancel_check=None) -> Set[str]:
+        """
+        Batch-verifies candidate Danbooru character tag slugs against /tags.json
+        (enforces category == 4 and post_count > 0).
+        """
+        unique_slugs = []
+        seen: Set[str] = set()
+        for s in slugs or ():
+            clean = str(s).strip().lower()
+            if clean and clean not in seen:
+                seen.add(clean)
+                unique_slugs.append(clean)
+
+        verified: Set[str] = set()
+        if not unique_slugs:
+            return verified
+
+        chunk_size = 60
+        for i in range(0, len(unique_slugs), chunk_size):
+            if cancel_check and cancel_check():
+                break
+            chunk = unique_slugs[i:i + chunk_size]
+            res = None
+            try:
+                res = self._request_with_retry(
+                    "GET",
+                    f"{self.BASE_URL}/tags.json",
+                    params={
+                        "search[name_comma]": ",".join(chunk),
+                        "search[category]": 4,
+                        "search[hide_empty]": "true",
+                        "only": "name,category,post_count",
+                        "limit": 100,
+                    },
+                )
+                if res and res.status_code == 200:
+                    data = res.json()
+                    if isinstance(data, list):
+                        for item in data:
+                            if not isinstance(item, dict):
+                                continue
+                            if item.get("category") == 4 and (item.get("post_count") or 0) > 0:
+                                name = str(item.get("name") or "").strip()
+                                if name:
+                                    verified.add(name)
+            except Exception as e:
+                logger.debug(f"Error resolving Danbooru character slugs batch: {e}")
+            finally:
+                if res is not None:
+                    try: res.close()
+                    except Exception: pass
+
+        return verified
+
+    def resolve_cjk_character_names_batch(
+        self,
+        cjk_names: List[str],
+        cancel_check=None,
+        min_post_count: int = 1,
+        series_hints_by_name: Optional[Dict[str, List[str]]] = None,
+        local_ips_map: Optional[Dict[str, List[str]]] = None,
+    ) -> Dict[str, Optional[str]]:
+        """
+        Batch-resolves CJK character names via Danbooru /wiki_pages.json `other_names`
+        filtered to active character tags (category=4, post_count >= min_post_count).
+        Optionally uses `series_hints_by_name` to disambiguate short names shared across franchises.
+        Returns {cjk_name: canonical_char_tag_or_None}.
+        """
+        unique_names = []
+        seen: Set[str] = set()
+        for n in cjk_names or ():
+            clean = str(n).strip()
+            if clean and clean not in seen:
+                seen.add(clean)
+                unique_names.append(clean)
+
+        resolved: Dict[str, Optional[str]] = {n: None for n in unique_names}
+        if not unique_names:
+            return resolved
+
+        post_count_gt = max(0, int(min_post_count or 1) - 1)
+        hints_map = series_hints_by_name or {}
+        ips_map = local_ips_map or {}
+
+        chunk_size = 20
+        for i in range(0, len(unique_names), chunk_size):
+            if cancel_check and cancel_check():
+                break
+            chunk = unique_names[i:i + chunk_size]
+            matches_by_query: Dict[str, List[str]] = {n: [] for n in chunk}
+            res = None
+            try:
+                res = self._request_with_retry(
+                    "GET",
+                    f"{self.BASE_URL}/wiki_pages.json",
+                    params={
+                        "search[other_names_include_any]": " ".join(chunk),
+                        "search[tag][category]": 4,
+                        "search[tag][post_count_gt]": post_count_gt,
+                        "only": "title,other_names",
+                        "limit": 100,
+                    },
+                )
+                if res and res.status_code == 200:
+                    data = res.json()
+                    if isinstance(data, list):
+                        for wiki in data:
+                            if not isinstance(wiki, dict):
+                                continue
+                            title = str(wiki.get("title") or "").strip()
+                            other_names = set(wiki.get("other_names") or [])
+                            if not title or not other_names:
+                                continue
+                            for q in chunk:
+                                if q in other_names:
+                                    matches_by_query[q].append(title)
+            except Exception as e:
+                logger.debug(f"Error resolving Danbooru CJK wiki names batch: {e}")
+            finally:
+                if res is not None:
+                    try: res.close()
+                    except Exception: pass
+
+            for q, matched_titles in matches_by_query.items():
+                filtered = matched_titles
+                q_hints = hints_map.get(q) or []
+                if q_hints and len(filtered) > 1:
+                    scoped = [
+                        t for t in filtered
+                        if any((h in t) or any(h in ip for ip in ips_map.get(t, ())) for h in q_hints)
+                    ]
+                    if scoped:
+                        filtered = scoped
+                resolved[q] = collapse_same_character_tags(filtered)
+
+        return resolved
+
+    def resolve_cjk_copyright_names_batch(self, cjk_names: List[str], cancel_check=None) -> Dict[str, Optional[str]]:
+        """
+        Batch-resolves CJK series/copyright names via Danbooru /wiki_pages.json `other_names`
+        filtered to active copyright tags (category=3, post_count > 0).
+        Returns {cjk_name: canonical_copyright_tag_or_None}.
+        """
+        unique_names = []
+        seen: Set[str] = set()
+        for n in cjk_names or ():
+            clean = str(n).strip()
+            if clean and clean not in seen:
+                seen.add(clean)
+                unique_names.append(clean)
+
+        resolved: Dict[str, Optional[str]] = {n: None for n in unique_names}
+        if not unique_names:
+            return resolved
+
+        chunk_size = 20
+        for i in range(0, len(unique_names), chunk_size):
+            if cancel_check and cancel_check():
+                break
+            chunk = unique_names[i:i + chunk_size]
+            matches_by_query: Dict[str, List[str]] = {n: [] for n in chunk}
+            res = None
+            try:
+                res = self._request_with_retry(
+                    "GET",
+                    f"{self.BASE_URL}/wiki_pages.json",
+                    params={
+                        "search[other_names_include_any]": " ".join(chunk),
+                        "search[tag][category]": 3,
+                        "search[tag][post_count_gt]": 0,
+                        "only": "title,other_names",
+                        "limit": 100,
+                    },
+                )
+                if res and res.status_code == 200:
+                    data = res.json()
+                    if isinstance(data, list):
+                        for wiki in data:
+                            if not isinstance(wiki, dict):
+                                continue
+                            title = str(wiki.get("title") or "").strip()
+                            other_names = set(wiki.get("other_names") or [])
+                            if not title or not other_names:
+                                continue
+                            for q in chunk:
+                                if q in other_names:
+                                    matches_by_query[q].append(title)
+            except Exception as e:
+                logger.debug(f"Error resolving Danbooru CJK copyright wiki batch: {e}")
+            finally:
+                if res is not None:
+                    try: res.close()
+                    except Exception: pass
+
+            for q, matched_titles in matches_by_query.items():
+                uniq = list(dict.fromkeys(matched_titles))
+                if len(uniq) == 1:
+                    resolved[q] = uniq[0]
+                elif len(uniq) > 1:
+                    shortest = min(uniq, key=len)
+                    if all(t.startswith(shortest) for t in uniq):
+                        resolved[q] = shortest
+
+        return resolved
+
+    def resolve_series_for_characters(
+        self,
+        char_tags: List[str],
+        local_ips_map: Optional[Dict[str, List[str]]] = None,
+        cancel_check=None,
+    ) -> Dict[str, List[str]]:
+        """
+        Resolves canonical Series/Copyright (category=3) tags for verified character tags
+        using local PixAI ips mapping first, then Danbooru /posts.json consensus.
+        """
+        unique_chars = []
+        seen: Set[str] = set()
+        for c in char_tags or ():
+            clean = str(c).strip()
+            if clean and clean not in seen:
+                seen.add(clean)
+                unique_chars.append(clean)
+
+        series_map: Dict[str, List[str]] = {}
+        local_ips = local_ips_map or {}
+
+        for c in unique_chars:
+            if c in local_ips and local_ips[c]:
+                series_map[c] = list(local_ips[c])
+                continue
+            if cancel_check and cancel_check():
+                break
+
+            res = None
+            try:
+                res = self._request_with_retry(
+                    "GET",
+                    f"{self.BASE_URL}/posts.json",
+                    params={
+                        "tags": c,
+                        "only": "tag_string_copyright",
+                        "limit": 5,
+                    },
+                )
+                if res and res.status_code == 200:
+                    posts = res.json()
+                    if isinstance(posts, list) and posts:
+                        counts = Counter()
+                        for post in posts:
+                            if not isinstance(post, dict):
+                                continue
+                            for s_tag in set(str(post.get("tag_string_copyright") or "").split()):
+                                if s_tag:
+                                    counts[s_tag] += 1
+                        min_votes = 1 if len(posts) == 1 else 2
+                        picked = [s_tag for s_tag, cnt in counts.most_common() if cnt >= min_votes]
+                        non_orig = [s_tag for s_tag in picked if s_tag != "original"]
+                        series_map[c] = non_orig if non_orig else picked
+                    else:
+                        series_map[c] = []
+                else:
+                    series_map[c] = []
+            except Exception as e:
+                logger.debug(f"Error resolving series for character '{c}': {e}")
+                series_map[c] = []
+            finally:
+                if res is not None:
+                    try: res.close()
+                    except Exception: pass
+
+        return series_map
 
     def close(self):
         """Closes the underlying requests.Session connection pool."""

@@ -191,6 +191,10 @@ AVAILABLE_AI_MODELS = {
         "size_hint": "~370 MB",
         "preprocess_mode": "wd",
         "input_size": 448,
+        "rec_char_threshold": 0.65,
+        "rec_gen_threshold": 0.35,
+        "strict_char_threshold": 0.80,
+        "strict_gen_threshold": 0.45,
         "legacy": True
     },
     "wd-v3-convnext": {
@@ -204,6 +208,10 @@ AVAILABLE_AI_MODELS = {
         "size_hint": "~377 MB",
         "preprocess_mode": "wd",
         "input_size": 448,
+        "rec_char_threshold": 0.70,
+        "rec_gen_threshold": 0.35,
+        "strict_char_threshold": 0.85,
+        "strict_gen_threshold": 0.45,
         "legacy": False
     },
     "wd-v3-vit": {
@@ -217,6 +225,10 @@ AVAILABLE_AI_MODELS = {
         "size_hint": "~361 MB",
         "preprocess_mode": "wd",
         "input_size": 448,
+        "rec_char_threshold": 0.70,
+        "rec_gen_threshold": 0.35,
+        "strict_char_threshold": 0.85,
+        "strict_gen_threshold": 0.45,
         "legacy": False
     },
     "wd-v3-swinv2": {
@@ -230,6 +242,10 @@ AVAILABLE_AI_MODELS = {
         "size_hint": "~446 MB",
         "preprocess_mode": "wd",
         "input_size": 448,
+        "rec_char_threshold": 0.70,
+        "rec_gen_threshold": 0.35,
+        "strict_char_threshold": 0.85,
+        "strict_gen_threshold": 0.45,
         "legacy": False
     },
     "wd-v3-eva02-large": {
@@ -243,6 +259,10 @@ AVAILABLE_AI_MODELS = {
         "size_hint": "~1.2 GB",
         "preprocess_mode": "wd",
         "input_size": 448,
+        "rec_char_threshold": 0.70,
+        "rec_gen_threshold": 0.35,
+        "strict_char_threshold": 0.85,
+        "strict_gen_threshold": 0.45,
         "legacy": False
     },
     "wd-v3-vit-large": {
@@ -256,6 +276,10 @@ AVAILABLE_AI_MODELS = {
         "size_hint": "~1.2 GB",
         "preprocess_mode": "wd",
         "input_size": 448,
+        "rec_char_threshold": 0.70,
+        "rec_gen_threshold": 0.35,
+        "strict_char_threshold": 0.85,
+        "strict_gen_threshold": 0.45,
         "legacy": False
     },
     "pixai-tagger-v0.9": {
@@ -275,6 +299,10 @@ AVAILABLE_AI_MODELS = {
         "allow_fp16": False,
         "prune_dml_output": True,
         "min_char_threshold": 0.85,
+        "rec_char_threshold": 0.85,
+        "rec_gen_threshold": 0.35,
+        "strict_char_threshold": 0.90,
+        "strict_gen_threshold": 0.45,
         "legacy": False
     },
     "camie-tagger-v2": {
@@ -294,6 +322,10 @@ AVAILABLE_AI_MODELS = {
         "allow_fp16": False,
         "min_char_threshold": 0.78,
         "min_gen_threshold": 0.45,
+        "rec_char_threshold": 0.78,
+        "rec_gen_threshold": 0.45,
+        "strict_char_threshold": 0.86,
+        "strict_gen_threshold": 0.55,
         "legacy": False
     },
     "wd-v3-ensemble": {
@@ -307,6 +339,10 @@ AVAILABLE_AI_MODELS = {
         "size_hint": "~1.2 GB",
         "is_ensemble": True,
         "ensemble_keys": ["wd-v3-convnext", "wd-v3-vit", "wd-v3-swinv2"],
+        "rec_char_threshold": 0.70,
+        "rec_gen_threshold": 0.35,
+        "strict_char_threshold": 0.85,
+        "strict_gen_threshold": 0.45,
         "legacy": False
     },
     "wd-v3-ultra-ensemble": {
@@ -320,11 +356,33 @@ AVAILABLE_AI_MODELS = {
         "size_hint": "~2.0 GB",
         "is_ensemble": True,
         "ensemble_keys": ["wd-v3-eva02-large", "wd-v3-swinv2", "wd-v3-convnext"],
+        "rec_char_threshold": 0.70,
+        "rec_gen_threshold": 0.35,
+        "strict_char_threshold": 0.85,
+        "strict_gen_threshold": 0.45,
+        "legacy": False
+    },
+    "speed-duo-ensemble": {
+        "id": "speed-duo-ensemble",
+        "name": "⚡ Speed Duo 2-in-1 (Camie v2 + WD v3 ConvNeXt — เร็ว+ครบ 70k แท็ก แนะนำ 🔥)",
+        "short_name": "Speed Duo 2-in-1 (Camie + ConvNeXt)",
+        "repo": "PixKura/speed-duo-ensemble",
+        "model_url": "",
+        "tags_url": "",
+        "subdir": "speed_duo_ensemble",
+        "size_hint": "~1.1 GB",
+        "is_ensemble": True,
+        "is_heterogeneous": True,
+        "ensemble_keys": ["wd-v3-convnext", "camie-tagger-v2"],
+        "rec_char_threshold": 0.74,
+        "rec_gen_threshold": 0.35,
+        "strict_char_threshold": 0.85,
+        "strict_gen_threshold": 0.45,
         "legacy": False
     },
     "all-best-ensemble": {
         "id": "all-best-ensemble",
-        "name": "🌌 All Best Model in One (รวมสุดยอด 3 ค่าย: WD v3 EVA02 + PixAI v0.9 + Camie v2 🔥)",
+        "name": "🌌 All Best Model in One (รวม 3 ค่าย: EVA02 + PixAI + Camie — สำหรับเก็บตกงานยาก)",
         "short_name": "All Best 3-in-1 (EVA02 + PixAI + Camie)",
         "repo": "PixKura/all-best-ensemble",
         "model_url": "",
@@ -334,6 +392,10 @@ AVAILABLE_AI_MODELS = {
         "is_ensemble": True,
         "is_heterogeneous": True,
         "ensemble_keys": ["wd-v3-eva02-large", "pixai-tagger-v0.9", "camie-tagger-v2"],
+        "rec_char_threshold": 0.78,
+        "rec_gen_threshold": 0.35,
+        "strict_char_threshold": 0.87,
+        "strict_gen_threshold": 0.45,
         "legacy": False
     }
 }
@@ -347,5 +409,5 @@ HF_TAGS_URL = AVAILABLE_AI_MODELS[DEFAULT_MODEL_KEY]["tags_url"]
 class AppConfig:
     APP_NAME = "PixKura"
     AUTHOR = "Kurito"
-    VERSION = "2.4.0"
-    MILESTONE = "V.32"
+    VERSION = "2.5.0"
+    MILESTONE = "V.33"

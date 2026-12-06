@@ -4,6 +4,41 @@ All notable changes to the PixKura project will be documented in this file.
 
 ---
 
+## [Version 2.5.0-V.33] - 2026-12-06
+
+### Added (3-Lane Parallel 3-Tier Cascade, Speed Duo 2-in-1, Offline 63k Vocab & Smart Filename/Series Engine)
+* **🚀 True 3-Lane Parallel 3-Tier Master Tagging Cascade (`workers.py`, `danbooru_api.py`, `ai_tag_dialog.py`)**:
+  * Built `MasterCascadeTagWorker` running **3 concurrent pipeline lanes simultaneously**:
+    * **Lane 1 (Danbooru Full Tags)**: Batch-queries up to `60 Illust IDs / request` (`pixiv:id1,id2,...`) with Smart Danbooru Priority Ordering, adaptive rate-limit pacing (`0.25s` authenticated / `0.75s` anonymous), and persistent SQLite caching (`danbooru_tag_cache`).
+    * **Lane 2 (Anonymous Pixiv Public Metadata)**: Zero-cookie (`/ajax/user/{aid}/profile/illusts` 48-ID Artist Batch + optional polite per-ID `/ajax/illust/{id}` fallback) — zero risk to user's Pixiv account.
+    * **Lane 3 (Local GPU AI + Smart Filename/Wiki Assist)**: Continuously processes Danbooru/Pixiv misses in parallel with network lanes, boosting full-library throughput ~20× (from `~0.8 FPS` to `16+ FPS`).
+  * Added **⚡ Fast Pixiv Batch-Only Mode (`chk_fast_pixiv_batch`)** in `AiTagDialog` to skip slow per-ID Pixiv lookups (e.g. omitted R-18 works) and route directly to GPU AI + Smart Filename/Wiki for ~5× faster full-library runs with minimal HTTP 429 risk.
+* **⚡ Speed Duo 2-in-1 Heterogeneous Ensemble (`speed-duo-ensemble`) (`config.py`, `tagger.py`, `workers.py`, `ai_tag_dialog.py`)**:
+  * Added lightweight 2-in-1 heterogeneous preset combining **`WD v3 ConvNeXt` (FP16 ~197 MB)** + **`Camie Tagger v2` (FP32 ~788 MB, 70,527 tags)** under `<1 GB` VRAM with dynamic Batch Cap (`<= 8`), dual native Rating heads, and automatic per-submodel calibrated thresholds (`🔒 0.70 / 0.78` Recommended, `🛡️ 0.85 / 0.86` Strict).
+  * Set `Speed Duo 2-in-1` as the default recommended AI model for 3-Tier scanning while keeping **`All Best 3-in-1`** ready for final Unknown Character sweeps.
+* **📚 Offline 63k Danbooru Vocabulary & 4,000+ Multi-Word Series Matcher (`workers.py`, `danbooru_api.py`)**:
+  * Implemented `load_local_danbooru_vocab()` and `classify_pixiv_tag_offline()` loading **63,372+ official Danbooru tags** (27k+ characters, 5.3k+ series, 30k+ general + PixAI `ips`) from installed local model metadata into RAM for `0ms` offline Pixiv tag classification, eliminating redundant Danbooru Wiki/Tags API calls.
+  * Built `resolve_single_and_series_latin_offline()` and `series_phrase_to_tag` (`4,000+` multi-word anime/game series phrases) for `0ms` offline character & series extraction.
+* **🧠 Smart Filename, Character, Series & OC Extraction Engine (10 Rules) (`danbooru_api.py`, `workers.py`)**:
+  * Rescued `_ugoira1920x1080` resolution-suffixed Ugoira filenames (`parse_pixiv_filename_info`).
+  * Added noise/bracket/emoji/date/MD5-hash stripping (`_clean_title_noise`), spaced CJK full names (`白鳥 歌野`, fullwidth `　`), sentence-embedded CJK full name extraction (`...見られる橘ありす`), unique Katakana ≥ 4 chars with `min_post_count=50` (`cjk_kata:` isolated cache), and costume-variant collapse (`skyla_(pokemon)` / `outis_(project_moon)`).
+  * Added Series-Scoped disambiguation (using both title series hints and AI-detected series, e.g. `Rebecca (Cyberpunk Edgerunners)` → `rebecca_(cyberpunk)`, `原神 蛍` → `lumine_(genshin_impact)`, `フブキ` + `blue_archive` → `fubuki_(blue_archive)`).
+  * Automatically writes verified title series tags (`category=3`) to rescue `Unknown Series` files and tags explicit `オリジナル` / `OC` / `Original` titles as `original`.
+* **🎯 Calibrated Per-Model Confidence Presets & Database Backup/Clear (`config.py`, `tagger.py`, `database.py`, `ai_tag_dialog.py`)**:
+  * Added `recommended` / `strict` / `custom` threshold modes (`WD14 0.65`, `WD v3 0.70`, `PixAI 0.85`, `Camie v2 0.78`) with dynamic submodel threshold badges and FP32 lock enforcement on `allow_fp16=False` models.
+  * Added verified `backup_database()`, `clear_all_ai_tags()` (preserving Favorites `cat=10` and Custom Tags `cat=11`), `danbooru_tag_cache` schema, and `backups/` exclusion in `.gitignore`.
+  * Added standalone **🌐 Danbooru Tag Resolver (`DanbooruTagResolverWorker`)** (`ดึง Danbooru (เฉพาะ Unknown)`) with persistent SQLite caching and additive tag merging.
+
+### Fixed & Optimized
+* **Redesigned 2-Tab `AiTagDialog` (`860×740`) (`ai_tag_dialog.py`)**:
+  * Reorganized into `🎯 ตั้งค่าการสแกน (Scan Setup)` and `⚙️ ฮาร์ดแวร์ & สำรองข้อมูล (Advanced)` tabs, eliminating Thai text clipping, cramped ComboBoxes, button truncation, and Qt `&` mnemonic underline artifacts.
+* **Precision Hardening on Single-Word Character & Series Matching (`danbooru_api.py`, `workers.py`)**:
+  * Excluded tokens inside multi-word Latin phrases, explicit OC/Original titles, common Western names/nouns, CJK-glued acronyms (`ガンダムFF`), and generic English phrases (`With You`, `Do It Yourself`) while stripping matched series phrases before character name parsing (`Chainsaw Man Mitaka Asa` → `chainsaw_man` + `mitaka_asa`).
+* **Automated Unit Test Expansion (`tests/test_ai_tagger.py`, `tests/test_query_parser.py`)**:
+  * Expanded test suite from `42` to **59 passing unit tests** covering calibrated thresholds, 3-lane parallel cascade, Pixiv artist batching, offline 63k vocab, all smart filename/series/OC rules, `Speed Duo 2-in-1`, and isolated temp DB testing.
+
+---
+
 ## [Unreleased / Post-v2.4.0] - 2026-11-24
 
 ### Added (Next-Gen Community Tagger Models & Heterogeneous 3-in-1 Ensemble)

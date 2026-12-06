@@ -39,6 +39,11 @@ class DatabaseSetup:
         cursor.execute('''CREATE INDEX IF NOT EXISTS idx_tag_name ON file_tags (tag_name)''')
         cursor.execute('''CREATE INDEX IF NOT EXISTS idx_tag_category ON file_tags (category)''')
         cursor.execute('''CREATE INDEX IF NOT EXISTS idx_file_tags_path ON file_tags (path)''')
+        cursor.execute('''CREATE TABLE IF NOT EXISTS danbooru_tag_cache (
+            cache_key TEXT PRIMARY KEY,
+            payload_json TEXT,
+            updated_at REAL
+        )''')
         self.conn.commit()
 
     def migrate_tables(self):
@@ -92,6 +97,13 @@ class DatabaseSetup:
             cursor.execute('''CREATE INDEX IF NOT EXISTS idx_tag_name ON file_tags (tag_name)''')
             cursor.execute('''CREATE INDEX IF NOT EXISTS idx_tag_category ON file_tags (category)''')
             cursor.execute('''CREATE INDEX IF NOT EXISTS idx_file_tags_path ON file_tags (path)''')
+        except sqlite3.OperationalError: pass
+        try:
+            cursor.execute('''CREATE TABLE IF NOT EXISTS danbooru_tag_cache (
+                cache_key TEXT PRIMARY KEY,
+                payload_json TEXT,
+                updated_at REAL
+            )''')
         except sqlite3.OperationalError: pass
         try:
             # Index seek on idx_tag_name first before issuing write lock
@@ -283,6 +295,78 @@ def cleanup_orphaned_records(db_file=DB_FILE) -> dict:
             try: conn.close()
             except Exception: pass
     return removed
+
+
+def backup_database(db_file=DB_FILE, backup_dir="backups") -> str:
+    """
+    Creates a transactionally consistent SQLite snapshot of `db_file` inside `backup_dir`
+    using SQLite's online Backup API (safe even in WAL mode).
+    Returns the absolute path of the created backup file.
+    """
+    import datetime
+    if not db_file or not os.path.exists(db_file):
+        raise FileNotFoundError(f"Database file not found: {db_file}")
+
+    os.makedirs(backup_dir, exist_ok=True)
+    stem, ext = os.path.splitext(os.path.basename(db_file))
+    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    backup_path = os.path.abspath(os.path.join(backup_dir, f"{stem}_backup_{ts}{ext or '.db'}"))
+
+    src_conn = None
+    dst_conn = None
+    try:
+        src_conn = sqlite3.connect(db_file, timeout=60.0)
+        dst_conn = sqlite3.connect(backup_path)
+        src_conn.backup(dst_conn, pages=4096)
+        dst_conn.commit()
+    except Exception:
+        if os.path.exists(backup_path):
+            try: os.remove(backup_path)
+            except Exception: pass
+        raise
+    finally:
+        if dst_conn is not None:
+            try: dst_conn.close()
+            except Exception: pass
+        if src_conn is not None:
+            try: src_conn.close()
+            except Exception: pass
+
+    return backup_path
+
+
+def clear_all_ai_tags(db_file=DB_FILE, preserve_user_tags=True, root_path=None) -> int:
+    """
+    Clears AI / Booru tags from `file_tags`.
+    When `preserve_user_tags=True` (default), Favorites (category=10) and Custom Tags (category=11)
+    are strictly preserved. Optionally restricts deletion to `root_path`.
+    Returns the number of deleted rows.
+    """
+    conn = None
+    deleted = 0
+    try:
+        conn = sqlite3.connect(db_file, timeout=60.0)
+        cursor = conn.cursor()
+        clauses = []
+        params = []
+        if preserve_user_tags:
+            clauses.append("category NOT IN (10, 11)")
+        if root_path:
+            prefix = root_path + os.sep
+            prefix_upper = prefix + "\uffff"
+            clauses.append("path >= ? AND path < ?")
+            params.extend([prefix, prefix_upper])
+
+        where_sql = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        cursor.execute(f"DELETE FROM file_tags{where_sql}", params)
+        deleted = max(0, cursor.rowcount)
+        conn.commit()
+        invalidate_tag_stats_cache(db_file)
+    finally:
+        if conn is not None:
+            try: conn.close()
+            except Exception: pass
+    return deleted
 
 
 _CHAR_CACHE = {}

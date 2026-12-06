@@ -1,7 +1,7 @@
 # Future Architecture Plan: NPU & Dedicated Edge AI Acceleration (GPU + NPU + Hailo-10H)
 
-* **Target Version**: V.33+ (Next Hardware Expansion Milestone)
-* **Document Status**: Phase 1 Completed in V.32 (v2.4.0) • Phases 2–4 Pending Physical Hailo-10H / Multi-NPU Hardware
+* **Target Version**: V.34+ (Next Hardware Expansion Milestone)
+* **Document Status**: Phase 1 Completed in V.32 (v2.4.0) • Software 3-Lane Parallel Cascade, Heterogeneous Ensembles & Offline 63k Vocab Completed in V.33 (v2.5.0) • Phases 2–4 Pending Physical Hailo-10H / Multi-NPU Hardware
 * **Recent Completed Milestones**:
   * **V.30 (v2.3.1)**: Danbooru Boolean Logic Engine (`AND`, `OR`, `NOT`, `NOR`), Strict Safety Filtering, and Lightbox Sizing Modes.
   * **V.31 (v2.3.2–v2.3.4)**: Universal Minimizable Dialogs (`MinimizableDialog`), Two-Way Windows Taskbar Sync, Transparent PNG White-Canvas Engine, and DanbuDL Danbooru API Resolver.
@@ -11,6 +11,10 @@
     * OpenCV Fast-Path RGBA White-Background Compositing (`decode_image_cv2_for_wd14`) & Dynamic Batch Size Selector (`Batch = 4 / 8 / 16 / 32`).
     * Built-in NPU Execution Provider Integration (`OpenVINOExecutionProvider`, `QNNExecutionProvider`) & Hardware Accelerator Discovery (`detect_ai_accelerators`).
     * ⭐ Favorites (`is:fav`), Custom Manual Tags, 🔍 64-bit Perceptual `dHash` Duplicate Finder, and 📦 One-Click LoRA / Kohya_ss Dataset Exporter.
+  * **V.33 (v2.5.0)**:
+    * 🚀 True 3-Lane Parallel 3-Tier Master Cascade (`Danbooru 60 IDs/req || Anonymous Pixiv 48-ID Artist Batch || GPU AI + Smart Filename/Wiki`) + **⚡ Fast Pixiv Batch-Only Mode** (~20× library throughput speedup).
+    * ⚡ **Speed Duo 2-in-1 (`Camie v2 + WD v3 ConvNeXt`)** & **🌌 All Best 3-in-1 (`EVA02 + PixAI v0.9 + Camie v2`)** heterogeneous multi-vocabulary ensembles with single-decode OpenCV multi-tensor generation (`decode_image_cv2_multi`) and per-submodel calibrated confidence presets (`Auto Recommended` / `Strict`).
+    * 📚 Offline 63,000+ Danbooru Vocabulary & 4,000+ Multi-Word Series Matcher (`0ms` local classification), 10-rule smart filename/series/OC extractor, persistent `danbooru_tag_cache`, and one-click Database Backup & Tag Clear.
 * **Target Hardware**: 
   * **Built-in NPUs**: Intel Core Ultra (Meteor Lake / Arrow Lake / Lunar Lake), AMD Ryzen AI (Phoenix / Hawk Point / Strix Point), Qualcomm Snapdragon X Elite, Windows 11 Copilot+ PCs.
   * **Dedicated M.2 Edge AI Coprocessors**: **Hailo-10H** M.2 PCIe Module (40 TOPS INT4 / 20 TOPS INT8, 4GB–8GB on-module LPDDR4X).
@@ -172,12 +176,13 @@ class HailoTaggerWorker:
 - [ ] Compile `wd14_convnextv2.hef` using the Hailo Dataflow Compiler (DFC).
 - [ ] Benchmark standalone inference FPS and power draw across GPU vs SoC NPU vs Hailo-10H.
 
-### Phase 3: Heterogeneous Multi-Device Co-Processing Engine — ⏳ PLANNED (V.33+)
-- [x] Implement thread-safe producer-consumer prefetch queue (`prefetch_queue` & `idx_queue`) in `workers.py`.
+### Phase 3: Heterogeneous Multi-Device Co-Processing Engine — ⏳ PLANNED (V.34+)
+- [x] Implement thread-safe producer-consumer prefetch queue (`prefetch_queue` & `idx_queue`) and 3-Lane parallel cascade queues (`pixiv_queue` & `ai_queue`) in `workers.py`.
+- [x] Implement heterogeneous multi-vocabulary ensemble fusion (`Speed Duo 2-in-1`, `All Best 3-in-1`) with single-decode OpenCV multi-tensor generation (`decode_image_cv2_multi`).
 - [ ] Support simultaneous multi-session worker pairing (`GPU Session + NPU/Hailo Session` pulling from the same `prefetch_queue` concurrently).
 - [ ] Measure aggregated FPS scaling across dual accelerators.
 
-### Phase 4: Hybrid Mode UI & Telemetry — ⏳ PLANNED (V.33+)
-- [x] Add GPU / CPU-Eco accelerator selector and dynamic batch size controls in `ai_tag_dialog.py`.
+### Phase 4: Hybrid Mode UI & Telemetry — ⏳ PLANNED (V.34+)
+- [x] Add GPU / CPU-Eco accelerator selector, 2-tab `AiTagDialog` layout, dynamic batch size controls, and calibrated per-model threshold badges in `ai_tag_dialog.py`.
 - [ ] Add dedicated `Hailo-10H (M.2 Edge AI - 2.5W)` and `⚡ Hybrid Co-Processing (GPU + NPU / Hailo)` modes once Phase 2 `.hef` runtime is validated.
 - [ ] Add per-device FPS telemetry split (`GPU FPS` vs `NPU/Hailo FPS`).

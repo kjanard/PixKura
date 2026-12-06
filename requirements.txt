@@ -1,5 +1,5 @@
 # ========================================================
-# PixKura (蔵) v2.4.0 (V.32) - Dependencies & Requirements
+# PixKura (蔵) v2.5.0 (V.33) - Dependencies & Requirements
 # ========================================================
 
 # --- GUI & Desktop Framework (Includes QtMultimedia for MP4 Video Playback) ---
@@ -10,7 +10,7 @@ Pillow>=9.5.0
 opencv-python>=4.8.0
 numpy>=1.24.0
 
-# --- AI Tagging & Neural Network Engine (WD14 & WD v3 Series) ---
+# --- AI Tagging & Neural Network Engine (WD14 / WD v3 / PixAI v0.9 / Camie v2 / Ensembles) ---
 # Windows: DirectML GPU acceleration for AMD Radeon, Intel Arc, and NVIDIA GeForce
 onnxruntime-directml>=1.17.0; sys_platform == 'win32'
 # Non-Windows (Linux / macOS): CPU / Standard execution fallback
@@ -19,6 +19,6 @@ onnxruntime>=1.17.0; sys_platform != 'win32'
 onnx>=1.14.0
 onnxconverter-common>=1.13.0
 
-# --- Network, Danbooru REST Engine & Pixiv API Downloader ---
+# --- Network, Danbooru REST / Wiki Engine & Anonymous Pixiv Batch / Downloader ---
 requests>=2.31.0
 pixivpy3>=3.6.0

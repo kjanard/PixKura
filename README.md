@@ -2,7 +2,7 @@
 
 <img src="icon.jpg" alt="PixKura Logo" width="130" style="border-radius: 24px;">
 
-# PixKura (蔵) — Version 2.4.0-V.32
+# PixKura (蔵) — Version 2.5.0-V.33
 ### *by Kurito*
 
 **A high-performance, memory-efficient desktop illustration vault, account-safe downloader & AI tag classifier for Pixiv artworks.**
@@ -22,15 +22,18 @@
 
 ## Key Features
 
-### 1. Local GPU & NPU AI Character & Tag Classifier (DirectML / OpenVINO / QNN)
-* **Multi-Model Registry & Ensemble Engine (WD14 & WD v3 Series)**: Built-in support for **WD14 ConvNeXt v2**, the latest **WD Tagger v3 Series** (`ConvNeXt`, `ViT`, `SwinV2`, `EVA02-Large`, `ViT-Large`), **Standard Ensemble (3-in-1)**, and **👑 WD Tagger v3 Ultra Ensemble (EVA02-Large + SwinV2 + ConvNeXt)** using Soft-Voting Probability Averaging for top-tier character detection and false-positive noise reduction.
-* **Universal GPU & NPU Acceleration**: Native DirectX 12 (`DirectML`), `CUDA`, `OpenVINO` (Intel Core Ultra NPU / Arc), and `QNN` (Snapdragon X Elite NPU) acceleration.
-* **FP16 Half-Precision Optimization**: Automated conversion of ONNX models to FP16 half-precision, cutting VRAM consumption by 50% and utilizing native Rapid Packed Math (RPM) for 2x mathematical throughput.
-* **Configurable Dynamic Batched GPU Inference (`Batch = 4 / 8 / 16 / 32`)**: Eliminates GPU kernel launch latency by stacking image tensors per run, boosting tagging speed to **~200–290 FPS** (~14 minutes for 250,000+ images) while adapting to any VRAM capacity.
-* **Alpha-Aware C++ OpenCV Image Preprocessing**: Uses `cv2.imdecode` (`IMREAD_UNCHANGED` via `np.fromfile` for 100% Unicode path support) and composites 4-channel transparent PNGs onto a pure white `(255, 255, 255)` background before resizing to release Python's GIL and ensure accurate tag prediction on transparent line art and stickers.
-* **Adaptive Storage Engine (Auto HDD vs SSD)**: Automatically detects physical drive media (`HDD` vs `SSD`); applies directory-based file sorting (`sort by dirname`) and limits I/O concurrency to 3–4 threads on spinning HDDs to eliminate mechanical head thrashing, while scaling to 16 threads on NVMe/SATA SSDs.
-* **Real-time Stopwatch & Metrics**: Live running stopwatch timer (`⏱️ ใช้ไป: mm:ss`), auto-freezing upon completion, paired with monotonically stable real-time average FPS and accurate ETA remaining countdown.
-* **Quick Mode, Full Re-scan & Unknown Character Re-scan**: Dedicated scan mode selector defaulting to **Quick Mode** (scans only untagged files, automatically skipping files with existing tags in SQLite) alongside **Full Re-scan** mode, plus a dedicated **🔍 Re-scan Unknown Characters** option to specifically re-evaluate previously tagged images that still lack recognized character tags.
+### 1. 3-Tier Parallel Master Tagging Cascade & Local GPU/NPU AI Engine (V.33)
+* **True 3-Lane Parallel 3-Tier Cascade (`Danbooru || Pixiv || Local AI + Smart Filename`)**:
+  * **Lane 1 (Danbooru Full Tags)**: Batch-fetches human-curated character, series, general, and rating tags (`60 Illust IDs / request`) with Smart Priority Ordering and persistent SQLite caching (`danbooru_tag_cache`).
+  * **Lane 2 (Anonymous Pixiv Public API)**: Zero-cookie 48-ID Artist Profile Batching (`/ajax/user/{aid}/profile/illusts`) with optional **⚡ Fast Pixiv Batch-Only Mode** to route omitted R-18 works straight to GPU AI + Smart Filename/Wiki without HTTP 429 slowdowns.
+  * **Lane 3 (Local GPU/NPU AI + Offline 63k Vocab & Smart Filename/Series Engine)**: Combines local neural tagging with a `0ms` offline 63,000+ Danbooru vocabulary, 4,000+ multi-word series matcher, Ugoira resolution parser, spaced/sentence CJK extraction, series-scoped disambiguation, and automatic `OC`/`オリジナル` → `original` tagging.
+* **Next-Gen Multi-Model Registry & Heterogeneous Ensembles**:
+  * **⚡ Speed Duo 2-in-1 (`speed-duo-ensemble`) [Recommended]**: Combines **`WD v3 ConvNeXt` (FP16 197 MB)** + **`Camie Tagger v2` (FP32 788 MB, 70,527 tags)** under `<1 GB` VRAM with Batch Cap `<= 8` and dual native Rating heads.
+  * **🌌 All Best Model in One (`all-best-ensemble`)**: Heterogeneous 3-in-1 powerhouse combining `WD v3 EVA02-Large` + `PixAI Tagger v0.9` + `Camie Tagger v2` for final Unknown Character sweeps.
+  * Full individual model support for **Camie Tagger v2 (70k tags)**, **PixAI Tagger v0.9 (13.4k tags + auto IP mapping)**, **WD Tagger v3 Series** (`ConvNeXt`, `ViT`, `SwinV2`, `EVA02-Large`, `ViT-Large`), **WD v3 Ensembles**, and **WD14 ConvNeXt v2**.
+* **Calibrated Per-Model Confidence Presets (`Auto Recommended` / `Strict` / `Custom`)**: Automatically locks scientifically calibrated character & general thresholds per model/submodel (`WD v3 0.70`, `Camie v2 0.78`, `PixAI v0.9 0.85`) and enforces FP32 safety on `allow_fp16=False` architectures.
+* **One-Click Database Backup & Tag Reset**: Safely creates verified full SQLite snapshots in `backups/` before clearing old AI tags while preserving user Favorites (`cat=10`) and Custom Tags (`cat=11`).
+* **Universal GPU & NPU Acceleration + Alpha-Aware OpenCV Pipeline**: Native DirectX 12 (`DirectML`), `CUDA`, `OpenVINO`, and `QNN` acceleration, single-decode OpenCV multi-tensor preprocessing (`decode_image_cv2_multi`) with white-background RGBA compositing, adaptive HDD/SSD prefetching, and real-time stopwatch/FPS/ETA telemetry.
 
 ### 2. Curated Collections, Duplicate Finder & LoRA Dataset Exporter (V.32)
 * **⭐ Favorites & Custom Manual Tags**:
@@ -176,12 +179,12 @@ pixkura/
 ├── query_parser.py         # Advanced Danbooru boolean parser, artist/favorite resolvers, and hybrid SFW/NSFW engine
 ├── dashboard_dialog.py     # Visual Dashboard & Interactive Tag Cloud for library analytics, safety ratios, and characters
 ├── lightbox_viewer.py      # Fast In-App Image/Video Viewer with zoom/pan, favorites, custom tags, and AI metadata sidebar
-├── danbooru_api.py         # High-efficiency Danbooru REST client (DanbuDL engine) with rate limiting, retries, and artist resolution
-├── tagger.py               # Local AI Tagger engine (WD14 & WD v3 series) with DirectML/OpenVINO/QNN, FP16, and batched inference
-├── ai_tag_dialog.py        # Standalone dialog for AI Model Management, Batch Size selector, Storage Profile, and live progress
+├── danbooru_api.py         # Danbooru REST client, anonymous Pixiv 48-ID batch fetcher, and 10-rule smart filename/series parser
+├── tagger.py               # Local AI Tagger engine (WD14/WD v3/PixAI v0.9/Camie v2, Speed Duo 2-in-1, All Best 3-in-1) with calibrated presets
+├── ai_tag_dialog.py        # 2-tab dialog for 3-Tier Parallel Scan, Speed Duo/All Best selection, Auto Thresholds, and DB Backup/Reset
 ├── download_dialog.py      # Standalone dialog for Account-Safe Pixiv Download Manager (URL parser, R-18, MP4 Ugoira)
 ├── models.py               # MVC components including ThumbnailListModel for high-performance QListView rendering
-├── workers.py              # Multithreaded background workers (QRunnable) for SQL indexing, MP4 Ugoira, dHash, Dataset Export, and AI
+├── workers.py              # Multithreaded workers for 3-Lane Cascade, Offline 63k Vocab, Danbooru Resolver, MP4 Ugoira, dHash, and Dataset Export
 ├── components.py           # Custom UI classes (MinimizableDialog, SearchHelpDialog, DatasetExporterDialog, DuplicateFinderDialog)
 ├── style_sheet.py          # QSS styling rules defining the dark theme aesthetics
 ├── utils.py                # Helpers for media decoding, dHash calculation, NPU detection, and drive media type detection (HDD/SSD)

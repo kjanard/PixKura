@@ -86,6 +86,10 @@ class WD14Tagger:
         self.preferred_output_name = self.meta.get("output_name", None)
         self.min_char_threshold = float(self.meta.get("min_char_threshold", 0.0))
         self.min_gen_threshold = float(self.meta.get("min_gen_threshold", 0.0))
+        self.rec_char_threshold = float(self.meta.get("rec_char_threshold", 0.70))
+        self.rec_gen_threshold = float(self.meta.get("rec_gen_threshold", DEFAULT_GENERAL_THRESHOLD))
+        self.strict_char_threshold = float(self.meta.get("strict_char_threshold", 0.85))
+        self.strict_gen_threshold = float(self.meta.get("strict_gen_threshold", 0.45))
         self.default_input_size = int(self.meta.get("input_size", 448))
         self.has_ips_mapping = False
         self.sub_taggers = []
@@ -141,6 +145,20 @@ class WD14Tagger:
             "has_npu": has_openvino or has_qnn,
             "has_gpu": has_directml or has_cuda or has_openvino or has_qnn
         }
+
+    @staticmethod
+    def get_recommended_thresholds(model_key=DEFAULT_MODEL_KEY, mode="recommended"):
+        """Returns calibrated (char_threshold, gen_threshold) for a model and preset mode."""
+        meta = get_model_paths(model_key or DEFAULT_MODEL_KEY)["meta"]
+        if mode == "strict":
+            return (
+                float(meta.get("strict_char_threshold", 0.85)),
+                float(meta.get("strict_gen_threshold", 0.45))
+            )
+        return (
+            float(meta.get("rec_char_threshold", 0.70)),
+            float(meta.get("rec_gen_threshold", DEFAULT_GENERAL_THRESHOLD))
+        )
 
     @classmethod
     def is_model_installed(cls, model_key=DEFAULT_MODEL_KEY, model_path=None, tags_path=None):
@@ -909,16 +927,24 @@ class WD14Tagger:
             logging.debug(f"Error preparing tensor for {media_path}: {e}")
             return None
 
-    def _extract_tags_from_probs(self, probs, char_threshold, gen_threshold):
+    def _extract_tags_from_probs(self, probs, char_threshold, gen_threshold, threshold_mode=None):
         """
         Converts probability/logit vector into structured characters, series, general, rating, and all_tags.
         - Applies numerically stable sigmoid if raw logits are detected.
+        - Applies per-model calibrated presets when threshold_mode is 'recommended' or 'strict'.
         - Automatically infers Series/Copyright tags from character `ips` metadata (PixAI v0.9).
         - Infers fallback rating from explicit/sensitive general tags if model has no explicit rating class.
         """
         probs = probs.astype(np.float32)
         if probs.size > 0 and (np.max(probs) > 1.0 or np.min(probs) < 0.0):
             probs = 1.0 / (1.0 + np.exp(-np.clip(probs, -60.0, 60.0)))
+
+        if threshold_mode == "recommended":
+            char_threshold = self.rec_char_threshold
+            gen_threshold = self.rec_gen_threshold
+        elif threshold_mode == "strict":
+            char_threshold = self.strict_char_threshold
+            gen_threshold = self.strict_gen_threshold
 
         characters = []
         series = []
@@ -1001,7 +1027,7 @@ class WD14Tagger:
         }
 
     def predict_tensor(self, input_data, char_threshold=DEFAULT_CHARACTER_THRESHOLD,
-                       gen_threshold=DEFAULT_GENERAL_THRESHOLD):
+                       gen_threshold=DEFAULT_GENERAL_THRESHOLD, threshold_mode=None):
         """
         Executes GPU inference directly on preprocessed float32/float16 input tensor.
         Vectorized tag extraction for near-zero CPU overhead.
@@ -1021,7 +1047,12 @@ class WD14Tagger:
                     if sub_input is None:
                         continue
                     per_model_results.append(
-                        sub.predict_tensor(sub_input, char_threshold=char_threshold, gen_threshold=gen_threshold)
+                        sub.predict_tensor(
+                            sub_input,
+                            char_threshold=char_threshold,
+                            gen_threshold=gen_threshold,
+                            threshold_mode=threshold_mode
+                        )
                     )
                     explicit_flags.append(bool(sub.rating_indices))
                 return self._merge_heterogeneous_results(per_model_results, explicit_flags)
@@ -1050,20 +1081,30 @@ class WD14Tagger:
             outputs = self.session.run([self.output_name], {self.input_name: input_data})
             probs = outputs[0][0]
 
-        return self._extract_tags_from_probs(probs, char_threshold=char_threshold, gen_threshold=gen_threshold)
+        return self._extract_tags_from_probs(
+            probs,
+            char_threshold=char_threshold,
+            gen_threshold=gen_threshold,
+            threshold_mode=threshold_mode
+        )
 
     def predict(self, media_path, char_threshold=DEFAULT_CHARACTER_THRESHOLD,
-                gen_threshold=DEFAULT_GENERAL_THRESHOLD):
+                gen_threshold=DEFAULT_GENERAL_THRESHOLD, threshold_mode=None):
         """
         Convenience method: Prepares media tensor and runs inference.
         """
         tensor = self.prepare_media_tensor(media_path)
         if tensor is None:
             return None
-        return self.predict_tensor(tensor, char_threshold=char_threshold, gen_threshold=gen_threshold)
+        return self.predict_tensor(
+            tensor,
+            char_threshold=char_threshold,
+            gen_threshold=gen_threshold,
+            threshold_mode=threshold_mode
+        )
 
     def predict_tensor_batch(self, batch_tensor, char_threshold=DEFAULT_CHARACTER_THRESHOLD,
-                             gen_threshold=DEFAULT_GENERAL_THRESHOLD):
+                             gen_threshold=DEFAULT_GENERAL_THRESHOLD, threshold_mode=None):
         """
         Batched GPU Inference: runs N images through ONNX in a single GPU call.
         batch_tensor shape: (N, H, W, C) or (N, C, H, W) — stacked by np.concatenate().
@@ -1087,7 +1128,12 @@ class WD14Tagger:
                         continue
                     batch_len = len(sub_batch)
                     per_model_batches.append(
-                        sub.predict_tensor_batch(sub_batch, char_threshold=char_threshold, gen_threshold=gen_threshold)
+                        sub.predict_tensor_batch(
+                            sub_batch,
+                            char_threshold=char_threshold,
+                            gen_threshold=gen_threshold,
+                            threshold_mode=threshold_mode
+                        )
                     )
                     explicit_flags.append(bool(sub.rating_indices))
 
@@ -1143,6 +1189,11 @@ class WD14Tagger:
                 batch_probs = np.array(probs_list)
 
         return [
-            self._extract_tags_from_probs(probs, char_threshold=char_threshold, gen_threshold=gen_threshold)
+            self._extract_tags_from_probs(
+                probs,
+                char_threshold=char_threshold,
+                gen_threshold=gen_threshold,
+                threshold_mode=threshold_mode
+            )
             for probs in batch_probs
         ]

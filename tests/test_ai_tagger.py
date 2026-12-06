@@ -311,6 +311,40 @@ class TestWD14Tagger(unittest.TestCase):
         self.assertFalse(tagger_ultra.is_heterogeneous)
         self.assertEqual(tagger_ultra.ensemble_keys, ["wd-v3-eva02-large", "wd-v3-swinv2", "wd-v3-convnext"])
 
+        # Test Speed Duo 2-in-1 (heterogeneous: WD v3 ConvNeXt FP16 + Camie v2 FP32)
+        paths_duo = get_model_paths("speed-duo-ensemble")
+        self.assertTrue(paths_duo["meta"]["is_ensemble"])
+        self.assertTrue(paths_duo["meta"]["is_heterogeneous"])
+        self.assertEqual(paths_duo["meta"]["ensemble_keys"], ["wd-v3-convnext", "camie-tagger-v2"])
+        tagger_duo = WD14Tagger("speed-duo-ensemble", use_gpu=True, use_fp16=True)
+        self.assertTrue(tagger_duo.is_ensemble)
+        self.assertTrue(tagger_duo.is_heterogeneous)
+        duo_specs = tagger_duo.get_sub_preprocess_specs()
+        self.assertEqual(len(duo_specs), 2)
+        self.assertEqual([s[4] for s in duo_specs], ["wd", "camie"])
+        self.assertEqual([s[1] for s in duo_specs], [448, 512])
+        # Verify mixed FP16 (WD v3 ConvNeXt) + FP32 safety lock (Camie v2)
+        self.assertEqual(duo_specs[0][2], np.float16)
+        self.assertEqual(duo_specs[1][2], np.float32)
+
+        # Verify AiTagDialog dynamic calibrated threshold badge for Speed Duo vs All Best
+        dlg = AiTagDialog()
+        try:
+            idx_duo = dlg.combo_model.findData("speed-duo-ensemble")
+            self.assertGreaterEqual(idx_duo, 0)
+            dlg.combo_model.setCurrentIndex(idx_duo)
+            dlg.combo_thresh_mode.setCurrentIndex(dlg.combo_thresh_mode.findData("recommended"))
+            self.assertEqual(dlg.lbl_thresh_val.text(), "🔒 0.70 / 0.78")
+            dlg.combo_thresh_mode.setCurrentIndex(dlg.combo_thresh_mode.findData("strict"))
+            self.assertEqual(dlg.lbl_thresh_val.text(), "🛡️ 0.85 / 0.86")
+
+            idx_all = dlg.combo_model.findData("all-best-ensemble")
+            dlg.combo_model.setCurrentIndex(idx_all)
+            dlg.combo_thresh_mode.setCurrentIndex(dlg.combo_thresh_mode.findData("recommended"))
+            self.assertEqual(dlg.lbl_thresh_val.text(), "🔒 0.70 / 0.85 / 0.78")
+        finally:
+            dlg.close()
+
         # Test All Best Model in One (heterogeneous 3-in-1)
         paths_all_best = get_model_paths("all-best-ensemble")
         self.assertTrue(paths_all_best["meta"]["is_ensemble"])
@@ -729,7 +763,902 @@ class TestAiTagDialogUI(unittest.TestCase):
         # Check default DirectML selection
         self.assertTrue(dialog.combo_provider.count() >= 2)
         self.assertTrue(dialog.combo_provider.itemData(0)) # First item should be GPU
+
+        # Check Calibrated Confidence Preset UI & FP16 lock
+        self.assertIsNotNone(dialog.combo_thresh_mode)
+        self.assertEqual(dialog.combo_thresh_mode.currentData(), "recommended")
+        self.assertFalse(dialog.slider_thresh.isEnabled(), "Slider should be locked in Auto Recommended mode")
+
+        idx_custom = dialog.combo_thresh_mode.findData("custom")
+        self.assertGreaterEqual(idx_custom, 0)
+        dialog.combo_thresh_mode.setCurrentIndex(idx_custom)
+        self.assertTrue(dialog.slider_thresh.isEnabled(), "Slider should unlock in Custom mode")
+
+        idx_strict = dialog.combo_thresh_mode.findData("strict")
+        self.assertGreaterEqual(idx_strict, 0)
+        dialog.combo_thresh_mode.setCurrentIndex(idx_strict)
+        self.assertFalse(dialog.slider_thresh.isEnabled(), "Slider should lock in Strict mode")
+
+        # Selecting PixAI v0.9 should force FP32 and lock combo_prec
+        idx_pixai = dialog.combo_model.findData("pixai-tagger-v0.9")
+        self.assertGreaterEqual(idx_pixai, 0)
+        dialog.combo_model.setCurrentIndex(idx_pixai)
+        self.assertFalse(dialog.combo_prec.isEnabled())
+        self.assertFalse(dialog.combo_prec.currentData())
+
+        # Danbooru controls should exist and fallback defaults to checked
+        self.assertIsNotNone(dialog.chk_danbooru_fallback)
+        self.assertTrue(dialog.chk_danbooru_fallback.isChecked())
+        self.assertIsNotNone(dialog.btn_danbooru_only)
+        self.assertTrue(dialog.btn_danbooru_only.isEnabled())
+        self.assertIsNotNone(dialog.btn_backup_clear)
+
+        # 3-Tier Cascade mode should be available at index 2
+        self.assertEqual(dialog.combo_scan_mode.itemData(2), "cascade_3tier")
+        dialog.combo_scan_mode.setCurrentIndex(2)
+        self.assertFalse(dialog.chk_unknown_chars.isEnabled())
+        self.assertFalse(dialog.chk_danbooru_fallback.isEnabled())
+        self.assertTrue(dialog.chk_fast_pixiv_batch.isEnabled())
+        dialog.combo_scan_mode.setCurrentIndex(0)
+        self.assertTrue(dialog.chk_unknown_chars.isEnabled())
+        self.assertTrue(dialog.chk_danbooru_fallback.isEnabled())
+        self.assertFalse(dialog.chk_fast_pixiv_batch.isEnabled())
         dialog.close()
+
+
+class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
+    def test_01_calibrated_threshold_presets_and_heterogeneous(self):
+        import json
+
+        rec_wd = WD14Tagger.get_recommended_thresholds("wd-v3-eva02-large", "recommended")
+        strict_wd = WD14Tagger.get_recommended_thresholds("wd-v3-eva02-large", "strict")
+        rec_pixai = WD14Tagger.get_recommended_thresholds("pixai-tagger-v0.9", "recommended")
+        rec_camie = WD14Tagger.get_recommended_thresholds("camie-tagger-v2", "recommended")
+        self.assertEqual(rec_wd, (0.70, 0.35))
+        self.assertEqual(strict_wd, (0.85, 0.45))
+        self.assertEqual(rec_pixai, (0.85, 0.35))
+        self.assertEqual(rec_camie, (0.78, 0.45))
+
+        # Verify threshold_mode="recommended" blocks 0.37 lookalike hallucination on WD v3,
+        # while threshold_mode=None preserves backward-compatible custom char_threshold.
+        fd, csv_path = tempfile.mkstemp(suffix=".csv")
+        os.close(fd)
+        try:
+            with open(csv_path, "w", encoding="utf-8", newline="") as f:
+                f.write("tag_id,name,category,count\n")
+                f.write("0,general,9,1000\n")
+                f.write("1,1girl,0,100000\n")
+                f.write("2,kikuchi_makoto,4,5000\n")
+                f.write("3,hatsune_miku,4,90000\n")
+
+            tagger = WD14Tagger("wd-v3-eva02-large", tags_path=csv_path, use_gpu=False)
+            tagger.load_tags()
+            probs = np.array([0.95, 0.90, 0.37, 0.75], dtype=np.float32)
+
+            res_custom = tagger._extract_tags_from_probs(probs, char_threshold=0.30, gen_threshold=0.35, threshold_mode=None)
+            self.assertEqual([c[0] for c in res_custom["characters"]], ["hatsune_miku", "kikuchi_makoto"])
+
+            res_rec = tagger._extract_tags_from_probs(probs, char_threshold=0.30, gen_threshold=0.30, threshold_mode="recommended")
+            self.assertEqual([c[0] for c in res_rec["characters"]], ["hatsune_miku"])
+
+            res_strict = tagger._extract_tags_from_probs(probs, char_threshold=0.30, gen_threshold=0.30, threshold_mode="strict")
+            self.assertEqual(res_strict["characters"], [])
+        finally:
+            if os.path.exists(csv_path):
+                os.remove(csv_path)
+
+        # Verify heterogeneous ensemble propagates threshold_mode per sub-model
+        fd_j, json_path = tempfile.mkstemp(suffix=".json")
+        os.close(fd_j)
+        try:
+            with open(json_path, "w", encoding="utf-8") as f:
+                json.dump({
+                    "model_info": {"img_size": 512},
+                    "dataset_info": {
+                        "total_tags": 3,
+                        "tag_mapping": {
+                            "idx_to_tag": {"0": "camie_char_a", "1": "camie_char_b", "2": "rating_general"},
+                            "tag_to_category": {"camie_char_a": "character", "camie_char_b": "character", "rating_general": "rating"}
+                        }
+                    }
+                }, f)
+            sub_camie = WD14Tagger("camie-tagger-v2", tags_path=json_path, use_gpu=False)
+            sub_camie.load_tags()
+
+            class FakeSession:
+                def run(self, out_names, feed):
+                    # logits giving sigmoid ~= [0.80, 0.88, 0.95]
+                    return [np.array([[1.386, 1.992, 2.944]], dtype=np.float32)]
+
+            sub_camie.session = FakeSession()
+            sub_camie.input_name = "input"
+            sub_camie.output_name = "output"
+
+            ens = WD14Tagger("all-best-ensemble", use_gpu=False)
+            ens.sub_taggers = [sub_camie]
+            res_rec_ens = ens.predict_tensor_batch({"camie-tagger-v2": np.zeros((1, 3, 512, 512), dtype=np.float32)}, char_threshold=0.30, gen_threshold=0.30, threshold_mode="recommended")
+            self.assertEqual(sorted(c[0] for c in res_rec_ens[0]["characters"]), ["camie_char_a", "camie_char_b"])
+
+            res_strict_ens = ens.predict_tensor_batch({"camie-tagger-v2": np.zeros((1, 3, 512, 512), dtype=np.float32)}, char_threshold=0.30, gen_threshold=0.30, threshold_mode="strict")
+            # Strict for camie is 0.86 -> blocks 0.80, keeps 0.88
+            self.assertEqual([c[0] for c in res_strict_ens[0]["characters"]], ["camie_char_b"])
+        finally:
+            if os.path.exists(json_path):
+                os.remove(json_path)
+
+    def test_02_filename_parsers_and_disambiguation(self):
+        from danbooru_api import (
+            parse_pixiv_filename_info,
+            extract_character_candidates_from_title,
+            collapse_same_character_tags,
+        )
+
+        p1 = parse_pixiv_filename_info("119405238_p12 - Hinata Sakaguchi 坂口日向.png")
+        self.assertEqual(p1, {
+            "illust_id": "119405238",
+            "page_index": 12,
+            "is_ugoira": False,
+            "title": "Hinata Sakaguchi 坂口日向",
+        })
+
+        p2 = parse_pixiv_filename_info("123456789_ugoira - Loop Anim.mp4")
+        self.assertEqual(p2["illust_id"], "123456789")
+        self.assertIsNone(p2["page_index"])
+        self.assertTrue(p2["is_ugoira"])
+
+        c1 = extract_character_candidates_from_title("Hinata Sakaguchi 坂口日向")
+        self.assertIn(["hinata_sakaguchi", "sakaguchi_hinata"], c1["latin_groups"])
+        self.assertIn("坂口日向", c1["cjk_names"])
+
+        c2 = extract_character_candidates_from_title("Mini Yaemori 八重森みに, Koronemaru")
+        self.assertIn(["mini_yaemori", "yaemori_mini"], c2["latin_groups"])
+        self.assertIn("八重森みに", c2["cjk_names"])
+
+        c3 = extract_character_candidates_from_title("三日月閑ちゃん")
+        self.assertIn("三日月閑", c3["cjk_names"])
+
+        c4 = extract_character_candidates_from_title("ヒナタ・サカグチ")
+        self.assertIn("ヒナタ・サカグチ", c4["cjk_names"])
+
+        # Anti-false-positive negative checks
+        for noisy in [
+            "なぜかやる気を出すフブキ",
+            "Akari calls for the night!",
+            "BLUE CURACAO",
+            "良秀",
+            "マチュとハロ",
+            "「私で童貞捨てたクセに」よりも情けないやつ",
+        ]:
+            cn = extract_character_candidates_from_title(noisy)
+            self.assertEqual(cn["latin_groups"], [], f"Should reject latin noise in {noisy!r}")
+            self.assertEqual(cn["cjk_names"], [], f"Should reject CJK noise in {noisy!r}")
+
+        self.assertEqual(
+            collapse_same_character_tags(["outis_(project_moon)", "outis_(project_moon)_(costume)"]),
+            "outis_(project_moon)"
+        )
+        self.assertIsNone(collapse_same_character_tags(["fubuki_(one-punch_man)", "fubuki_(kamen_no_maid_guy)"]))
+
+    def test_03_danbooru_tag_resolver_worker_and_cache(self):
+        import shutil
+        from workers import DanbooruTagResolverWorker
+
+        temp_dir = tempfile.mkdtemp()
+        temp_db = os.path.join(temp_dir, "resolver_test.db")
+        DatabaseSetup(temp_db)
+
+        img_dir = os.path.join(temp_dir, "artist1")
+        os.makedirs(img_dir, exist_ok=True)
+        # 1. Resolved by Stage 1 pixiv post page match
+        f_p0 = os.path.join(img_dir, "114437346_p0 - タイトル.png")
+        f_p1 = os.path.join(img_dir, "114437346_p1 - タイトル.png")
+        # 2. Resolved by Stage 2 title + wiki/series
+        f_hinata = os.path.join(img_dir, "119405238_p0 - Hinata Sakaguchi 坂口日向.png")
+        # 3. Already has character tag -> must be skipped completely
+        f_known = os.path.join(img_dir, "99999999_p0 - Known.png")
+        for fp in (f_p0, f_p1, f_hinata, f_known):
+            with open(fp, "wb") as f:
+                f.write(b"fakeimg")
+
+        conn = sqlite3.connect(temp_db)
+        cur = conn.cursor()
+        # Preserve general, rating, favorite, and custom tags on existing files
+        cur.executemany(
+            "INSERT INTO file_tags (path, tag_name, category, confidence) VALUES (?, ?, ?, ?)",
+            [
+                (f_p1, "1girl", 0, 0.95),
+                (f_p1, "favorite", 10, 1.0),
+                (f_p1, "my_custom_tag", 11, 1.0),
+                (f_hinata, "1girl", 0, 0.99),
+                (f_hinata, "sensitive", 5, 0.85),
+                (f_known, "hatsune_miku", 4, 0.99),
+            ]
+        )
+        conn.commit()
+        conn.close()
+
+        class MockDanbooruClient:
+            def __init__(self):
+                self.calls = {"posts": 0, "slugs": 0, "cjk": 0, "series": 0}
+
+            def fetch_posts_by_pixiv_ids(self, illust_ids, cancel_check=None):
+                self.calls["posts"] += 1
+                out = {iid: [] for iid in illust_ids}
+                if "114437346" in out:
+                    out["114437346"] = [
+                        {"id": 1, "page": 0, "characters": ["dante_(limbus_company)"], "series": ["limbus_company"], "rating": "general"},
+                        {"id": 2, "page": 1, "characters": ["outis_(project_moon)"], "series": ["limbus_company"], "rating": "sensitive"},
+                    ]
+                return out
+
+            def resolve_character_slugs_batch(self, slugs, cancel_check=None):
+                self.calls["slugs"] += 1
+                return {"sakaguchi_hinata"} & set(slugs)
+
+            def resolve_cjk_character_names_batch(self, cjk_names, cancel_check=None):
+                self.calls["cjk"] += 1
+                return {n: ("sakaguchi_hinata" if n == "坂口日向" else None) for n in cjk_names}
+
+            def resolve_series_for_characters(self, char_tags, local_ips_map=None, cancel_check=None):
+                self.calls["series"] += 1
+                return {c: (["tensei_shitara_slime_datta_ken"] if c == "sakaguchi_hinata" else []) for c in char_tags}
+
+        try:
+            mock_client = MockDanbooruClient()
+            worker = DanbooruTagResolverWorker(root_path=img_dir, db_file=temp_db, client=mock_client)
+            resolved_cnt, err_cnt, _ = worker.resolve()
+            self.assertEqual(err_cnt, 0)
+            self.assertEqual(resolved_cnt, 3)
+
+            # Page-specific isolation verified (p0 got dante, p1 got outis)
+            t_p0 = get_file_tags(temp_db, f_p0)
+            self.assertEqual([c[0] for c in t_p0["characters"]], ["dante_(limbus_company)"])
+            self.assertEqual([s[0] for s in t_p0["series"]], ["limbus_company"])
+
+            t_p1 = get_file_tags(temp_db, f_p1)
+            self.assertEqual([c[0] for c in t_p1["characters"]], ["outis_(project_moon)"])
+            # Existing tags preserved!
+            self.assertTrue(t_p1["is_favorite"])
+            self.assertEqual([c[0] for c in t_p1["custom"]], ["my_custom_tag"])
+            self.assertIn("1girl", [g[0] for g in t_p1["general"]])
+
+            # Stage 2 resolved sakaguchi_hinata & preserved existing rating 'sensitive'
+            t_hinata = get_file_tags(temp_db, f_hinata)
+            self.assertEqual([c[0] for c in t_hinata["characters"]], ["sakaguchi_hinata"])
+            self.assertEqual([s[0] for s in t_hinata["series"]], ["tensei_shitara_slime_datta_ken"])
+            self.assertEqual(t_hinata["rating"], "sensitive")
+
+            # Verify danbooru_tag_cache hit when adding a second unseen file with same negative/positive metadata
+            f_hinata_p1 = os.path.join(img_dir, "119405238_p1 - Hinata Sakaguchi 坂口日向.png")
+            with open(f_hinata_p1, "wb") as f:
+                f.write(b"fakeimg")
+            mock_client2 = MockDanbooruClient()
+            worker2 = DanbooruTagResolverWorker(root_path=img_dir, db_file=temp_db, client=mock_client2)
+            resolved_cnt2, err_cnt2, _ = worker2.resolve()
+            self.assertEqual(err_cnt2, 0)
+            self.assertEqual(resolved_cnt2, 1)
+            self.assertEqual(mock_client2.calls, {"posts": 0, "slugs": 0, "cjk": 0, "series": 0})
+            self.assertEqual([c[0] for c in get_file_tags(temp_db, f_hinata_p1)["characters"]], ["sakaguchi_hinata"])
+        finally:
+            import workers
+            workers.close_all_thread_local_conns()
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def test_04_backup_clear_and_master_cascade_3tier(self):
+        import shutil
+        from database import backup_database, clear_all_ai_tags
+        from danbooru_api import normalize_pixiv_tag_to_general
+        from workers import MasterCascadeTagWorker
+
+        # 1. Verify normalize_pixiv_tag_to_general
+        self.assertEqual(normalize_pixiv_tag_to_general("タンクトップ", "tank top"), "tank_top")
+        self.assertEqual(normalize_pixiv_tag_to_general("全裸", "completely naked"), "completely_naked")
+        self.assertEqual(normalize_pixiv_tag_to_general("1girl", ""), "1girl")
+        self.assertIsNone(normalize_pixiv_tag_to_general("R-18", ""))
+        self.assertIsNone(normalize_pixiv_tag_to_general("10000users入り", ""))
+        self.assertIsNone(normalize_pixiv_tag_to_general("AIイラスト", ""))
+
+        temp_dir = tempfile.mkdtemp()
+        temp_db = os.path.join(temp_dir, "cascade_test.db")
+        bkp_dir = os.path.join(temp_dir, "backups")
+        img_dir = os.path.join(temp_dir, "artist_cascade")
+        os.makedirs(img_dir, exist_ok=True)
+        DatabaseSetup(temp_db)
+
+        f_dan = os.path.join(img_dir, "114437346_p0 - Danbooru Hit.png")
+        f_pxv = os.path.join(img_dir, "119405238_p0 - Hinata Sakaguchi 坂口日向.png")
+        f_ai = os.path.join(img_dir, "88888888_p0 - Deleted Everywhere.jpg")
+        for fp in (f_dan, f_pxv):
+            Image.new("RGB", (64, 64), (200, 100, 100)).save(fp)
+        if os.path.exists(ICON_JPG):
+            shutil.copy2(ICON_JPG, f_ai)
+        else:
+            Image.new("RGB", (128, 128), (50, 150, 200)).save(f_ai)
+
+        conn = sqlite3.connect(temp_db)
+        cur = conn.cursor()
+        cur.executemany(
+            "INSERT INTO file_tags (path, tag_name, category, confidence) VALUES (?, ?, ?, ?)",
+            [
+                (f_dan, "old_noisy_tag", 0, 0.50),
+                (f_dan, "favorite", 10, 1.0),
+                (f_pxv, "my_manual_note", 11, 1.0),
+                (f_ai, "old_char", 4, 0.40),
+            ]
+        )
+        conn.commit()
+        conn.close()
+
+        event_log = []
+
+        class MockCascadeDanbooru:
+            def __init__(self):
+                self.calls = {"posts": 0, "cjk_char": 0, "cjk_series": 0, "slugs": 0}
+
+            def fetch_posts_by_pixiv_ids(self, illust_ids, cancel_check=None, include_general=False):
+                self.calls["posts"] += 1
+                event_log.append(("danbooru", list(illust_ids)))
+                out = {iid: [] for iid in illust_ids}
+                if "114437346" in out:
+                    out["114437346"] = [{
+                        "id": 100,
+                        "page": 0,
+                        "characters": ["outis_(project_moon)"],
+                        "series": ["limbus_company"],
+                        "general": ["1girl", "solo", "short_hair"],
+                        "rating": "sensitive",
+                    }]
+                return out
+
+            def resolve_cjk_character_names_batch(self, cjk_names, cancel_check=None):
+                self.calls["cjk_char"] += 1
+                return {n: ("sakaguchi_hinata" if n == "坂口日向" else None) for n in cjk_names}
+
+            def resolve_cjk_copyright_names_batch(self, cjk_names, cancel_check=None):
+                self.calls["cjk_series"] += 1
+                return {n: ("tensei_shitara_slime_datta_ken" if n == "転生したらスライムだった件" else None) for n in cjk_names}
+
+            def resolve_character_slugs_batch(self, slugs, cancel_check=None):
+                self.calls["slugs"] += 1
+                return {"sakaguchi_hinata"} & set(slugs)
+
+        pixiv_calls = []
+        def mock_pixiv_fetcher(iid, session=None):
+            pixiv_calls.append(iid)
+            event_log.append(("pixiv", iid))
+            if iid == "119405238":
+                return {
+                    "status": "ok",
+                    "illust_id": iid,
+                    "title": "Hinata Sakaguchi",
+                    "x_restrict": 1,
+                    "ai_type": 2,
+                    "tags": [
+                        {"tag": "R-18", "en": ""},
+                        {"tag": "転生したらスライムだった件", "en": "That Time I Got Reincarnated as a Slime"},
+                        {"tag": "坂口日向", "en": "Hinata Sakaguchi"},
+                        {"tag": "全裸", "en": "completely naked"},
+                        {"tag": "おっぱい", "en": "breasts"},
+                    ]
+                }
+            return {"status": "not_found", "illust_id": iid, "tags": []}
+
+        try:
+            # 2. Test backup_database & clear_all_ai_tags preserving cat 10 & 11
+            bkp_path = backup_database(temp_db, bkp_dir)
+            self.assertTrue(os.path.exists(bkp_path))
+            conn_b = sqlite3.connect(bkp_path)
+            self.assertEqual(conn_b.execute("SELECT COUNT(*) FROM file_tags").fetchone()[0], 4)
+            conn_b.close()
+
+            deleted = clear_all_ai_tags(temp_db, preserve_user_tags=True)
+            self.assertEqual(deleted, 2)
+            self.assertTrue(get_file_tags(temp_db, f_dan)["is_favorite"])
+            self.assertEqual([c[0] for c in get_file_tags(temp_db, f_pxv)["custom"]], ["my_manual_note"])
+            self.assertEqual(get_file_tags(temp_db, f_ai)["characters"], [])
+
+            # 3. Run Wave-Interleaved 3-Tier Master Cascade with wave_size=2 across 3 IDs
+            # Expected order: Wave 1 Danbooru -> Wave 1 Pixiv -> Wave 2 Danbooru -> Wave 2 Pixiv -> Inline AI
+            mock_dan = MockCascadeDanbooru()
+            worker = MasterCascadeTagWorker(
+                root_path=img_dir,
+                db_file=temp_db,
+                use_gpu=True,
+                model_key="wd-v1-4-convnext-v2",
+                threshold_mode="recommended",
+                danbooru_client=mock_dan,
+                pixiv_fetcher=mock_pixiv_fetcher,
+                pixiv_delay_range=(0.0, 0.0),
+                run_ai_tier=True,
+                wave_size=2,
+            )
+            worker.run_cascade()
+
+            # Verify both Danbooru waves ran and Pixiv only fetched misses (never 114437346)
+            self.assertEqual(mock_dan.calls["posts"], 2)
+            self.assertNotIn("114437346", pixiv_calls)
+
+            # Tier 1 verified: full Danbooru tags + preserved favorite, NEVER sent to Pixiv!
+            t_dan = get_file_tags(temp_db, f_dan)
+            self.assertEqual([c[0] for c in t_dan["characters"]], ["outis_(project_moon)"])
+            self.assertEqual([s[0] for s in t_dan["series"]], ["limbus_company"])
+            self.assertIn("short_hair", [g[0] for g in t_dan["general"]])
+            self.assertEqual(t_dan["rating"], "sensitive")
+            self.assertTrue(t_dan["is_favorite"])
+            self.assertNotIn("114437346", pixiv_calls)
+
+            # Tier 2 verified: Pixiv + Danbooru Wiki normalized + preserved custom tag!
+            t_pxv = get_file_tags(temp_db, f_pxv)
+            self.assertEqual([c[0] for c in t_pxv["characters"]], ["sakaguchi_hinata"])
+            self.assertEqual([s[0] for s in t_pxv["series"]], ["tensei_shitara_slime_datta_ken"])
+            self.assertIn("breasts", [g[0] for g in t_pxv["general"]])
+            self.assertIn("completely_naked", [g[0] for g in t_pxv["general"]])
+            self.assertEqual(t_pxv["rating"], "explicit")
+            self.assertEqual([c[0] for c in t_pxv["custom"]], ["my_manual_note"])
+
+            # Tier 3 verified: deleted everywhere -> tagged by AI!
+            t_ai = get_file_tags(temp_db, f_ai)
+            self.assertGreater(len(t_ai["all"]), 0, "Tier 3 AI should have tagged the remaining image")
+
+            # 4. Re-running cascade skips all tagged files with 0 API calls
+            pixiv_calls.clear()
+            mock_dan2 = MockCascadeDanbooru()
+            worker2 = MasterCascadeTagWorker(
+                root_path=img_dir,
+                db_file=temp_db,
+                use_gpu=False,
+                danbooru_client=mock_dan2,
+                pixiv_fetcher=mock_pixiv_fetcher,
+                pixiv_delay_range=(0.0, 0.0),
+                run_ai_tier=True,
+            )
+            t2_tagged, t2_err, _ = worker2.run_cascade()
+            self.assertEqual(t2_tagged, 0)
+            self.assertEqual(t2_err, 0)
+            self.assertEqual(mock_dan2.calls, {"posts": 0, "cjk_char": 0, "cjk_series": 0, "slugs": 0})
+            self.assertEqual(pixiv_calls, [])
+        finally:
+            import workers
+            workers.close_all_thread_local_conns()
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def test_05_parallel_3lane_pixiv_artist_batch_and_fast_mode(self):
+        import shutil
+        from workers import MasterCascadeTagWorker
+
+        temp_dir = tempfile.mkdtemp()
+        temp_db = os.path.join(temp_dir, "fast_batch_test.db")
+        artist_dir = os.path.join(temp_dir, "73057992")
+        os.makedirs(artist_dir, exist_ok=True)
+        DatabaseSetup(temp_db)
+
+        f_sfw = os.path.join(artist_dir, "109990299_p0 - 矢澤にこ, Niko Yazawa.png")
+        f_r18 = os.path.join(artist_dir, "119405238_p0 - Hinata Sakaguchi 坂口日向.jpg")
+        Image.new("RGB", (64, 64), (100, 120, 200)).save(f_sfw)
+        if os.path.exists(ICON_JPG):
+            shutil.copy2(ICON_JPG, f_r18)
+        else:
+            Image.new("RGB", (128, 128), (180, 100, 150)).save(f_r18)
+
+        class MockDanFast:
+            def fetch_posts_by_pixiv_ids(self, illust_ids, cancel_check=None, include_general=False):
+                return {iid: [] for iid in illust_ids}
+
+            def resolve_cjk_character_names_batch(self, cjk_names, cancel_check=None):
+                mapping = {"矢澤にこ": "yazawa_nico", "坂口日向": "sakaguchi_hinata"}
+                return {n: mapping.get(n) for n in cjk_names}
+
+            def resolve_cjk_copyright_names_batch(self, cjk_names, cancel_check=None):
+                mapping = {"ラブライブ!": "love_live!"}
+                return {n: mapping.get(n) for n in cjk_names}
+
+            def resolve_character_slugs_batch(self, slugs, cancel_check=None):
+                return {"sakaguchi_hinata"} & set(slugs)
+
+            def resolve_series_for_characters(self, char_tags, local_ips_map=None, cancel_check=None):
+                return {c: (["tensei_shitara_slime_datta_ken"] if c == "sakaguchi_hinata" else []) for c in char_tags}
+
+        batch_calls = []
+        single_calls = []
+
+        def mock_batch_fetcher(artist_id, illust_ids, session=None):
+            batch_calls.append((artist_id, list(illust_ids)))
+            return {
+                "status": "ok",
+                "works": {
+                    "109990299": {
+                        "status": "ok",
+                        "illust_id": "109990299",
+                        "title": "矢澤にこ",
+                        "x_restrict": 0,
+                        "ai_type": 2,
+                        "tags": [{"tag": "ラブライブ!", "en": ""}, {"tag": "矢澤にこ", "en": ""}],
+                    }
+                }
+            }
+
+        def mock_single_fetcher(iid, session=None):
+            single_calls.append(iid)
+            return {"status": "not_found", "illust_id": iid, "tags": []}
+
+        try:
+            worker = MasterCascadeTagWorker(
+                root_path=artist_dir,
+                db_file=temp_db,
+                use_gpu=True,
+                model_key="wd-v1-4-convnext-v2",
+                threshold_mode="recommended",
+                danbooru_client=MockDanFast(),
+                pixiv_fetcher=mock_single_fetcher,
+                pixiv_batch_fetcher=mock_batch_fetcher,
+                pixiv_delay_range=(0.0, 0.0),
+                run_ai_tier=True,
+                pixiv_batch_only=True,
+            )
+            worker.run_cascade()
+
+            # Artist batch called once for 73057992; per-ID Pixiv NEVER called in Fast Batch-Only mode!
+            self.assertEqual(len(batch_calls), 1)
+            self.assertEqual(batch_calls[0][0], "73057992")
+            self.assertEqual(single_calls, [])
+
+            # SFW work resolved by Pixiv Artist Batch + Danbooru Wiki (+ offline PixAI ips enrichment)
+            t_sfw = get_file_tags(temp_db, f_sfw)
+            self.assertEqual([c[0] for c in t_sfw["characters"]], ["yazawa_nico"])
+            self.assertIn("love_live!", [s[0] for s in t_sfw["series"]])
+
+            # R-18 work omitted by anonymous profile batch -> AI general tags + Filename/Wiki char & series!
+            t_r18 = get_file_tags(temp_db, f_r18)
+            self.assertEqual([c[0] for c in t_r18["characters"]], ["sakaguchi_hinata"])
+            self.assertEqual([s[0] for s in t_r18["series"]], ["tensei_shitara_slime_datta_ken"])
+            self.assertGreater(len(t_r18["all"]), 2, "Should include AI general/rating tags alongside Filename/Wiki char")
+        finally:
+            import workers
+            workers.close_all_thread_local_conns()
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def test_06_local_danbooru_vocab_offline_resolution(self):
+        import shutil
+        from workers import load_local_danbooru_vocab, classify_pixiv_tag_offline, MasterCascadeTagWorker
+
+        vocab = load_local_danbooru_vocab()
+        self.assertGreater(len(vocab["characters"]), 1000)
+        self.assertGreater(len(vocab["general"]), 3000)
+
+        self.assertEqual(classify_pixiv_tag_offline("初音ミク", "Hatsune Miku", vocab), (4, "hatsune_miku"))
+        self.assertEqual(classify_pixiv_tag_offline("おっぱい", "breasts", vocab), (0, "breasts"))
+        if "blue_archive" in vocab["series"]:
+            self.assertEqual(classify_pixiv_tag_offline("ブルーアーカイブ", "Blue Archive", vocab), (3, "blue_archive"))
+
+        # Verify _normalize_pixiv_batch resolves known tags with ZERO Danbooru Wiki/Tag API calls!
+        temp_dir = tempfile.mkdtemp()
+        temp_db = os.path.join(temp_dir, "offline_vocab_test.db")
+        DatabaseSetup(temp_db)
+
+        class ZeroCallDanbooru:
+            def __init__(self):
+                self.any_called = False
+            def resolve_cjk_character_names_batch(self, *a, **kw):
+                self.any_called = True
+                return {}
+            def resolve_cjk_copyright_names_batch(self, *a, **kw):
+                self.any_called = True
+                return {}
+            def resolve_character_slugs_batch(self, *a, **kw):
+                self.any_called = True
+                return set()
+
+        try:
+            conn = sqlite3.connect(temp_db)
+            cur = conn.cursor()
+            worker = MasterCascadeTagWorker(db_file=temp_db, use_gpu=False)
+            zero_dan = ZeroCallDanbooru()
+            payloads = {
+                "555555": {
+                    "status": "ok",
+                    "illust_id": "555555",
+                    "x_restrict": 0,
+                    "tags": [
+                        {"tag": "初音ミク", "en": "Hatsune Miku"},
+                        {"tag": "おっぱい", "en": "breasts"},
+                    ]
+                }
+            }
+            norm = worker._normalize_pixiv_batch(conn, cur, zero_dan, vocab["ips"], payloads, 1000.0, local_vocab=vocab)
+            conn.close()
+            self.assertFalse(zero_dan.any_called, "Offline 63k Danbooru vocab should resolve known tags with 0 API calls")
+            self.assertIn("hatsune_miku", norm["555555"]["characters"])
+            self.assertIn("breasts", norm["555555"]["general"])
+        finally:
+            import workers
+            workers.close_all_thread_local_conns()
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def test_07_smart_filename_7_upgrades(self):
+        import shutil
+        from danbooru_api import (
+            DanbooruClient, parse_pixiv_filename_info,
+            extract_character_candidates_from_title, collapse_same_character_tags,
+        )
+        from workers import (
+            load_local_danbooru_vocab, resolve_single_and_series_latin_offline,
+            MasterCascadeTagWorker,
+        )
+
+        # 1. Ugoira resolution suffix parsing
+        u_info = parse_pixiv_filename_info("100129098_ugoira1920x1080 - 宝多六花.gif")
+        self.assertEqual(u_info["illust_id"], "100129098")
+        self.assertIsNone(u_info["page_index"])
+        self.assertTrue(u_info["is_ugoira"])
+        self.assertEqual(u_info["title"], "宝多六花")
+        self.assertIn("宝多六花", extract_character_candidates_from_title(u_info["title"])["cjk_names"])
+
+        # 2. Spaced Japanese full names (ASCII space & fullwidth ideographic space)
+        for spaced, expected in [
+            ("白鳥 歌野", "白鳥歌野"),
+            ("武部 沙織", "武部沙織"),
+            ("耳郎 響香", "耳郎響香"),
+            ("佐脇　凛", "佐脇凛"),
+        ]:
+            c_sp = extract_character_candidates_from_title(spaced)
+            self.assertIn(expected, c_sp["cjk_names"], f"Expected {expected} from {spaced!r}")
+
+        # 3. Series hints + short CJK extraction + noise bracket stripping
+        c_yoi = extract_character_candidates_from_title("[リクエスト]原神 - 宵宮 (naked ver) 🔞")
+        self.assertIn("genshin_impact", c_yoi["series_hints"])
+        self.assertIn("宵宮", c_yoi["short_cjk_hints"])
+
+        c_hot = extract_character_candidates_from_title("原神 蛍")
+        self.assertIn("genshin_impact", c_hot["series_hints"])
+        self.assertIn("蛍", c_hot["short_cjk_hints"])
+
+        # 4. Unambiguous single-word Latin character offline resolution (0ms)
+        vocab = load_local_danbooru_vocab()
+        c_widow = extract_character_candidates_from_title("[skeb依頼] 20240501_#37 Widowmaker (Commission) 🔞")
+        self.assertIn("widowmaker", c_widow["single_latin_words"])
+        if "widowmaker_(overwatch)" in vocab["characters"]:
+            self.assertEqual(
+                resolve_single_and_series_latin_offline(c_widow["single_latin_words"], c_widow["series_hints"], vocab),
+                ["widowmaker_(overwatch)"]
+            )
+        if "pandemonica_(helltaker)" in vocab["characters"]:
+            c_pan = extract_character_candidates_from_title("Pandemonica")
+            self.assertEqual(
+                resolve_single_and_series_latin_offline(c_pan["single_latin_words"], [], vocab),
+                ["pandemonica_(helltaker)"]
+            )
+        # Ambiguous single names, OC titles, and words inside multi-word phrases MUST NOT mis-resolve
+        for ambig in ("Hotaru", "Sakura", "Akari", "Fubuki", "Generic", "OC  Grace"):
+            c_amb = extract_character_candidates_from_title(ambig)
+            self.assertEqual(
+                resolve_single_and_series_latin_offline(c_amb["single_latin_words"], [], vocab),
+                [],
+                f"Ambiguous/OC single name {ambig!r} must not match without series hint"
+            )
+        c_mikasa = extract_character_candidates_from_title("b9fe70230d1331d24f937443460e1c2b_p1 - Mikasa Ackerman Attack on Titan")
+        self.assertEqual(
+            resolve_single_and_series_latin_offline(c_mikasa["single_latin_words"], c_mikasa["series_hints"], vocab),
+            [],
+            "Words inside multi-word phrase 'Mikasa Ackerman' must not mis-match 'mikasa_(azur_lane)'"
+        )
+        c_gundam_ff = extract_character_candidates_from_title("キャプテンガンダムFF（女体化版）")
+        self.assertNotIn("final_fantasy", c_gundam_ff["series_hints"])
+
+        # 5. Series-scoped Latin disambiguation offline (title series hint & AI-provided series)
+        if "generic_(helltaker)" in vocab["characters"]:
+            c_gen = extract_character_candidates_from_title("Helltaker - Generic")
+            self.assertIn("helltaker", c_gen["series_hints"])
+            self.assertEqual(
+                resolve_single_and_series_latin_offline(c_gen["single_latin_words"], c_gen["series_hints"], vocab),
+                ["generic_(helltaker)"]
+            )
+        if "fubuki_(blue_archive)" in vocab["characters"]:
+            self.assertEqual(
+                resolve_single_and_series_latin_offline(["fubuki"], ["blue_archive"], vocab),
+                ["fubuki_(blue_archive)"]
+            )
+        if "yuffie_kisaragi" in vocab["characters"]:
+            c_yuf = extract_character_candidates_from_title("【FF】Yuffie defeat 2")
+            self.assertIn("final_fantasy", c_yuf["series_hints"])
+            self.assertEqual(
+                resolve_single_and_series_latin_offline(c_yuf["single_latin_words"], c_yuf["series_hints"], vocab),
+                ["yuffie_kisaragi"]
+            )
+
+        # 6. Full name hidden inside long Japanese sentence
+        c_sent = extract_character_candidates_from_title("【アニメあり】学校帰りの野ションをクラスの男子に見られる橘ありす")
+        self.assertIn("橘ありす", c_sent["cjk_names"])
+
+        # 7. Unique Katakana >= 4 (blocklist & short 3-char rejected)
+        self.assertIn("エウルア", extract_character_candidates_from_title("エウルア")["katakana_names"])
+        self.assertIn("アーニャ", extract_character_candidates_from_title("アーニャ")["katakana_names"])
+        self.assertEqual(extract_character_candidates_from_title("スイートデビル")["katakana_names"], [])
+        self.assertEqual(extract_character_candidates_from_title("フブキ")["katakana_names"], [])
+
+        # Costume-variant collapse within same franchise suffix
+        self.assertEqual(
+            collapse_same_character_tags(["skyla_(pokemon)", "skyla_(holiday_2020)_(pokemon)"]),
+            "skyla_(pokemon)"
+        )
+        self.assertEqual(
+            collapse_same_character_tags(["outis_(project_moon)", "outis_(seven_association)_(project_moon)"]),
+            "outis_(project_moon)"
+        )
+
+        # 8. DanbooruClient.resolve_cjk_character_names_batch series disambiguation (mocked HTTP)
+        class FakeResp:
+            status_code = 200
+            def json(self):
+                return [
+                    {"title": "fubuki_(blue_archive)", "other_names": ["フブキ", "合歓垣フブキ"]},
+                    {"title": "fubuki_(kancolle)", "other_names": ["フブキ", "吹雪"]},
+                ]
+            def close(self):
+                pass
+
+        client = DanbooruClient()
+        client._request_with_retry = lambda *a, **kw: FakeResp()
+        try:
+            # Without series hint -> ambiguous -> None
+            self.assertIsNone(client.resolve_cjk_character_names_batch(["フブキ"])["フブキ"])
+            # With series hint 'blue_archive' -> disambiguated!
+            self.assertEqual(
+                client.resolve_cjk_character_names_batch(
+                    ["フブキ"],
+                    series_hints_by_name={"フブキ": ["blue_archive"]},
+                    local_ips_map=vocab["ips"],
+                )["フブキ"],
+                "fubuki_(blue_archive)"
+            )
+        finally:
+            client.close()
+
+        # 9. End-to-end MasterCascadeTagWorker._enrich_unknown_chars_from_title
+        temp_dir = tempfile.mkdtemp()
+        temp_db = os.path.join(temp_dir, "smart_enrich_test.db")
+        DatabaseSetup(temp_db)
+        try:
+            conn = sqlite3.connect(temp_db)
+            cur = conn.cursor()
+            worker = MasterCascadeTagWorker(db_file=temp_db, use_gpu=False)
+
+            # 9a. Offline 0ms Widowmaker with danbooru_client=None!
+            if "widowmaker_(overwatch)" in vocab["characters"]:
+                res_w = {"characters": [], "series": [], "general": [("1girl", 0.99)], "rating": "general", "all_tags": [("1girl", 0, 0.99)]}
+                worker._enrich_unknown_chars_from_title(
+                    conn, cur, None, vocab["ips"],
+                    "100129098_p0 - Widowmaker (Commission).png", res_w, 1000.0
+                )
+                self.assertEqual([c[0] for c in res_w["characters"]], ["widowmaker_(overwatch)"])
+
+            # 9b. AI-provided series disambiguates short CJK 'フブキ' -> 'fubuki_(blue_archive)'!
+            res_fb = {
+                "characters": [],
+                "series": [("blue_archive", 0.92)],
+                "general": [("1girl", 0.99)],
+                "rating": "general",
+                "all_tags": [("blue_archive", 3, 0.92), ("1girl", 0, 0.99)],
+            }
+            mock_c = DanbooruClient()
+            mock_c._request_with_retry = lambda *a, **kw: FakeResp()
+            try:
+                worker._enrich_unknown_chars_from_title(
+                    conn, cur, mock_c, vocab["ips"],
+                    "100129099_p0 - フブキ.png", res_fb, 1000.0
+                )
+            finally:
+                mock_c.close()
+            self.assertEqual([c[0] for c in res_fb["characters"]], ["fubuki_(blue_archive)"])
+            conn.close()
+        finally:
+            import workers
+            workers.close_all_thread_local_conns()
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def test_08_series_from_filename_and_oc_original(self):
+        import shutil
+        from danbooru_api import extract_character_candidates_from_title, extract_series_hints_from_title
+        from workers import (
+            load_local_danbooru_vocab, resolve_single_and_series_latin_offline,
+            MasterCascadeTagWorker, DanbooruTagResolverWorker,
+        )
+
+        vocab = load_local_danbooru_vocab()
+        sp_map = vocab.get("series_phrase_to_tag") or {}
+        self.assertGreater(len(sp_map), 500, "Local offline multi-word series map should be populated")
+
+        # 1. Offline 0ms series matching + chain-unlocking ambiguous single-word character names
+        if "cyberpunk_edgerunners" in vocab["series"]:
+            c_reb = extract_character_candidates_from_title("Rebecca (Cyberpunk Edgerunners)", series_phrase_map=sp_map)
+            self.assertIn("cyberpunk_edgerunners", c_reb["series_hints"])
+            if "rebecca_(cyberpunk)" in vocab["characters"]:
+                self.assertEqual(
+                    resolve_single_and_series_latin_offline(c_reb["single_latin_words"], c_reb["series_hints"], vocab),
+                    ["rebecca_(cyberpunk)"]
+                )
+            c_lucy = extract_character_candidates_from_title("Lucy _ Cyberpunk_ Edgerunners", series_phrase_map=sp_map)
+            self.assertIn("cyberpunk_edgerunners", c_lucy["series_hints"])
+            if "lucy_(cyberpunk)" in vocab["characters"]:
+                self.assertEqual(
+                    resolve_single_and_series_latin_offline(c_lucy["single_latin_words"], c_lucy["series_hints"], vocab),
+                    ["lucy_(cyberpunk)"]
+                )
+
+        if "lycoris_recoil" in vocab["series"]:
+            self.assertIn("lycoris_recoil", extract_series_hints_from_title("《Lycoris Recoil》風景", series_phrase_map=sp_map))
+        if "little_witch_academia" in vocab["series"]:
+            self.assertIn("little_witch_academia", extract_series_hints_from_title("アッコ _ Little witch Academia", series_phrase_map=sp_map))
+
+        # 2. Generic English phrases MUST NOT false-match as anime series
+        self.assertEqual(extract_series_hints_from_title("Together With You", series_phrase_map=sp_map), [])
+        self.assertEqual(extract_series_hints_from_title("Do It Yourself Sketch", series_phrase_map=sp_map), [])
+
+        # 3. End-to-end MasterCascadeTagWorker._enrich_unknown_chars_from_title (0 API calls!)
+        temp_dir = tempfile.mkdtemp()
+        temp_db = os.path.join(temp_dir, "series_enrich_test.db")
+        DatabaseSetup(temp_db)
+        try:
+            conn = sqlite3.connect(temp_db)
+            cur = conn.cursor()
+            worker = MasterCascadeTagWorker(db_file=temp_db, use_gpu=False)
+
+            # 3a. Series-only rescue when 0 characters found
+            if "lycoris_recoil" in vocab["series"]:
+                res_so = {"characters": [], "series": [], "general": [("1girl", 0.99)], "rating": "general", "all_tags": [("1girl", 0, 0.99)]}
+                worker._enrich_unknown_chars_from_title(conn, cur, None, vocab["ips"], "100001_p0 - Lycoris Recoil 風景.png", res_so, 1000.0)
+                self.assertEqual([s[0] for s in res_so["series"]], ["lycoris_recoil"])
+
+            # 3b. Series rescue even when AI ALREADY found a character but missed series
+            if "lycoris_recoil" in vocab["series"]:
+                res_cs = {
+                    "characters": [("nishikigi_chisato", 0.95)],
+                    "series": [],
+                    "general": [("1girl", 0.99)],
+                    "rating": "general",
+                    "all_tags": [("nishikigi_chisato", 4, 0.95), ("1girl", 0, 0.99)],
+                }
+                worker._enrich_unknown_chars_from_title(conn, cur, None, vocab["ips"], "100002_p0 - Lycoris Recoil.png", res_cs, 1000.0)
+                self.assertEqual([s[0] for s in res_cs["series"]], ["lycoris_recoil"])
+
+            # 3c. Explicit OC / Original -> 'original' series tag
+            res_oc = {"characters": [], "series": [], "general": [("1girl", 0.99)], "rating": "general", "all_tags": [("1girl", 0, 0.99)]}
+            worker._enrich_unknown_chars_from_title(conn, cur, None, vocab["ips"], "100003_p0 - オリジナル 女の子.png", res_oc, 1000.0)
+            self.assertEqual([s[0] for s in res_oc["series"]], ["original"])
+            self.assertEqual(res_oc["characters"], [])
+
+            # 4. DanbooruTagResolverWorker Stage 2 rescues series-only OC & Cyberpunk Edgerunners Rebecca offline
+            img_dir = os.path.join(temp_dir, "artist_s")
+            os.makedirs(img_dir, exist_ok=True)
+            f_reb = os.path.join(img_dir, "200001_p0 - Rebecca (Cyberpunk Edgerunners).png")
+            f_oc = os.path.join(img_dir, "200002_p0 - オリジナル 立ち絵.png")
+            for fp in (f_reb, f_oc):
+                with open(fp, "wb") as f:
+                    f.write(b"fake")
+
+            class EmptyDanbooruClient:
+                def fetch_posts_by_pixiv_ids(self, ids, cancel_check=None):
+                    return {iid: [] for iid in ids}
+                def resolve_character_slugs_batch(self, slugs, cancel_check=None):
+                    return set()
+                def resolve_cjk_character_names_batch(self, names, cancel_check=None, **kw):
+                    return {n: None for n in names}
+                def resolve_series_for_characters(self, chars, local_ips_map=None, cancel_check=None):
+                    return {c: [] for c in chars}
+
+            conn.close()
+            resolver = DanbooruTagResolverWorker(root_path=img_dir, db_file=temp_db, client=EmptyDanbooruClient())
+            resolver.resolve()
+
+            t_oc = get_file_tags(temp_db, f_oc)
+            self.assertEqual([s[0] for s in t_oc["series"]], ["original"])
+            if "rebecca_(cyberpunk)" in vocab["characters"] and "cyberpunk_edgerunners" in vocab["series"]:
+                t_reb = get_file_tags(temp_db, f_reb)
+                self.assertEqual([c[0] for c in t_reb["characters"]], ["rebecca_(cyberpunk)"])
+                self.assertIn("cyberpunk_edgerunners", [s[0] for s in t_reb["series"]])
+        finally:
+            import workers
+            workers.close_all_thread_local_conns()
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
 class TestMainWindowAIIntegration(unittest.TestCase):
     def test_main_window_has_ai_tagger(self):

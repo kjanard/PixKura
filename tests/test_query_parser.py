@@ -210,10 +210,43 @@ class TestQueryParser(unittest.TestCase):
                 except Exception: pass
 
     def test_db_resolve_matching_paths(self):
-        if not os.path.exists(DB_FILE):
-            self.skipTest("Database file not found.")
+        use_live_db = False
+        if os.path.exists(DB_FILE):
+            check_conn = sqlite3.connect(DB_FILE, timeout=15.0)
+            try:
+                has_ratings = check_conn.execute(
+                    "SELECT 1 FROM file_tags WHERE category IN (5, 9) LIMIT 1"
+                ).fetchone() is not None
+                use_live_db = has_ratings
+            finally:
+                check_conn.close()
 
-        conn = sqlite3.connect(DB_FILE, timeout=15.0)
+        temp_db_fd = None
+        temp_db_path = None
+        if use_live_db:
+            conn = sqlite3.connect(DB_FILE, timeout=15.0)
+        else:
+            from database import DatabaseSetup
+            temp_db_fd, temp_db_path = tempfile.mkstemp(suffix=".db")
+            os.close(temp_db_fd)
+            DatabaseSetup(temp_db_path)
+            conn = sqlite3.connect(temp_db_path)
+            conn.executemany(
+                "INSERT INTO file_index (path, filename, parent_folder, mtime, size) VALUES (?, ?, ?, ?, ?)",
+                [
+                    ("D:\\art\\sfw_miku.png", "sfw_miku.png", "D:\\art", 100.0, 1024),
+                    ("D:\\art\\nsfw_art.png", "nsfw_art.png", "D:\\art", 100.0, 1024),
+                ]
+            )
+            conn.executemany(
+                "INSERT INTO file_tags (path, tag_name, category, confidence) VALUES (?, ?, ?, ?)",
+                [
+                    ("D:\\art\\sfw_miku.png", "hatsune_miku", 4, 0.99),
+                    ("D:\\art\\sfw_miku.png", "general", 5, 0.99),
+                    ("D:\\art\\nsfw_art.png", "explicit", 5, 0.99),
+                ]
+            )
+            conn.commit()
         try:
             # Pin a single consistent WAL read snapshot so concurrent background AI tagging
             # writes cannot mutate ratings between the SFW and NSFW queries.
@@ -246,6 +279,9 @@ class TestQueryParser(unittest.TestCase):
             except Exception:
                 pass
             conn.close()
+            if temp_db_path and os.path.exists(temp_db_path):
+                try: os.remove(temp_db_path)
+                except Exception: pass
 
 if __name__ == "__main__":
     unittest.main()

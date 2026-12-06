@@ -4,7 +4,8 @@ import html
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QProgressBar, QTextEdit, QSlider, QCheckBox, QComboBox,
-    QGroupBox, QMessageBox, QFrame, QWidget, QSplitter, QFileDialog
+    QGroupBox, QMessageBox, QFrame, QWidget, QSplitter, QFileDialog,
+    QTabWidget
 )
 from PyQt6.QtCore import Qt, QThreadPool, pyqtSlot, QThread, pyqtSignal, QTimer, QObject, QRunnable
 from PyQt6.QtGui import QFont, QColor, QIcon, QPixmap
@@ -14,9 +15,26 @@ from config import (
     AVAILABLE_AI_MODELS, DEFAULT_MODEL_KEY, load_app_config
 )
 from tagger import WD14Tagger, get_model_paths
-from workers import AiTaggingWorker
-from database import get_tag_stats
+from workers import AiTaggingWorker, DanbooruTagResolverWorker, MasterCascadeTagWorker
+from database import get_tag_stats, backup_database, clear_all_ai_tags
 from utils import detect_drive_media_type
+
+
+class BackupAndClearThread(QThread):
+    finished = pyqtSignal(bool, str, int)
+
+    def __init__(self, db_file=DB_FILE, root_path=None, parent=None):
+        super().__init__(parent)
+        self.db_file = db_file
+        self.root_path = root_path
+
+    def run(self):
+        try:
+            bkp_path = backup_database(self.db_file, "backups")
+            deleted = clear_all_ai_tags(self.db_file, preserve_user_tags=True, root_path=self.root_path)
+            self.finished.emit(True, bkp_path, deleted)
+        except Exception as e:
+            self.finished.emit(False, str(e), 0)
 
 class ModelDownloadThread(QThread):
     progress = pyqtSignal(int, int, str)
@@ -70,8 +88,10 @@ class AiTagDialog(MinimizableDialog):
         self.target_artist_name = target_artist_name
         self.worker = None
         self.download_thread = None
+        self.backup_thread = None
         self.thread_pool = QThreadPool.globalInstance()
         self.scan_start_time = None
+        self._user_prefer_fp16 = True
         self.timer_stopwatch = QTimer(self)
         self.timer_stopwatch.timeout.connect(self.update_stopwatch)
 
@@ -87,19 +107,40 @@ class AiTagDialog(MinimizableDialog):
             except Exception:
                 pass
         
-        self.setWindowTitle("🤖 AI Character & Tag Scanner (WD14 Tagger)")
-        self.resize(780, 720)
-        self.setMinimumSize(640, 540)
+        self.setWindowTitle("🤖 AI Character & Tag Scanner (PixKura)")
+        self.resize(860, 740)
+        self.setMinimumSize(780, 640)
         
         self.init_ui()
         self.check_system_status()
 
     def init_ui(self):
-        main_layout = QVBoxLayout(self)
-        main_layout.setSpacing(12)
-        main_layout.setContentsMargins(16, 16, 16, 16)
+        combo_style = """
+            QComboBox {
+                background-color: #1e293b;
+                color: #f8fafc;
+                border: 1px solid #475569;
+                border-radius: 5px;
+                padding: 4px 10px;
+                min-height: 22px;
+                font-size: 12px;
+            }
+            QComboBox:hover { border-color: #38bdf8; }
+            QComboBox:disabled { background-color: #0f172a; color: #64748b; border-color: #334155; }
+        """
+        combo_bold_style = combo_style.replace("font-size: 12px;", "font-size: 12px; font-weight: bold;")
+        lbl_style = "color: #94a3b8; font-size: 12px; min-width: 118px;"
 
-        # 1. Header Card
+        def _setup_combo(cb, bold=False):
+            cb.setStyleSheet(combo_bold_style if bold else combo_style)
+            cb.setMinimumHeight(32)
+            return cb
+
+        main_layout = QVBoxLayout(self)
+        main_layout.setSpacing(10)
+        main_layout.setContentsMargins(16, 14, 16, 14)
+
+        # 1. Compact Header Card with Live Stats
         header_card = QFrame()
         header_card.setObjectName("header_card")
         header_card.setStyleSheet("""
@@ -107,169 +148,245 @@ class AiTagDialog(MinimizableDialog):
                 background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #1e293b, stop:1 #0f172a);
                 border: 1px solid #334155;
                 border-radius: 8px;
-                padding: 10px;
             }
         """)
         h_layout = QVBoxLayout(header_card)
-        h_layout.setContentsMargins(10, 8, 10, 8)
-        
-        title_label = QLabel("✨ AI Character & Tag Classifier (Local DirectML / CUDA / NPU)")
+        h_layout.setContentsMargins(14, 10, 14, 10)
+        h_layout.setSpacing(4)
+
+        title_row = QHBoxLayout()
+        title_label = QLabel("✨ AI & Booru Tag Scanner")
         title_label.setFont(QFont("Segoe UI", 12, QFont.Weight.Bold))
         title_label.setStyleSheet("color: #38bdf8;")
-        
-        self.desc_label = QLabel("ระบบวิเคราะห์ตัวละครและแท็กข้อมูลภาพอัตโนมัติด้วย AI ในเครื่อง (รองรับ NVIDIA, AMD, Intel GPU & NPU)")
+        self.lbl_hw_info = QLabel("")
+        self.lbl_hw_info.setStyleSheet("color: #10b981; font-weight: bold; font-size: 11px;")
+        title_row.addWidget(title_label)
+        title_row.addStretch()
+        title_row.addWidget(self.lbl_hw_info)
+        h_layout.addLayout(title_row)
+
+        self.desc_label = QLabel("จัดการแท็กอัตโนมัติด้วยฐานข้อมูล Danbooru, Pixiv และ AI ภายในเครื่อง (DirectML / CUDA / NPU)")
         self.desc_label.setFont(QFont("Segoe UI", 9))
         self.desc_label.setStyleSheet("color: #94a3b8;")
-        
-        h_layout.addWidget(title_label)
         h_layout.addWidget(self.desc_label)
+
+        self.lbl_stats = QLabel("📊 กำลังโหลดสถิติแท็กในฐานข้อมูล...")
+        self.lbl_stats.setStyleSheet("color: #cbd5e1; font-size: 11px; padding-top: 2px;")
+        h_layout.addWidget(self.lbl_stats)
         main_layout.addWidget(header_card)
 
-        # 2. Model & Device Status Card
-        status_group = QGroupBox("⚙️ โมเดล AI และอุปกรณ์ประมวลผล (Model & Hardware)")
-        status_layout = QVBoxLayout(status_group)
+        # 2. Tabbed Configuration Card (Main Scan Setup vs Hardware & Backup)
+        self.settings_tabs = QTabWidget()
+        self.settings_tabs.setStyleSheet("""
+            QTabWidget::pane {
+                border: 1px solid #334155;
+                border-radius: 6px;
+                background-color: #111827;
+                top: -1px;
+            }
+            QTabBar::tab {
+                background-color: #1e293b;
+                color: #94a3b8;
+                border: 1px solid #334155;
+                border-bottom: none;
+                border-top-left-radius: 6px;
+                border-top-right-radius: 6px;
+                padding: 7px 16px;
+                margin-right: 4px;
+                font-weight: bold;
+                font-size: 12px;
+            }
+            QTabBar::tab:selected {
+                background-color: #111827;
+                color: #38bdf8;
+                border-color: #38bdf8;
+            }
+            QTabBar::tab:hover:!selected {
+                background-color: #263449;
+                color: #e2e8f0;
+            }
+        """)
 
-        # Model Selection Row
-        model_select_row = QHBoxLayout()
-        lbl_model_sel = QLabel("โมเดล AI (Model):")
-        lbl_model_sel.setStyleSheet("color: #94a3b8;")
-        
-        self.combo_model = QComboBox()
-        self.combo_model.setStyleSheet("background-color: #1e293b; color: white; border: 1px solid #475569; padding: 4px; border-radius: 4px; font-weight: bold;")
-        for m_key, m_info in AVAILABLE_AI_MODELS.items():
-            self.combo_model.addItem(m_info["name"], m_key)
-        self.combo_model.currentIndexChanged.connect(self.on_model_changed)
-        
-        model_select_row.addWidget(lbl_model_sel)
-        model_select_row.addWidget(self.combo_model, 1)
-        status_layout.addLayout(model_select_row)
+        # --- TAB 1: Main Scan Setup ---
+        tab_main = QWidget()
+        tab_main_layout = QVBoxLayout(tab_main)
+        tab_main_layout.setContentsMargins(14, 14, 14, 12)
+        tab_main_layout.setSpacing(10)
 
-        # Model Status Row
-        model_row = QHBoxLayout()
-        self.model_status_label = QLabel("🔍 กำลังตรวจสอบสถานะโมเดล AI...")
-        self.model_status_label.setStyleSheet("color: #e2e8f0; font-weight: bold;")
-        
-        self.btn_download_model = QPushButton("📥 ดาวน์โหลดโมเดล")
-        self.btn_download_model.setStyleSheet("background-color: #2563eb; color: white; padding: 5px 12px; border-radius: 4px; font-weight: bold;")
-        self.btn_download_model.clicked.connect(self.start_download_model)
-        self.btn_download_model.setVisible(False)
-
-        self.btn_check_update = QPushButton("🔄 ตรวจสอบการอัปเดต")
-        self.btn_check_update.setStyleSheet("background-color: #334155; color: #cbd5e1; padding: 5px 10px; border-radius: 4px;")
-        self.btn_check_update.clicked.connect(self.check_model_update)
-        
-        model_row.addWidget(self.model_status_label, 1)
-        model_row.addWidget(self.btn_download_model)
-        model_row.addWidget(self.btn_check_update)
-        status_layout.addLayout(model_row)
-
-        # Hardware & Execution Provider Row
-        hw_row = QHBoxLayout()
-        hw_label = QLabel("โหมดประมวลผล (Device):")
-        hw_label.setStyleSheet("color: #94a3b8;")
-        
-        self.combo_provider = QComboBox()
-        self.combo_provider.setStyleSheet("background-color: #1e293b; color: white; border: 1px solid #475569; padding: 4px; border-radius: 4px;")
-        self.combo_provider.currentIndexChanged.connect(self.on_provider_changed)
-        
-        self.lbl_hw_info = QLabel("")
-        self.lbl_hw_info.setStyleSheet("color: #10b981; font-weight: bold;")
-        
-        hw_row.addWidget(hw_label)
-        hw_row.addWidget(self.combo_provider, 1)
-        hw_row.addWidget(self.lbl_hw_info)
-        status_layout.addLayout(hw_row)
-
-        # Stats summary row
-        self.lbl_stats = QLabel("📊 กำลังโหลดสถิติแท็กเดิมในฐานข้อมูล...")
-        self.lbl_stats.setStyleSheet("color: #cbd5e1; font-size: 11px;")
-        status_layout.addWidget(self.lbl_stats)
-
-        main_layout.addWidget(status_group)
-
-        # 3. Settings Card
-        settings_group = QGroupBox("🎯 ตัวเลือกการสแกน (Scan Options)")
-        settings_layout = QVBoxLayout(settings_group)
-
-        # Scope Selection
+        # Row 1: Scope Selection
         scope_row = QHBoxLayout()
-        lbl_scope = QLabel("ขอบเขต:")
-        lbl_scope.setStyleSheet("color: #94a3b8;")
-        self.combo_scope = QComboBox()
-        self.combo_scope.setStyleSheet("background-color: #1e293b; color: white; border: 1px solid #475569; padding: 4px; border-radius: 4px;")
+        scope_row.setSpacing(8)
+        lbl_scope = QLabel("ขอบเขต (Scope):")
+        lbl_scope.setStyleSheet(lbl_style)
+        self.combo_scope = _setup_combo(QComboBox())
         self.combo_scope.addItem("📁 ทั้งคลังรูปภาพ (All Files in Library)", self.library_root)
-        
         if self.initial_root_path and os.path.abspath(self.initial_root_path) != os.path.abspath(self.library_root or ""):
             name = self.target_artist_name or os.path.basename(self.initial_root_path)
             self.combo_scope.addItem(f"👤 เฉพาะศิลปิน: {name}", self.initial_root_path)
             self.combo_scope.setCurrentIndex(1)
 
-        self.btn_browse_artist = QPushButton("📂 เลือกโฟลเดอร์ศิลปิน...")
+        self.btn_browse_artist = QPushButton("📂 เลือกโฟลเดอร์...")
+        self.btn_browse_artist.setMinimumHeight(32)
         self.btn_browse_artist.setStyleSheet("""
             QPushButton {
                 background-color: #334155;
                 color: #e2e8f0;
-                padding: 4px 10px;
-                border-radius: 4px;
-                font-size: 11px;
+                padding: 4px 12px;
+                border-radius: 5px;
+                font-size: 12px;
+                font-weight: bold;
             }
             QPushButton:hover { background-color: #475569; }
         """)
         self.btn_browse_artist.clicked.connect(self.browse_specific_folder)
-
         scope_row.addWidget(lbl_scope)
         scope_row.addWidget(self.combo_scope, 1)
         scope_row.addWidget(self.btn_browse_artist)
-        settings_layout.addLayout(scope_row)
+        tab_main_layout.addLayout(scope_row)
 
-        # Scan Mode Row (Quick Mode vs Full Re-scan)
+        # Row 2: Scan Mode
         mode_row = QHBoxLayout()
-        lbl_mode = QLabel("โหมดการสแกน (Scan Mode):")
-        lbl_mode.setStyleSheet("color: #94a3b8;")
-        self.combo_scan_mode = QComboBox()
-        self.combo_scan_mode.setStyleSheet("background-color: #1e293b; color: white; border: 1px solid #475569; padding: 4px; border-radius: 4px; font-weight: bold;")
-        self.combo_scan_mode.addItem("⚡ โหมดด่วน (Quick Mode) - สแกนเฉพาะรูปที่ยังไม่มีแท็ก [แนะนำ]", False)
-        self.combo_scan_mode.addItem("🔄 สแกนใหม่ทั้งหมด (Full Re-scan) - สแกนทับทุกรูปเพื่ออัปเดตแท็กใหม่", True)
+        mode_row.setSpacing(8)
+        lbl_mode = QLabel("โหมดการสแกน:")
+        lbl_mode.setStyleSheet(lbl_style)
+        self.combo_scan_mode = _setup_combo(QComboBox(), bold=True)
+        self.combo_scan_mode.addItem("⚡ โหมดด่วน (Quick Mode) - สแกนเฉพาะรูปที่ยังไม่มีแท็ก", False)
+        self.combo_scan_mode.addItem("🔄 สแกนใหม่ทั้งหมด (Full Re-scan) - สแกนทับทุกรูปด้วย AI", True)
+        self.combo_scan_mode.addItem("🚀 โหมด 3-Tier (Danbooru → Pixiv → AI + ชื่อไฟล์) [แนะนำ]", "cascade_3tier")
         self.combo_scan_mode.currentIndexChanged.connect(self._on_scan_mode_changed)
         mode_row.addWidget(lbl_mode)
         mode_row.addWidget(self.combo_scan_mode, 1)
-        settings_layout.addLayout(mode_row)
+        tab_main_layout.addLayout(mode_row)
 
-        # Re-scan Unknown Characters Option
-        self.chk_unknown_chars = QCheckBox("🔍 ทวนหา Tag ซ้ำสำหรับภาพที่ยังเป็น Unknown Character (ไม่ทราบชื่อตัวละคร)")
-        self.chk_unknown_chars.setStyleSheet("color: #38bdf8; font-weight: bold; padding: 2px 0;")
-        self.chk_unknown_chars.setToolTip("สำหรับรูปภาพที่เคยสแกนแท็กไปแล้ว แต่ยังไม่มีชื่อตัวละคร (Unknown Character)\nระบบจะนำกลับมาสแกนซ้ำด้วยโมเดลใหม่ เพื่อระบุตัวละครที่ตกหล่นให้ครบถ้วน")
-        settings_layout.addWidget(self.chk_unknown_chars)
+        # Row 3: AI Model Selection
+        model_select_row = QHBoxLayout()
+        model_select_row.setSpacing(8)
+        lbl_model_sel = QLabel("โมเดล AI (Model):")
+        lbl_model_sel.setStyleSheet(lbl_style)
+        self.combo_model = _setup_combo(QComboBox(), bold=True)
+        for m_key, m_info in AVAILABLE_AI_MODELS.items():
+            self.combo_model.addItem(m_info["name"], m_key)
+        self.combo_model.currentIndexChanged.connect(self.on_model_changed)
 
-        # Threshold Slider Row
-        thresh_row = QHBoxLayout()
-        lbl_thresh = QLabel("ความมั่นใจขั้นต่ำ (Confidence):")
-        lbl_thresh.setStyleSheet("color: #94a3b8;")
-        self.slider_thresh = QSlider(Qt.Orientation.Horizontal)
-        self.slider_thresh.setRange(20, 80)
-        self.slider_thresh.setValue(int(DEFAULT_CHARACTER_THRESHOLD * 100))
+        self.btn_download_model = QPushButton("📥 ดาวน์โหลดโมเดล")
+        self.btn_download_model.setMinimumHeight(32)
+        self.btn_download_model.setStyleSheet("background-color: #2563eb; color: white; padding: 4px 14px; border-radius: 5px; font-weight: bold;")
+        self.btn_download_model.clicked.connect(self.start_download_model)
+        self.btn_download_model.setVisible(False)
+
+        model_select_row.addWidget(lbl_model_sel)
+        model_select_row.addWidget(self.combo_model, 1)
+        model_select_row.addWidget(self.btn_download_model)
+        tab_main_layout.addLayout(model_select_row)
+
+        # Row 4: Confidence Preset + Compact Badge
+        thresh_mode_row = QHBoxLayout()
+        thresh_mode_row.setSpacing(8)
+        lbl_thresh_mode = QLabel("เกณฑ์ความมั่นใจ:")
+        lbl_thresh_mode.setStyleSheet(lbl_style)
+        self.combo_thresh_mode = _setup_combo(QComboBox(), bold=True)
+        self.combo_thresh_mode.addItem("🔒 แนะนำอัตโนมัติตามโมเดล (Auto Recommended) [แนะนำ]", "recommended")
+        self.combo_thresh_mode.addItem("🛡️ เข้มงวดพิเศษ (Strict Mode - ลดการเดาตัวละครคล้าย)", "strict")
+        self.combo_thresh_mode.addItem("⚙️ ปรับค่าเอง (Custom - เปิดแถบเลื่อน)", "custom")
+        self.combo_thresh_mode.currentIndexChanged.connect(self._update_threshold_ui)
+
         self.lbl_thresh_val = QLabel(f"{DEFAULT_CHARACTER_THRESHOLD:.2f}")
-        self.lbl_thresh_val.setStyleSheet("color: #38bdf8; font-weight: bold; min-width: 35px;")
-        self.slider_thresh.valueChanged.connect(lambda v: self.lbl_thresh_val.setText(f"{v/100:.2f}"))
+        self.lbl_thresh_val.setStyleSheet(
+            "background-color: #0f172a; color: #38bdf8; border: 1px solid #334155; "
+            "border-radius: 5px; padding: 4px 10px; font-weight: bold; font-size: 11px;"
+        )
+        self.lbl_thresh_val.setMinimumHeight(32)
+        self.lbl_thresh_val.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
+        thresh_mode_row.addWidget(lbl_thresh_mode)
+        thresh_mode_row.addWidget(self.combo_thresh_mode, 1)
+        thresh_mode_row.addWidget(self.lbl_thresh_val)
+        tab_main_layout.addLayout(thresh_mode_row)
+
+        # Optional Row 4b: Custom Confidence Slider (Hidden unless 'custom' is selected!)
+        self.custom_slider_container = QWidget()
+        thresh_row = QHBoxLayout(self.custom_slider_container)
+        thresh_row.setContentsMargins(0, 0, 0, 0)
+        thresh_row.setSpacing(8)
+        lbl_thresh = QLabel("กำหนดค่าเอง:")
+        lbl_thresh.setStyleSheet(lbl_style)
+        self.slider_thresh = QSlider(Qt.Orientation.Horizontal)
+        self.slider_thresh.setRange(20, 95)
+        self.slider_thresh.setValue(int(DEFAULT_CHARACTER_THRESHOLD * 100))
+        self.slider_thresh.valueChanged.connect(self._on_slider_thresh_changed)
         thresh_row.addWidget(lbl_thresh)
         thresh_row.addWidget(self.slider_thresh, 1)
-        thresh_row.addWidget(self.lbl_thresh_val)
-        settings_layout.addLayout(thresh_row)
+        self.custom_slider_container.setVisible(False)
+        tab_main_layout.addWidget(self.custom_slider_container)
+
+        # Row 5: Model Status & Mode-Contextual Options (never shows disabled clutter)
+        self.model_status_label = QLabel("🔍 กำลังตรวจสอบสถานะโมเดล AI...")
+        self.model_status_label.setStyleSheet("color: #10b981; font-weight: bold; font-size: 11px;")
+        self.model_status_label.setWordWrap(True)
+        tab_main_layout.addWidget(self.model_status_label)
+
+        self.lbl_mode_hint = QLabel(
+            "ℹ️ ทำงานขนาน 3 สายพร้อมกัน:  Danbooru (ชุดละ 60 ID)  ||  Pixiv เหมาศิลปิน 48 ID + เก็บตก (ไม่ส่ง Cookie)  ||  AI ที่เลือก + คลังชื่อไฟล์/Wiki"
+        )
+        self.lbl_mode_hint.setWordWrap(True)
+        self.lbl_mode_hint.setStyleSheet(
+            "background-color: #172554; color: #bfdbfe; border: 1px solid #1d4ed8; "
+            "border-radius: 5px; padding: 6px 10px; font-size: 11px;"
+        )
+        self.lbl_mode_hint.setVisible(False)
+        tab_main_layout.addWidget(self.lbl_mode_hint)
+
+        self.chk_fast_pixiv_batch = QCheckBox("⚡ โหมดเร่งสปีด (Pixiv เฉพาะแบบเหมาชุด 48 ID — ที่เหลือใช้ AI + คลังชื่อไฟล์/Wiki ทันที) [เร็วขึ้น 5 เท่า]")
+        self.chk_fast_pixiv_batch.setChecked(False)
+        self.chk_fast_pixiv_batch.setStyleSheet("color: #34d399; font-weight: bold; font-size: 12px; padding: 2px 0;")
+        self.chk_fast_pixiv_batch.setToolTip(
+            "ข้ามการยิง Pixiv ทีละ 1 รูปสำหรับงาน R-18 ที่ไม่อยู่บน Danbooru (ลดเวลาลงหลายเท่า และแทบไม่เสี่ยง 429)\n"
+            "โดยใช้โมเดล AI ที่เลือกวิเคราะห์แท็กภาพ + จับคู่ชื่อตัวละคร/ชื่อเรื่องจากชื่อไฟล์และ Danbooru Wiki แทน"
+        )
+        self.chk_fast_pixiv_batch.setVisible(False)
+        tab_main_layout.addWidget(self.chk_fast_pixiv_batch)
+
+        self.chk_unknown_chars = QCheckBox("🔍 ทวนหาตัวละครซ้ำเฉพาะภาพที่ยังเป็น Unknown Character")
+        self.chk_unknown_chars.setStyleSheet("color: #38bdf8; font-weight: bold; font-size: 12px; padding: 2px 0;")
+        self.chk_unknown_chars.setToolTip("นำภาพที่เคยสแกนแล้วแต่ยังไม่มีชื่อตัวละครกลับมาสแกนซ้ำด้วยโมเดลที่เลือก")
+        tab_main_layout.addWidget(self.chk_unknown_chars)
+
+        self.chk_danbooru_fallback = QCheckBox("🌐 ค้นหาตัวละครที่ AI ไม่รู้จักต่อด้วย Danbooru อัตโนมัติ (ไม่แตะ Pixiv)")
+        self.chk_danbooru_fallback.setChecked(True)
+        self.chk_danbooru_fallback.setStyleSheet("color: #60a5fa; font-weight: bold; font-size: 12px; padding: 2px 0;")
+        self.chk_danbooru_fallback.setToolTip("หลัง AI สแกนเสร็จ ภาพที่ยังไม่ทราบชื่อตัวละครจะถูกค้นหาต่อบน Danbooru (Batch pixiv: + Wiki) พร้อมแคชถาวร")
+        tab_main_layout.addWidget(self.chk_danbooru_fallback)
+
+        # --- TAB 2: Hardware, Tuning & Backup Tools ---
+        tab_adv = QWidget()
+        tab_adv_layout = QVBoxLayout(tab_adv)
+        tab_adv_layout.setContentsMargins(14, 14, 14, 12)
+        tab_adv_layout.setSpacing(10)
+
+        # Hardware Device Row
+        hw_row = QHBoxLayout()
+        hw_row.setSpacing(8)
+        hw_label = QLabel("อุปกรณ์ประมวลผล:")
+        hw_label.setStyleSheet(lbl_style)
+        self.combo_provider = _setup_combo(QComboBox())
+        self.combo_provider.currentIndexChanged.connect(self.on_provider_changed)
+        hw_row.addWidget(hw_label)
+        hw_row.addWidget(self.combo_provider, 1)
+        tab_adv_layout.addLayout(hw_row)
 
         # Precision & Batch Size Row
         prec_row = QHBoxLayout()
-        lbl_prec = QLabel("ความแม่นยำ (Precision):")
-        lbl_prec.setStyleSheet("color: #94a3b8;")
-        self.combo_prec = QComboBox()
-        self.combo_prec.setStyleSheet("background-color: #1e293b; color: white; border: 1px solid #475569; padding: 4px; border-radius: 4px;")
-        self.combo_prec.addItem("⚡ FP16 Half-Precision (เร็วที่สุด - แนะนำสำหรับ AMD / NVIDIA)", True)
+        prec_row.setSpacing(8)
+        lbl_prec = QLabel("ความแม่นยำ (FP):")
+        lbl_prec.setStyleSheet(lbl_style)
+        self.combo_prec = _setup_combo(QComboBox())
+        self.combo_prec.addItem("⚡ FP16 Half-Precision (เร็วที่สุด - แนะนำ)", True)
         self.combo_prec.addItem("🔹 FP32 Standard (Full Precision 32-bit)", False)
+        self.combo_prec.currentIndexChanged.connect(self._on_precision_changed)
 
         lbl_batch = QLabel("Batch Size:")
-        lbl_batch.setStyleSheet("color: #94a3b8; margin-left: 8px;")
-        self.combo_batch = QComboBox()
-        self.combo_batch.setStyleSheet("background-color: #1e293b; color: white; border: 1px solid #475569; padding: 4px; border-radius: 4px;")
+        lbl_batch.setStyleSheet("color: #94a3b8; font-size: 12px; margin-left: 8px;")
+        self.combo_batch = _setup_combo(QComboBox())
         self.combo_batch.addItem("Batch = 4 (Low VRAM)", 4)
         self.combo_batch.addItem("Batch = 8 (Balanced)", 8)
         self.combo_batch.addItem("Batch = 16 (Recommended)", 16)
@@ -280,32 +397,68 @@ class AiTagDialog(MinimizableDialog):
         prec_row.addWidget(self.combo_prec, 1)
         prec_row.addWidget(lbl_batch)
         prec_row.addWidget(self.combo_batch)
-        settings_layout.addLayout(prec_row)
+        tab_adv_layout.addLayout(prec_row)
 
-        # Storage Drive Profile Row (Auto Detect HDD / SSD)
+        # Storage Drive Profile Row
         storage_row = QHBoxLayout()
-        lbl_storage = QLabel("แหล่งเก็บข้อมูล (Storage):")
-        lbl_storage.setStyleSheet("color: #94a3b8;")
-        self.combo_storage = QComboBox()
-        self.combo_storage.setStyleSheet("background-color: #1e293b; color: white; border: 1px solid #475569; padding: 4px; border-radius: 4px;")
+        storage_row.setSpacing(8)
+        lbl_storage = QLabel("แหล่งเก็บข้อมูล:")
+        lbl_storage.setStyleSheet(lbl_style)
+        self.combo_storage = _setup_combo(QComboBox())
         storage_row.addWidget(lbl_storage)
         storage_row.addWidget(self.combo_storage, 1)
-        settings_layout.addLayout(storage_row)
+        tab_adv_layout.addLayout(storage_row)
+
+        # Maintenance Tools Row (Update Check + Backup & Clear)
+        tools_row = QHBoxLayout()
+        tools_row.setSpacing(10)
+        lbl_tools = QLabel("จัดการฐานข้อมูล:")
+        lbl_tools.setStyleSheet(lbl_style)
+
+        self.btn_check_update = QPushButton("🔄 ตรวจสอบการอัปเดตโมเดล")
+        self.btn_check_update.setMinimumHeight(34)
+        self.btn_check_update.setStyleSheet("""
+            QPushButton { background-color: #334155; color: #e2e8f0; padding: 6px 14px; border-radius: 5px; font-weight: bold; }
+            QPushButton:hover { background-color: #475569; }
+        """)
+        self.btn_check_update.clicked.connect(self.check_model_update)
+
+        self.btn_backup_clear = QPushButton("💾 Backup && ล้างแท็กเดิม")
+        self.btn_backup_clear.setMinimumHeight(34)
+        self.btn_backup_clear.setToolTip("สำรองฐานข้อมูลลงโฟลเดอร์ backups/ ก่อน แล้วล้างแท็กเดิมออกทั้งหมด (เก็บ Favorites และ Custom Tags ไว้)")
+        self.btn_backup_clear.setStyleSheet("""
+            QPushButton { background-color: #9a3412; color: #ffedd5; padding: 6px 14px; border-radius: 5px; font-weight: bold; }
+            QPushButton:hover { background-color: #c2410c; }
+            QPushButton:disabled { background-color: #334155; color: #64748b; }
+        """)
+        self.btn_backup_clear.clicked.connect(self.backup_and_clear_tags)
+
+        tools_row.addWidget(lbl_tools)
+        tools_row.addWidget(self.btn_check_update)
+        tools_row.addWidget(self.btn_backup_clear)
+        tools_row.addStretch()
+        tab_adv_layout.addLayout(tools_row)
+        tab_adv_layout.addStretch()
+
+        self.settings_tabs.addTab(tab_main, "🎯 ตั้งค่าการสแกน (Scan Setup)")
+        self.settings_tabs.addTab(tab_adv, "⚙️ ฮาร์ดแวร์ && สำรองข้อมูล (Advanced)")
+        main_layout.addWidget(self.settings_tabs)
 
         self.update_storage_options()
         self.combo_scope.currentIndexChanged.connect(self.update_storage_options)
 
-        main_layout.addWidget(settings_group)
-
-        # 4. Progress & Live Preview Card
+        # 3. Progress & Live Preview Card
         prog_group = QGroupBox("📈 ความคืบหน้าและการประมวลผล (Live Progress)")
+        prog_group.setStyleSheet("QGroupBox { font-weight: bold; color: #e2e8f0; }")
         prog_layout = QVBoxLayout(prog_group)
+        prog_layout.setSpacing(8)
+        prog_layout.setContentsMargins(12, 14, 12, 10)
 
-        # Progress bar
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self.progress_bar.setTextVisible(True)
+        self.progress_bar.setMinimumHeight(24)
         self.progress_bar.setStyleSheet("""
             QProgressBar {
                 background-color: #1e293b;
@@ -314,7 +467,6 @@ class AiTagDialog(MinimizableDialog):
                 text-align: center;
                 color: white;
                 font-weight: bold;
-                height: 22px;
             }
             QProgressBar::chunk {
                 background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #3b82f6, stop:1 #06b6d4);
@@ -323,7 +475,6 @@ class AiTagDialog(MinimizableDialog):
         """)
         prog_layout.addWidget(self.progress_bar)
 
-        # Metrics row (Counts, FPS, Elapsed, ETA)
         metrics_row = QHBoxLayout()
         self.lbl_processed_count = QLabel("ไฟล์: 0 / 0")
         self.lbl_processed_count.setStyleSheet("color: #e2e8f0; font-weight: bold;")
@@ -333,50 +484,48 @@ class AiTagDialog(MinimizableDialog):
         self.lbl_elapsed.setStyleSheet("color: #10b981; font-weight: bold;")
         self.lbl_eta = QLabel("⏳ เหลือ: --:--")
         self.lbl_eta.setStyleSheet("color: #a855f7; font-weight: bold;")
-        
         metrics_row.addWidget(self.lbl_processed_count, 1)
         metrics_row.addWidget(self.lbl_speed, 1)
         metrics_row.addWidget(self.lbl_elapsed, 1)
         metrics_row.addWidget(self.lbl_eta, 1)
         prog_layout.addLayout(metrics_row)
 
-        # Current Tagged Preview Label
         self.lbl_current_detected = QLabel("พร้อมเริ่มสแกน...")
         self.lbl_current_detected.setStyleSheet("color: #94a3b8; font-style: italic; font-size: 11px;")
         self.lbl_current_detected.setWordWrap(True)
         prog_layout.addWidget(self.lbl_current_detected)
 
-        # Log Window
         self.log_text = QTextEdit()
         self.log_text.setReadOnly(True)
         self.log_text.document().setMaximumBlockCount(2000)
+        self.log_text.setMinimumHeight(125)
         self.log_text.setStyleSheet("""
             QTextEdit {
                 background-color: #0f172a;
                 color: #e2e8f0;
                 border: 1px solid #1e293b;
-                border-radius: 4px;
+                border-radius: 5px;
                 font-family: 'Consolas', 'Courier New', monospace;
                 font-size: 11px;
+                padding: 4px;
             }
         """)
-        self.log_text.setMaximumHeight(130)
-        prog_layout.addWidget(self.log_text)
+        prog_layout.addWidget(self.log_text, 1)
+        main_layout.addWidget(prog_group, 1)
 
-        main_layout.addWidget(prog_group)
-
-        # 5. Bottom Action Buttons
+        # 4. Bottom Action Buttons (Spacious, Zero Text Clipping)
         btn_layout = QHBoxLayout()
-        btn_layout.setSpacing(10)
+        btn_layout.setSpacing(8)
 
-        self.btn_start = QPushButton("▶ เริ่มสแกน AI (Start Scan)")
+        self.btn_start = QPushButton("▶ เริ่มสแกน AI")
+        self.btn_start.setMinimumHeight(36)
         self.btn_start.setStyleSheet("""
             QPushButton {
                 background-color: #059669;
                 color: white;
                 font-size: 12px;
                 font-weight: bold;
-                padding: 8px 18px;
+                padding: 6px 18px;
                 border-radius: 6px;
             }
             QPushButton:hover { background-color: #10b981; }
@@ -384,14 +533,32 @@ class AiTagDialog(MinimizableDialog):
         """)
         self.btn_start.clicked.connect(self.start_scan)
 
-        self.btn_pause = QPushButton("⏸️ พักชั่วคราว (Pause)")
+        self.btn_danbooru_only = QPushButton("🌐 ดึง Danbooru (เฉพาะ Unknown)")
+        self.btn_danbooru_only.setMinimumHeight(36)
+        self.btn_danbooru_only.setToolTip("ค้นหาตัวละครที่ยังไม่ทราบชื่อจาก Danbooru อย่างเดียว โดยไม่รันโมเดล AI และไม่แตะต้อง Pixiv API")
+        self.btn_danbooru_only.setStyleSheet("""
+            QPushButton {
+                background-color: #0284c7;
+                color: white;
+                font-size: 12px;
+                font-weight: bold;
+                padding: 6px 16px;
+                border-radius: 6px;
+            }
+            QPushButton:hover { background-color: #0ea5e9; }
+            QPushButton:disabled { background-color: #334155; color: #64748b; }
+        """)
+        self.btn_danbooru_only.clicked.connect(self.start_danbooru_only_scan)
+
+        self.btn_pause = QPushButton("⏸️ พัก")
+        self.btn_pause.setMinimumHeight(36)
         self.btn_pause.setStyleSheet("""
             QPushButton {
                 background-color: #d97706;
                 color: white;
                 font-size: 12px;
                 font-weight: bold;
-                padding: 8px 16px;
+                padding: 6px 14px;
                 border-radius: 6px;
             }
             QPushButton:hover { background-color: #f59e0b; }
@@ -400,14 +567,15 @@ class AiTagDialog(MinimizableDialog):
         self.btn_pause.setEnabled(False)
         self.btn_pause.clicked.connect(self.toggle_pause)
 
-        self.btn_stop = QPushButton("⏹️ ยกเลิก / หยุด (Stop)")
+        self.btn_stop = QPushButton("⏹️ หยุด")
+        self.btn_stop.setMinimumHeight(36)
         self.btn_stop.setStyleSheet("""
             QPushButton {
                 background-color: #dc2626;
                 color: white;
                 font-size: 12px;
                 font-weight: bold;
-                padding: 8px 16px;
+                padding: 6px 14px;
                 border-radius: 6px;
             }
             QPushButton:hover { background-color: #ef4444; }
@@ -416,13 +584,15 @@ class AiTagDialog(MinimizableDialog):
         self.btn_stop.setEnabled(False)
         self.btn_stop.clicked.connect(self.stop_scan)
 
-        self.btn_close = QPushButton("ปิด (Close)")
+        self.btn_close = QPushButton("ปิด")
+        self.btn_close.setMinimumHeight(36)
         self.btn_close.setStyleSheet("""
             QPushButton {
                 background-color: #334155;
                 color: #e2e8f0;
                 font-size: 12px;
-                padding: 8px 16px;
+                font-weight: bold;
+                padding: 6px 16px;
                 border-radius: 6px;
             }
             QPushButton:hover { background-color: #475569; }
@@ -430,11 +600,11 @@ class AiTagDialog(MinimizableDialog):
         self.btn_close.clicked.connect(self.close)
 
         btn_layout.addWidget(self.btn_start)
+        btn_layout.addWidget(self.btn_danbooru_only)
         btn_layout.addWidget(self.btn_pause)
         btn_layout.addWidget(self.btn_stop)
         btn_layout.addStretch()
         btn_layout.addWidget(self.btn_close)
-
         main_layout.addLayout(btn_layout)
 
     def check_system_status(self):
@@ -465,6 +635,57 @@ class AiTagDialog(MinimizableDialog):
         # 3. Update Database Tag Stats
         self.refresh_stats()
 
+    def _on_precision_changed(self, idx=0):
+        if hasattr(self, 'combo_prec') and self.combo_prec.isEnabled():
+            self._user_prefer_fp16 = bool(self.combo_prec.currentData())
+
+    def _on_slider_thresh_changed(self, val):
+        if hasattr(self, 'combo_thresh_mode') and self.combo_thresh_mode.currentData() == "custom":
+            self.lbl_thresh_val.setText(f"⚙️ {val / 100.0:.2f}")
+
+    def _update_threshold_ui(self, idx=0):
+        mode = self.combo_thresh_mode.currentData() or "recommended"
+        model_key = self.combo_model.currentData() or DEFAULT_MODEL_KEY
+        model_meta = AVAILABLE_AI_MODELS.get(model_key, {})
+
+        if mode in ("recommended", "strict"):
+            char_t, gen_t = WD14Tagger.get_recommended_thresholds(model_key, mode=mode)
+            self.slider_thresh.blockSignals(True)
+            self.slider_thresh.setValue(int(round(char_t * 100)))
+            self.slider_thresh.blockSignals(False)
+            self.slider_thresh.setEnabled(False)
+            self.custom_slider_container.setVisible(False)
+
+            if model_meta.get("is_heterogeneous"):
+                badge = "🔒" if mode == "recommended" else "🛡️"
+                sub_keys = model_meta.get("ensemble_keys", [])
+                sub_vals = []
+                tip_lines = []
+                for sk in sub_keys:
+                    sc, sg = WD14Tagger.get_recommended_thresholds(sk, mode=mode)
+                    sub_vals.append(f"{sc:.2f}")
+                    s_name = AVAILABLE_AI_MODELS.get(sk, {}).get("short_name", sk)
+                    tip_lines.append(f"{s_name}: ตัวละคร ≥ {sc:.2f}, ทั่วไป ≥ {sg:.2f}")
+                self.lbl_thresh_val.setText(f"{badge} {' / '.join(sub_vals)}")
+                self.lbl_thresh_val.setToolTip("ค่าเกณฑ์ความมั่นใจแยกอัตโนมัติตามแต่ละโมเดล:\n" + "\n".join(tip_lines))
+            else:
+                badge = "🔒" if mode == "recommended" else "🛡️"
+                self.lbl_thresh_val.setText(f"{badge} ตัวละคร ≥ {char_t:.2f} | ทั่วไป ≥ {gen_t:.2f}")
+                self.lbl_thresh_val.setToolTip("")
+            self.lbl_thresh_val.setStyleSheet(
+                "background-color: #0f172a; color: #38bdf8; border: 1px solid #334155; "
+                "border-radius: 5px; padding: 4px 10px; font-weight: bold; font-size: 11px;"
+            )
+        else:
+            self.slider_thresh.setEnabled(True)
+            self.custom_slider_container.setVisible(True)
+            val = self.slider_thresh.value() / 100.0
+            self.lbl_thresh_val.setText(f"⚙️ {val:.2f}")
+            self.lbl_thresh_val.setStyleSheet(
+                "background-color: #0f172a; color: #f59e0b; border: 1px solid #b45309; "
+                "border-radius: 5px; padding: 4px 10px; font-weight: bold; font-size: 11px;"
+            )
+
     def on_model_changed(self, idx):
         model_key = self.combo_model.currentData() or DEFAULT_MODEL_KEY
         is_installed = WD14Tagger.is_model_installed(model_key)
@@ -493,6 +714,25 @@ class AiTagDialog(MinimizableDialog):
             self.btn_download_model.setEnabled(True)
             self.btn_download_model.setVisible(True)
             self.btn_start.setEnabled(False)
+
+        # Sync Precision combo with allow_fp16 safety guard
+        allow_fp16 = bool(model_meta.get("allow_fp16", True))
+        self.combo_prec.blockSignals(True)
+        if not allow_fp16:
+            fp32_idx = self.combo_prec.findData(False)
+            if fp32_idx >= 0:
+                self.combo_prec.setCurrentIndex(fp32_idx)
+            self.combo_prec.setEnabled(False)
+            self.combo_prec.setToolTip(f"โมเดล {model_name} บังคับใช้ FP32 เพื่อความแม่นยำสูงสุด (ป้องกันค่า Overflow จาก FP16)")
+        else:
+            self.combo_prec.setEnabled(True)
+            pref_idx = self.combo_prec.findData(self._user_prefer_fp16)
+            if pref_idx >= 0:
+                self.combo_prec.setCurrentIndex(pref_idx)
+            self.combo_prec.setToolTip("")
+        self.combo_prec.blockSignals(False)
+
+        self._update_threshold_ui()
 
     def update_storage_options(self):
         target_root = self.combo_scope.currentData() if hasattr(self, 'combo_scope') else None
@@ -625,15 +865,125 @@ class AiTagDialog(MinimizableDialog):
                 self.combo_scope.setCurrentIndex(self.combo_scope.count() - 1)
 
     def _on_scan_mode_changed(self, idx=0):
-        is_full_rescan = self.combo_scan_mode.currentData()
-        if is_full_rescan:
+        scan_mode = self.combo_scan_mode.currentData()
+        if scan_mode == "cascade_3tier":
             self.chk_unknown_chars.setEnabled(False)
+            self.chk_unknown_chars.setVisible(False)
+            self.chk_danbooru_fallback.setEnabled(False)
+            self.chk_danbooru_fallback.setVisible(False)
+            self.lbl_mode_hint.setVisible(True)
+            self.chk_fast_pixiv_batch.setEnabled(True)
+            self.chk_fast_pixiv_batch.setVisible(True)
+            self.btn_start.setText("🚀 เริ่มสแกน 3-Tier")
+            for preferred_key in ("speed-duo-ensemble", "all-best-ensemble"):
+                idx_pref = self.combo_model.findData(preferred_key)
+                if idx_pref >= 0 and WD14Tagger.is_model_installed(preferred_key):
+                    self.combo_model.setCurrentIndex(idx_pref)
+                    break
+        elif scan_mode is True:
+            self.chk_unknown_chars.setEnabled(False)
+            self.chk_unknown_chars.setVisible(False)
+            self.chk_danbooru_fallback.setEnabled(True)
+            self.chk_danbooru_fallback.setVisible(True)
+            self.lbl_mode_hint.setVisible(False)
+            self.chk_fast_pixiv_batch.setEnabled(False)
+            self.chk_fast_pixiv_batch.setVisible(False)
+            self.btn_start.setText("▶ เริ่มสแกน AI")
         else:
             self.chk_unknown_chars.setEnabled(True)
+            self.chk_unknown_chars.setVisible(True)
+            self.chk_danbooru_fallback.setEnabled(True)
+            self.chk_danbooru_fallback.setVisible(True)
+            self.lbl_mode_hint.setVisible(False)
+            self.chk_fast_pixiv_batch.setEnabled(False)
+            self.chk_fast_pixiv_batch.setVisible(False)
+            self.btn_start.setText("▶ เริ่มสแกน AI")
+
+    def backup_and_clear_tags(self):
+        if self.worker or (self.backup_thread and self.backup_thread.isRunning()):
+            return
+        scope_path = self.combo_scope.currentData()
+        is_full_lib = (scope_path == self.library_root)
+        scope_label = "ทั้งคลังรูปภาพ" if is_full_lib else f"โฟลเดอร์ {os.path.basename(scope_path or '')}"
+        reply = QMessageBox.question(
+            self,
+            "ยืนยันการ Backup และล้างแท็กเดิม",
+            f"ระบบจะดำเนินการ 2 ขั้นตอน:\n"
+            f"1. สร้างไฟล์ Backup ฐานข้อมูลทั้งหมดลงในโฟลเดอร์ backups/\n"
+            f"2. ล้างแท็กเดิมทั้งหมดในขอบเขต: {scope_label}\n"
+            f"   (เก็บรักษา Favorites และ Custom Tags ของคุณไว้ครบ 100%)\n\n"
+            f"คุณต้องการดำเนินการต่อหรือไม่?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        self._set_scan_controls_running(True)
+        self.btn_pause.setEnabled(False)
+        self.btn_stop.setEnabled(False)
+        self.lbl_current_detected.setText("💾 กำลังสำรองฐานข้อมูล (Backup) และล้างแท็กเดิม กรุณารอสักครู่...")
+        self.log_text.append("💾 กำลังทำ Backup ฐานข้อมูลลงโฟลเดอร์ backups/ ...")
+
+        target_root = None if is_full_lib else scope_path
+        self.backup_thread = BackupAndClearThread(DB_FILE, root_path=target_root, parent=self)
+        self.backup_thread.finished.connect(self._on_backup_clear_finished)
+        self.backup_thread.start()
+
+    def _on_backup_clear_finished(self, ok, info, deleted_rows):
+        self._set_scan_controls_running(False)
+        if ok:
+            self.log_text.append(f"✅ สำรองฐานข้อมูลสำเร็จ: {info}")
+            self.log_text.append(f"🧹 ล้างแท็กเดิมเรียบร้อยแล้ว {deleted_rows:,} รายการ (คงไว้ซึ่ง Favorites & Custom Tags)")
+            self.lbl_current_detected.setText("✅ Backup และล้างแท็กเดิมเสร็จสมบูรณ์ พร้อมเริ่มสแกนโหมด 3-Tier!")
+            self.refresh_stats(force_refresh=True)
+            QMessageBox.information(
+                self, "Backup และล้างแท็กสำเร็จ",
+                f"สำรองฐานข้อมูลไว้ที่:\n{info}\n\nล้างแท็กเดิมออก {deleted_rows:,} รายการเรียบร้อยแล้วครับ"
+            )
+        else:
+            self.log_text.append(f"❌ Backup/ล้างแท็กล้มเหลว: {info}")
+            QMessageBox.critical(self, "เกิดข้อผิดพลาด", f"ไม่สามารถ Backup หรือล้างแท็กได้:\n{info}")
+
+    def _set_scan_controls_running(self, is_running: bool):
+        if is_running:
+            self.btn_start.setEnabled(False)
+            self.btn_danbooru_only.setEnabled(False)
+            self.btn_backup_clear.setEnabled(False)
+            self.btn_pause.setEnabled(True)
+            self.btn_pause.setText("⏸️ พัก")
+            self.btn_stop.setEnabled(True)
+            self.combo_model.setEnabled(False)
+            self.combo_scope.setEnabled(False)
+            self.combo_provider.setEnabled(False)
+            self.combo_prec.setEnabled(False)
+            self.combo_batch.setEnabled(False)
+            self.combo_storage.setEnabled(False)
+            self.combo_scan_mode.setEnabled(False)
+            self.chk_unknown_chars.setEnabled(False)
+            self.chk_danbooru_fallback.setEnabled(False)
+            self.chk_fast_pixiv_batch.setEnabled(False)
+            self.combo_thresh_mode.setEnabled(False)
+            self.slider_thresh.setEnabled(False)
+        else:
+            self.btn_pause.setEnabled(False)
+            self.btn_stop.setEnabled(False)
+            self.btn_danbooru_only.setEnabled(True)
+            self.btn_backup_clear.setEnabled(True)
+            self.combo_model.setEnabled(True)
+            self.combo_scope.setEnabled(True)
+            self.combo_provider.setEnabled(True)
+            self.combo_batch.setEnabled(True)
+            self.combo_storage.setEnabled(True)
+            self.combo_scan_mode.setEnabled(True)
+            self.chk_danbooru_fallback.setEnabled(True)
+            self.combo_thresh_mode.setEnabled(True)
+            self._on_scan_mode_changed()
+            self.on_model_changed(self.combo_model.currentIndex())
 
     def start_scan(self):
+        scan_mode = self.combo_scan_mode.currentData()
         model_key = self.combo_model.currentData() or DEFAULT_MODEL_KEY
-        if not WD14Tagger.is_model_installed(model_key):
+        if scan_mode != "cascade_3tier" and not WD14Tagger.is_model_installed(model_key):
             QMessageBox.warning(self, "ไม่พบโมเดล", "กรุณาดาวน์โหลดโมเดล AI ก่อนเริ่มการสแกน")
             return
 
@@ -654,27 +1004,17 @@ class AiTagDialog(MinimizableDialog):
                 return
 
         target_root = self.combo_scope.currentData()
-        char_thresh = self.slider_thresh.value() / 100.0
-        rescan = self.combo_scan_mode.currentData()
-        rescan_unknown = self.chk_unknown_chars.isChecked() and not rescan
+        thresh_mode = self.combo_thresh_mode.currentData() or "recommended"
+        if thresh_mode in ("recommended", "strict"):
+            char_thresh, gen_thresh = WD14Tagger.get_recommended_thresholds(model_key, mode=thresh_mode)
+        else:
+            char_thresh = self.slider_thresh.value() / 100.0
+            gen_thresh = char_thresh
         use_fp16 = self.combo_prec.currentData()
         storage_mode = self.combo_storage.currentData() or "auto"
-        model_key = self.combo_model.currentData() or DEFAULT_MODEL_KEY
         inf_batch = self.combo_batch.currentData() or 16
 
-        self.btn_start.setEnabled(False)
-        self.btn_pause.setEnabled(True)
-        self.btn_pause.setText("⏸️ พักชั่วคราว (Pause)")
-        self.btn_stop.setEnabled(True)
-        self.combo_model.setEnabled(False)
-        self.combo_scope.setEnabled(False)
-        self.combo_provider.setEnabled(False)
-        self.combo_prec.setEnabled(False)
-        self.combo_batch.setEnabled(False)
-        self.combo_storage.setEnabled(False)
-        self.combo_scan_mode.setEnabled(False)
-        self.chk_unknown_chars.setEnabled(False)
-        self.slider_thresh.setEnabled(False)
+        self._set_scan_controls_running(True)
         self.progress_bar.setValue(0)
 
         # Start Stopwatch
@@ -683,18 +1023,62 @@ class AiTagDialog(MinimizableDialog):
         self.lbl_eta.setText("⏳ เหลือ: คำนวณ...")
         self.timer_stopwatch.start(1000)
 
-        self.worker = AiTaggingWorker(
+        if scan_mode == "cascade_3tier":
+            self.worker = MasterCascadeTagWorker(
+                root_path=target_root,
+                db_file=DB_FILE,
+                use_gpu=use_gpu,
+                use_fp16=use_fp16,
+                model_key=model_key,
+                storage_mode=storage_mode,
+                char_threshold=char_thresh,
+                gen_threshold=gen_thresh,
+                threshold_mode=thresh_mode,
+                inference_batch=inf_batch,
+                pixiv_batch_only=self.chk_fast_pixiv_batch.isChecked(),
+            )
+        else:
+            rescan = bool(scan_mode)
+            rescan_unknown = self.chk_unknown_chars.isChecked() and not rescan
+            use_danbooru_fallback = self.chk_danbooru_fallback.isChecked()
+            self.worker = AiTaggingWorker(
+                root_path=target_root,
+                db_file=DB_FILE,
+                use_gpu=use_gpu,
+                use_fp16=use_fp16,
+                model_key=model_key,
+                storage_mode=storage_mode,
+                char_threshold=char_thresh,
+                gen_threshold=gen_thresh,
+                rescan_existing=rescan,
+                rescan_unknown_chars=rescan_unknown,
+                inference_batch=inf_batch,
+                threshold_mode=thresh_mode,
+                use_danbooru_fallback=use_danbooru_fallback
+            )
+        self.worker.signals.progress.connect(self.on_scan_progress)
+        self.worker.signals.item_tagged.connect(self.on_item_tagged)
+        self.worker.signals.log.connect(self.on_scan_log)
+        self.worker.signals.finished.connect(self.on_scan_finished)
+        self.worker.signals.paused.connect(self.on_scan_paused)
+        self.worker.signals.model_loading.connect(lambda msg: self.lbl_current_detected.setText(msg))
+
+        self.thread_pool.start(self.worker)
+
+    def start_danbooru_only_scan(self):
+        target_root = self.combo_scope.currentData()
+        self._set_scan_controls_running(True)
+        self.progress_bar.setValue(0)
+
+        self.scan_start_time = time.time()
+        self.lbl_elapsed.setText("⏱️ ใช้ไป: 00:00")
+        self.lbl_eta.setText("⏳ เหลือ: คำนวณ...")
+        self.timer_stopwatch.start(1000)
+
+        self.log_text.append("🌐 เริ่มค้นหาชื่อตัวละครสำหรับภาพ Unknown Character ด้วย Danbooru API (ไม่แตะ Pixiv)...")
+        self.worker = DanbooruTagResolverWorker(
             root_path=target_root,
-            db_file=DB_FILE,
-            use_gpu=use_gpu,
-            use_fp16=use_fp16,
-            model_key=model_key,
-            storage_mode=storage_mode,
-            char_threshold=char_thresh,
-            gen_threshold=char_thresh,
-            rescan_existing=rescan,
-            rescan_unknown_chars=rescan_unknown,
-            inference_batch=inf_batch
+            db_file=DB_FILE
         )
         self.worker.signals.progress.connect(self.on_scan_progress)
         self.worker.signals.item_tagged.connect(self.on_item_tagged)
@@ -714,10 +1098,10 @@ class AiTagDialog(MinimizableDialog):
 
     def on_scan_paused(self, is_paused):
         if is_paused:
-            self.btn_pause.setText("▶ สแกนต่อ (Resume)")
+            self.btn_pause.setText("▶ ต่อ")
             self.lbl_speed.setText("⏸️ พักชั่วคราว")
         else:
-            self.btn_pause.setText("⏸️ พักชั่วคราว (Pause)")
+            self.btn_pause.setText("⏸️ พัก")
 
     def stop_scan(self):
         if self.worker:
@@ -756,18 +1140,7 @@ class AiTagDialog(MinimizableDialog):
     @pyqtSlot(int, int, float)
     def on_scan_finished(self, total_tagged, errors, elapsed):
         self.timer_stopwatch.stop()
-        self.btn_start.setEnabled(True)
-        self.btn_pause.setEnabled(False)
-        self.btn_stop.setEnabled(False)
-        self.combo_model.setEnabled(True)
-        self.combo_scope.setEnabled(True)
-        self.combo_provider.setEnabled(True)
-        self.combo_prec.setEnabled(True)
-        self.combo_batch.setEnabled(True)
-        self.combo_storage.setEnabled(True)
-        self.combo_scan_mode.setEnabled(True)
-        self._on_scan_mode_changed()
-        self.slider_thresh.setEnabled(True)
+        self._set_scan_controls_running(False)
         self.lbl_speed.setText("ความเร็ว: 0.0 FPS")
 
         mins, secs = divmod(int(elapsed), 60)

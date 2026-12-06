@@ -3,6 +3,7 @@
 # ========================================================
 
 # --- Database Files (Contains personal local file paths and cached thumbnails) ---
+backups/
 pixiv_artists.db*
 *.db
 *.db-journal
