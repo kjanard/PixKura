@@ -13,19 +13,38 @@
 [![License](https://img.shields.io/badge/License-Custom%20NC--SA%201.0-orange.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey)](#installation--setup)
 
-[Key Features](#key-features) • [Architecture](#system-architecture--technical-workflow) • [Installation & Setup](#installation--setup) • [Quick Start](#first-time-quick-start) • [File Structure](#file-structure) • [Changelog](CHANGELOG.md) • [Future Roadmap](future_plan.md) • [Disclaimer](#disclaimer)
+[Screenshots](#screenshots) • [Key Features](#key-features) • [Architecture](#system-architecture--technical-workflow) • [Installation & Setup](#installation--setup) • [File Structure](#file-structure) • [Changelog](CHANGELOG.md) • [Future Roadmap](future_plan.md) • [Disclaimer](#disclaimer)
 
 ---
 </div>
 
 **PixKura (蔵)** is a high-performance desktop application built in Python and PyQt6. Designed as an art vault (*Kura - 蔵*) by Kurito, it allows users to browse, index, manage, tag, download, deduplicate, export datasets, and search massive locally downloaded Pixiv artwork collections. By leveraging an SQLite database cache, viewport-based lazy loading, an asynchronous background processing engine, and a DirectML/OpenVINO/QNN-accelerated local Vision AI inference engine, PixKura smoothly indexes and classifies libraries containing hundreds of thousands of files with maximum hardware efficiency.
 
+## Screenshots
+
+### AI & Booru Tag Scanner (3-Tier Parallel Cascade & Speed Duo 2-in-1)
+<p align="center">
+  <img src="docs/screenshots/ai_tag_scanner.png" alt="PixKura AI & Booru Tag Scanner" width="820">
+</p>
+
+### Library Visual Dashboard & Analytics
+<p align="center">
+  <img src="docs/screenshots/dashboard_analytics.png" alt="PixKura Library Visual Dashboard" width="820">
+</p>
+
+### Account-Safe Pixiv Download Manager (Zero-Extra-Request Tag Caching)
+<p align="center">
+  <img src="docs/screenshots/download_manager.png" alt="PixKura Pixiv Download Manager" width="680">
+</p>
+
+---
+
 ## Key Features
 
 ### 1. 3-Tier Parallel Master Tagging Cascade & Local GPU/NPU AI Engine (V.33)
 * **True 3-Lane Parallel 3-Tier Cascade (`Danbooru || Pixiv || Local AI + Smart Filename`)**:
   * **Lane 1 (Danbooru Full Tags)**: Batch-fetches human-curated character, series, general, and rating tags (`60 Illust IDs / request`) with Smart Priority Ordering and persistent SQLite caching (`danbooru_tag_cache`).
-  * **Lane 2 (Anonymous Pixiv Public API)**: Zero-cookie 2-stage sweep (**48-ID Artist Profile Batch** first → polite per-ID R-18 sweep) with unbounded `pixiv_queue` (zero backpressure on Danbooru), automatic **Deleted Artist 404 Fast-Skip** (`[Deleted User]` / HTTP 404 → straight to AI), **Ultra-Safe AIMD Adaptive Pacing** (`~50 req/min` max + 429 ceiling memory & auto-retry), plus optional **⚡ Fast Pixiv Batch-Only Mode**.
+  * **Lane 2 (Anonymous Pixiv Public API + Zero-Request Download Cache)**: Reuses official Pixiv tags already cached during downloads (`0` extra requests), then runs a zero-cookie 2-stage sweep (**48-ID Artist Profile Batch** first → polite per-ID R-18 sweep) with unbounded `pixiv_queue` (zero backpressure on Danbooru), automatic **Deleted Artist 404 Fast-Skip** (`[Deleted User]` / HTTP 404 → straight to AI), **Ultra-Safe AIMD Adaptive Pacing** (`~50 req/min` max + 429 ceiling memory & auto-retry), plus optional **⚡ Fast Pixiv Batch-Only Mode**.
   * **Lane 3 (Local GPU/NPU AI + Offline 63k Vocab & Multilingual `EN / JP / CN / KO` Engine)**: Combines local neural tagging with a `0ms` offline 63,000+ Danbooru vocabulary, 4,000+ multi-word series matcher, multi-word `_(series)` base lookup (`Hu Tao` → `hu_tao_(genshin_impact)`), Ugoira resolution parser, Latin accent folding, Japanese/Chinese/Korean character & series extraction, series-scoped disambiguation, and automatic `OC` / `オリジナル` / `原创` / `자캐` → `original` tagging.
 * **Next-Gen Multi-Model Registry & Heterogeneous Ensembles**:
   * **⚡ Speed Duo 2-in-1 (`speed-duo-ensemble`) [Recommended]**: Combines **`WD v3 ConvNeXt` (FP16 197 MB)** + **`Camie Tagger v2` (FP32 788 MB, 70,527 tags)** under `<1 GB` VRAM with Batch Cap `<= 8` and dual native Rating heads.
@@ -75,7 +94,8 @@
   * Hybrid classification algorithm cross-referencing AI tagger rating categories (5, 9) and explicit NSFW anatomical keywords (`nude`, `nipples`, `sex`, etc.) with 0% overlap.
 * **Prefix Search**: Supports `char:`, `series:`, `artist:` (matches artist display names & folder IDs), `tag:` (B-Tree index-first lookup), `is:fav` / `is:favorite`, `type:` (`mp4`, `gif`, `video`, `png`), and `size:` (`>5mb`, `<1mb`).
 
-### 8. Account-Safe Pixiv Download Manager & Native `.mp4` Ugoira Engine (V.32)
+### 8. Account-Safe Pixiv Download Manager & Native `.mp4` Ugoira Engine (V.32–V.33)
+* **Zero-Extra-Request Tag Caching on Download**: Automatically requests `?lang=en` on the existing `/ajax/illust/{id}` metadata call already required for downloading (`0` extra HTTP requests, zero added ban/429 risk) and saves official Pixiv tags, English translations, `x_restrict`, `ai_type`, and `title` straight into `danbooru_tag_cache` (`pixiv_meta:{id}`) for instant `0ms` reuse during future 3-Tier scans.
 * **Native `.mp4` Ugoira Conversion**: Automatically compiles downloaded Ugoira animation frames and variable per-frame delays into smooth, high-efficiency `.mp4` video files (eliminating GIF's 256-color quantization artifacts and cutting file sizes by 70–85%), with automatic fallback to `.gif` if OpenCV is unavailable.
 * **Smart URL Auto-Extraction**: Directly paste full Pixiv URLs (e.g. `https://www.pixiv.net/artworks/76691698` or `https://www.pixiv.net/users/7819951`); the dialog automatically extracts numeric IDs and switches modes seamlessly.
 * **DPAPI-Encrypted Cookie Persistence**: Securely remembers optional `PHPSESSID` session cookies in `config.json` encrypted via Windows DPAPI.
@@ -191,6 +211,8 @@ pixkura/
 ├── database.py             # SQLite table schemas, migration scripts, favorites/custom tags, and orphan cleanup helpers
 ├── config.py               # AI model registry, DPAPI secret encryption, atomic config read/write, and global limits
 ├── config.json.example     # Configuration template for GitHub users (safe, without personal credentials)
+├── docs/
+│   └── screenshots/        # SFW UI showcase screenshots used in README.md
 ├── tests/                  # Dedicated automated unit test suite directory
 │   ├── __init__.py         # Test package initializer
 │   ├── test_ai_tagger.py   # Unit tests covering AI tagging, ONNX providers, FP16, database schema, and workers

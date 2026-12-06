@@ -1362,7 +1362,7 @@ class DownloadSignals(QObject):
 
 
 class PixivDownloaderWorker(QRunnable):
-    def __init__(self, mode, target_id, output_dir, cookie=None, bookmark_rest='show', max_limit=None, start_page=None, end_page=None):
+    def __init__(self, mode, target_id, output_dir, cookie=None, bookmark_rest='show', max_limit=None, start_page=None, end_page=None, db_file=DB_FILE):
         super().__init__()
         self.mode = mode  # 'ILLUST', 'ARTIST', or 'BOOKMARK'
         self.target_id = target_id
@@ -1372,6 +1372,7 @@ class PixivDownloaderWorker(QRunnable):
         self.max_limit = max_limit
         self.start_page = start_page
         self.end_page = end_page
+        self.db_file = db_file or DB_FILE
         self.signals = DownloadSignals()
         self.running = True
         self.session = None
@@ -1425,7 +1426,7 @@ class PixivDownloaderWorker(QRunnable):
 
     def register_file_in_db(self, filepath, artist_id, artist_name):
         try:
-            conn = get_thread_local_conn(DB_FILE, timeout=10.0)
+            conn = get_thread_local_conn(self.db_file, timeout=10.0)
             cursor = conn.cursor()
         
             # 1. Register or update artist name
@@ -1452,6 +1453,45 @@ class PixivDownloaderWorker(QRunnable):
             conn.commit()
         except Exception:
             pass
+
+    def _cache_pixiv_illust_meta(self, ill_id, body):
+        """
+        Zero-extra-request tag cache: extracts tags, English translations, xRestrict (R-18),
+        aiType, and title from the /ajax/illust/{id}?lang=en JSON already fetched during download
+        and persists it into `danbooru_tag_cache` (`pixiv_meta:{id}`) for instant 0ms reuse
+        by MasterCascadeTagWorker without ever querying Pixiv again.
+        """
+        pid = str(ill_id or "").strip()
+        if not pid.isdigit() or not isinstance(body, dict):
+            return 0
+        try:
+            raw_tags = (body.get("tags") or {}).get("tags") or []
+            parsed_tags = []
+            for t in raw_tags:
+                if not isinstance(t, dict):
+                    continue
+                t_name = str(t.get("tag") or "").strip()
+                if not t_name:
+                    continue
+                en_val = str((t.get("translation") or {}).get("en") or "").strip()
+                parsed_tags.append({"tag": t_name, "en": en_val})
+
+            payload = {
+                "status": "ok",
+                "illust_id": pid,
+                "title": str(body.get("illustTitle") or "").strip(),
+                "x_restrict": int(body.get("xRestrict") or 0),
+                "ai_type": int(body.get("aiType") or 0),
+                "tags": parsed_tags,
+            }
+            conn = get_thread_local_conn(self.db_file, timeout=10.0)
+            cursor = conn.cursor()
+            DanbooruTagResolverWorker._ensure_cache_table(cursor)
+            DanbooruTagResolverWorker._save_cache_entries(conn, cursor, {f"pixiv_meta:{pid}": payload})
+            return len(parsed_tags)
+        except Exception as e:
+            logging.debug(f"Could not cache Pixiv tags during download for {pid}: {e}")
+            return 0
 
     def process_ugoira(self, ill_id, headers, dest_dir, filename_prefix, artist_id=None, artist_name=None):
         meta_url = f"https://www.pixiv.net/ajax/illust/{ill_id}/ugoira_meta"
@@ -1633,7 +1673,7 @@ class PixivDownloaderWorker(QRunnable):
     
         if self.mode == 'ILLUST':
             _safe_emit(self.signals.log, f"🔍 Fetching illust metadata for ID: {self.target_id}...")
-            url = f"https://www.pixiv.net/ajax/illust/{self.target_id}"
+            url = f"https://www.pixiv.net/ajax/illust/{self.target_id}?lang=en"
             r = None
             try:
                 r = req.get(url, headers=headers, timeout=10)
@@ -1655,6 +1695,9 @@ class PixivDownloaderWorker(QRunnable):
             try:
             
                 body = data.get('body', {})
+                cached_tag_cnt = self._cache_pixiv_illust_meta(self.target_id, body)
+                if cached_tag_cnt > 0:
+                    _safe_emit(self.signals.log, f"🏷️ Cached {cached_tag_cnt} Pixiv tags for ID {self.target_id} (0 extra requests)")
                 artist_id = str(body.get('userId'))
                 artist_name = body.get('userName', 'Unknown Artist')
                 artist_folder = artist_id
@@ -1760,14 +1803,16 @@ class PixivDownloaderWorker(QRunnable):
                 _safe_emit(self.signals.log, f"🎨 Found {total_illusts} works for Artist ID: {self.target_id}")
             
                 artist_name = "Artist " + self.target_id
-                first_url = f"https://www.pixiv.net/ajax/illust/{illust_ids[0]}"
+                first_url = f"https://www.pixiv.net/ajax/illust/{illust_ids[0]}?lang=en"
                 r_first = None
                 try:
                     r_first = req.get(first_url, headers=headers, timeout=15)
                     if r_first.status_code == 200:
                         first_data = r_first.json()
                         if not first_data.get('error'):
-                            artist_name = first_data.get('body', {}).get('userName', artist_name)
+                            first_body = first_data.get('body', {})
+                            artist_name = first_body.get('userName', artist_name)
+                            self._cache_pixiv_illust_meta(illust_ids[0], first_body)
                 except Exception:
                     pass
                 finally:
@@ -1805,7 +1850,7 @@ class PixivDownloaderWorker(QRunnable):
                 
                     _safe_emit(self.signals.log, f"🖼️ [{idx+1}/{total_new}] Fetching metadata for Illust ID {ill_id}...")
                 
-                    illust_url = f"https://www.pixiv.net/ajax/illust/{ill_id}"
+                    illust_url = f"https://www.pixiv.net/ajax/illust/{ill_id}?lang=en"
                     r_ill = None
                     try:
                         r_ill = req.get(illust_url, headers=headers, timeout=15)
@@ -1813,6 +1858,7 @@ class PixivDownloaderWorker(QRunnable):
                             ill_data = r_ill.json()
                             if not ill_data.get('error'):
                                 ill_body = ill_data.get('body', {})
+                                self._cache_pixiv_illust_meta(ill_id, ill_body)
                                 illust_type = ill_body.get('illustType')
                                 title = ill_body.get('illustTitle', '')
                                 clean_title = "".join([c for c in title if c not in r'\/:*?"<>|']).strip()[:100]
@@ -1987,7 +2033,7 @@ class PixivDownloaderWorker(QRunnable):
                 
                     _safe_emit(self.signals.log, f"🖼️ [{idx+1}/{total_new}] Fetching metadata for Bookmarked Illust ID {ill_id}...")
                 
-                    illust_url = f"https://www.pixiv.net/ajax/illust/{ill_id}"
+                    illust_url = f"https://www.pixiv.net/ajax/illust/{ill_id}?lang=en"
                     r_ill = None
                     try:
                         r_ill = req.get(illust_url, headers=headers, timeout=15)
@@ -1995,6 +2041,7 @@ class PixivDownloaderWorker(QRunnable):
                             ill_data = r_ill.json()
                             if not ill_data.get('error'):
                                 ill_body = ill_data.get('body', {})
+                                self._cache_pixiv_illust_meta(ill_id, ill_body)
                                 illust_type = ill_body.get('illustType')
                                 artist_id = str(ill_body.get('userId'))
                                 artist_name = ill_body.get('userName', 'Unknown Artist')

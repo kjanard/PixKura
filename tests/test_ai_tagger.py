@@ -1928,6 +1928,89 @@ class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
             workers.close_all_thread_local_conns()
             shutil.rmtree(temp_dir, ignore_errors=True)
 
+    def test_12_downloader_caches_pixiv_meta_zero_extra_requests(self):
+        import shutil
+        from workers import PixivDownloaderWorker, MasterCascadeTagWorker, DanbooruTagResolverWorker
+
+        temp_dir = tempfile.mkdtemp()
+        temp_db = os.path.join(temp_dir, "dl_cache_test.db")
+        DatabaseSetup(temp_db)
+        out_dir = os.path.join(temp_dir, "library")
+        os.makedirs(out_dir, exist_ok=True)
+
+        fake_r18_body = {
+            "illustId": "88881234",
+            "illustTitle": "R18 Sample",
+            "illustType": 0,
+            "xRestrict": 1,
+            "aiType": 1,
+            "userId": "777001",
+            "userName": "DemoArtist",
+            "tags": {
+                "tags": [
+                    {"tag": "R-18", "translation": {}},
+                    {"tag": "初音ミク", "translation": {"en": "Hatsune Miku"}},
+                    {"tag": "おっぱい", "translation": {"en": "breasts"}},
+                ]
+            },
+        }
+
+        try:
+            # 1. Cache metadata directly from downloaded /ajax/illust/{id}?lang=en payload
+            dl_worker = PixivDownloaderWorker("ILLUST", "88881234", out_dir, db_file=temp_db)
+            saved_cnt = dl_worker._cache_pixiv_illust_meta("88881234", fake_r18_body)
+            self.assertEqual(saved_cnt, 3)
+
+            # Create the downloaded image file on disk
+            artist_dir = os.path.join(out_dir, "777001")
+            os.makedirs(artist_dir, exist_ok=True)
+            img_fp = os.path.join(artist_dir, "88881234_p0 - R18 Sample.png")
+            Image.new("RGB", (32, 32), (120, 90, 150)).save(img_fp)
+
+            # 2. Run MasterCascadeTagWorker: MUST reuse cached pixiv_meta with ZERO Pixiv API calls!
+            px_called = {"batch": 0, "single": 0}
+
+            class MockDanMiss:
+                def fetch_posts_by_pixiv_ids(self, ids, cancel_check=None, include_general=False):
+                    return {iid: [] for iid in ids}
+                def resolve_cjk_character_names_batch(self, names, cancel_check=None, **kw):
+                    return {n: None for n in names}
+                def resolve_cjk_copyright_names_batch(self, names, cancel_check=None):
+                    return {n: None for n in names}
+                def resolve_character_slugs_batch(self, slugs, cancel_check=None):
+                    return set()
+
+            def fail_batch(*a, **kw):
+                px_called["batch"] += 1
+                return {"status": "ok", "works": {}}
+
+            def fail_single(*a, **kw):
+                px_called["single"] += 1
+                return {"status": "not_found", "tags": []}
+
+            cascade = MasterCascadeTagWorker(
+                root_path=out_dir,
+                db_file=temp_db,
+                use_gpu=False,
+                danbooru_client=MockDanMiss(),
+                pixiv_fetcher=fail_single,
+                pixiv_batch_fetcher=fail_batch,
+                pixiv_delay_range=(0.0, 0.0),
+                run_ai_tier=False,
+                pixiv_batch_only=False,
+            )
+            cascade.run_cascade()
+
+            self.assertEqual(px_called, {"batch": 0, "single": 0}, "Should hit downloader-cached pixiv_meta with 0 Pixiv calls")
+            t_img = get_file_tags(temp_db, img_fp)
+            self.assertEqual(t_img["rating"], "explicit")
+            self.assertIn("hatsune_miku", [c[0] for c in t_img["characters"]])
+            self.assertIn("breasts", [g[0] for g in t_img["general"]])
+        finally:
+            import workers
+            workers.close_all_thread_local_conns()
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
 class TestMainWindowAIIntegration(unittest.TestCase):
     def test_main_window_has_ai_tagger(self):
         window = PixivManagerApp()

@@ -14,7 +14,7 @@
   * **V.33 (v2.5.0)**:
     * 🚀 True 3-Lane Parallel 3-Tier Master Cascade (`Danbooru 60 IDs/req || 2-Stage Anonymous Pixiv 48-ID Batch + R-18 Sweep || GPU AI + Smart Filename/Wiki`) with unbounded `pixiv_queue`, **404 Deleted-Artist Fast-Skip**, **Ultra-Safe AIMD Adaptive Pacing**, and optional **⚡ Fast Pixiv Batch-Only Mode**.
     * ⚡ **Speed Duo 2-in-1 (`Camie v2 + WD v3 ConvNeXt`)** & **🌌 All Best 3-in-1 (`EVA02 + PixAI v0.9 + Camie v2`)** heterogeneous multi-vocabulary ensembles with single-decode OpenCV multi-tensor generation (`decode_image_cv2_multi`) and per-submodel calibrated confidence presets (`Auto Recommended` / `Strict`).
-    * 📚 Offline 63,000+ Danbooru Vocabulary, 4,000+ Multi-Word Series Matcher & multi-word `_(series)` base lookup (`0ms`), full **`EN / JP / CN / KO`** smart filename/series/OC extractor, persistent `danbooru_tag_cache`, one-click Database Backup & Tag Clear, and **62 passing automated unit tests**.
+    * 📚 Offline 63,000+ Danbooru Vocabulary, 4,000+ Multi-Word Series Matcher & multi-word `_(series)` base lookup (`0ms`), full **`EN / JP / CN / KO`** smart filename/series/OC extractor, **Zero-Extra-Request Pixiv Tag Caching on Download** (`pixiv_meta:{id}`), persistent `danbooru_tag_cache`, one-click Database Backup & Tag Clear, and **63 passing automated unit tests**.
 * **Target Hardware**: 
   * **Built-in NPUs**: Intel Core Ultra (Meteor Lake / Arrow Lake / Lunar Lake), AMD Ryzen AI (Phoenix / Hawk Point / Strix Point), Qualcomm Snapdragon X Elite, Windows 11 Copilot+ PCs.
   * **Dedicated M.2 Edge AI Coprocessors**: **Hailo-10H** M.2 PCIe Module (40 TOPS INT4 / 20 TOPS INT8, 4GB–8GB on-module LPDDR4X).

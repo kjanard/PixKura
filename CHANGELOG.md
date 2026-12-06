@@ -13,6 +13,9 @@ All notable changes to the PixKura project will be documented in this file.
     * **Lane 2 (Anonymous Pixiv Public Metadata)**: Zero-cookie (`/ajax/user/{aid}/profile/illusts` 48-ID Artist Batch + polite 2-stage per-ID `/ajax/illust/{id}` R-18 sweep) — unbounded `pixiv_queue` prevents backpressure on Lane 1 Danbooru, automatically fast-skips `[Deleted User]` / HTTP 404 artists (`pixiv_artist_deleted:`) straight to AI, and uses Ultra-Safe AIMD Adaptive Pacing (`min_safe_mult=0.90`, ~50 req/min max + 429 ceiling memory & auto-retry) with zero risk to the user's Pixiv account.
     * **Lane 3 (Local GPU AI + Smart Filename/Wiki Assist)**: Continuously processes Danbooru/Pixiv misses in parallel with network lanes, boosting full-library throughput ~20× (from `~0.8 FPS` to `16+ FPS`).
   * Added **⚡ Fast Pixiv Batch-Only Mode (`chk_fast_pixiv_batch`)** in `AiTagDialog` to skip slow per-ID Pixiv lookups (e.g. omitted R-18 works) and route directly to GPU AI + Smart Filename/Wiki for ~5× faster full-library runs with minimal HTTP 429 risk.
+* **📥 Zero-Extra-Request Pixiv Tag Caching on Download (`workers.py`)**:
+  * Updated `PixivDownloaderWorker` across all download modes (`ILLUST`, `ARTIST`, `BOOKMARK`) to append `?lang=en` to the existing `/ajax/illust/{id}` metadata request and persist `tags` (with English translations), `x_restrict`, `ai_type`, and `title` straight into `danbooru_tag_cache` (`pixiv_meta:{id}`) via `_cache_pixiv_illust_meta()`.
+  * Eliminates future Pixiv API bottlenecks for newly downloaded illustrations (including R-18 works) with **0 extra HTTP requests** and **0 additional rate-limit/ban risk**.
 * **⚡ Speed Duo 2-in-1 Heterogeneous Ensemble (`speed-duo-ensemble`) (`config.py`, `tagger.py`, `workers.py`, `ai_tag_dialog.py`)**:
   * Added lightweight 2-in-1 heterogeneous preset combining **`WD v3 ConvNeXt` (FP16 ~197 MB)** + **`Camie Tagger v2` (FP32 ~788 MB, 70,527 tags)** under `<1 GB` VRAM with dynamic Batch Cap (`<= 8`), dual native Rating heads, and automatic per-submodel calibrated thresholds (`🔒 0.70 / 0.78` Recommended, `🛡️ 0.85 / 0.86` Strict).
   * Set `Speed Duo 2-in-1` as the default recommended AI model for 3-Tier scanning while keeping **`All Best 3-in-1`** ready for final Unknown Character sweeps.
@@ -37,7 +40,7 @@ All notable changes to the PixKura project will be documented in this file.
 * **Precision Hardening on Single-Word Character & Series Matching (`danbooru_api.py`, `workers.py`)**:
   * Excluded tokens inside multi-word Latin phrases, explicit OC/Original titles, common Western names/nouns, CJK-glued acronyms (`ガンダムFF`), and generic English phrases (`With You`, `Do It Yourself`) while stripping matched series phrases before character name parsing (`Chainsaw Man Mitaka Asa` → `chainsaw_man` + `mitaka_asa`).
 * **Automated Unit Test Expansion (`tests/test_ai_tagger.py`, `tests/test_query_parser.py`)**:
-  * Expanded test suite from `42` to **62 passing unit tests** covering calibrated thresholds, 3-lane parallel cascade, 2-stage Pixiv batch-first sweep, 404 deleted-artist fast-skip, Ultra-Safe AIMD 429 retry, offline 63k vocab, full `EN / JP / CN / KO` smart filename/series/OC rules, `Speed Duo 2-in-1`, and isolated temp DB testing.
+  * Expanded test suite from `42` to **63 passing unit tests** covering calibrated thresholds, 3-lane parallel cascade, 2-stage Pixiv batch-first sweep, 404 deleted-artist fast-skip, Ultra-Safe AIMD 429 retry, zero-extra-request downloader tag caching, offline 63k vocab, full `EN / JP / CN / KO` smart filename/series/OC rules, `Speed Duo 2-in-1`, and isolated temp DB testing.
 
 ---
 
