@@ -3737,6 +3737,7 @@ class MasterCascadeTagWorker(QRunnable):
         run_ai_tier=True,
         wave_size=60,
         pixiv_batch_only=False,
+        pixiv_batch_min_group=4,
     ):
         super().__init__()
         self.root_path = root_path
@@ -3756,6 +3757,7 @@ class MasterCascadeTagWorker(QRunnable):
         self.run_ai_tier = bool(run_ai_tier)
         self.wave_size = max(1, min(60, int(wave_size or 60)))
         self.pixiv_batch_only = bool(pixiv_batch_only)
+        self.pixiv_batch_min_group = max(2, int(pixiv_batch_min_group or 4))
 
         self.signals = AiTagWorkerSignals()
         self.running = True
@@ -4865,6 +4867,7 @@ class MasterCascadeTagWorker(QRunnable):
                 px_session = requests.Session()
                 last_px_ts = 0.0
                 px_req_cnt = 0
+                batch_req_cnt = 0
                 consecutive_429 = 0
                 pace_mult = 1.0
                 min_safe_mult = 0.45  # AIMD floor (~0.55s/req = ~90-100 req/min); auto-locks higher floor on first 429
@@ -4924,15 +4927,19 @@ class MasterCascadeTagWorker(QRunnable):
                     pending_ok.clear()
 
                 def _sweep_artist_batch(artist_id, items_list):
-                    """Stage 2A: Sweeps cached entries + 48-ID artist batch; fast-skips 404 deleted artists straight to AI."""
-                    nonlocal last_px_ts, px_req_cnt
+                    """Stage 2A: Sweeps cached entries + 48-ID artist batch; caches batch misses (0ms resume) & fast-skips 404."""
+                    nonlocal last_px_ts, px_req_cnt, batch_req_cnt
                     if not items_list or not self.running:
                         return
 
-                    cached_px = DanbooruTagResolverWorker._load_cache_entries(
-                        cur_p, [f"pixiv_meta:{iid}" for iid, _ in items_list]
-                    )
-                    uncached_items = []
+                    cache_keys = []
+                    for iid, _ in items_list:
+                        cache_keys.append(f"pixiv_meta:{iid}")
+                        cache_keys.append(f"pixiv_batch_checked:{iid}")
+                    cached_px = DanbooruTagResolverWorker._load_cache_entries(cur_p, cache_keys)
+
+                    batch_candidates = []
+                    already_batch_checked = []
                     for iid, fps in items_list:
                         ck = f"pixiv_meta:{iid}"
                         if ck in cached_px:
@@ -4946,32 +4953,45 @@ class MasterCascadeTagWorker(QRunnable):
                                 if payload.get("status") == "not_found" and (now - ts < self.NEGATIVE_CACHE_TTL):
                                     _put_safe(ai_queue, fps)
                                     continue
-                        uncached_items.append((iid, fps))
+                        bck = f"pixiv_batch_checked:{iid}"
+                        if bck in cached_px:
+                            bval, bts = cached_px[bck]
+                            if bval and (now - bts < self.NEGATIVE_CACHE_TTL):
+                                already_batch_checked.append((iid, fps))
+                                continue
+                        batch_candidates.append((iid, fps))
 
-                    if not uncached_items or not self.running or counters["px_ratelimited"]:
+                    all_uncached = batch_candidates + already_batch_checked
+                    if not all_uncached or not self.running or counters["px_ratelimited"]:
                         return
 
                     # Fast-skip known deleted artists (0 Pixiv HTTP requests!) -> straight to AI + Filename/Wiki
                     if artist_id and artist_id in deleted_artist_ids:
-                        skip_fps = [fp for _, fps in uncached_items for fp in fps]
+                        skip_fps = [fp for _, fps in all_uncached for fp in fps]
                         with self._stat_lock:
                             counters["px_deleted_artist_skipped"] += len(skip_fps)
                         if skip_fps:
                             _put_safe(ai_queue, skip_fps)
                         return
 
-                    # 2A. Try 48-ID Artist Batch Endpoint FIRST (1 anonymous request sweeps all SFW works & checks 404!)
-                    remaining_after_batch = uncached_items
-                    if artist_id and artist_id.isdigit() and (len(uncached_items) >= 2 or self.pixiv_batch_only):
+                    # 2A. Try 48-ID Artist Batch Endpoint FIRST (only for >= pixiv_batch_min_group un-checked IDs, or Fast Batch-Only mode)
+                    remaining_after_batch = list(already_batch_checked) + list(batch_candidates)
+                    did_batch_call = False
+                    if artist_id and artist_id.isdigit() and (
+                        len(batch_candidates) >= self.pixiv_batch_min_group
+                        or (self.pixiv_batch_only and len(batch_candidates) >= 1)
+                    ):
                         self._wait_if_paused()
                         if not self.running:
                             return
                         _polite_px_wait()
                         if not self.running:
                             return
-                        b_res = fetch_batch_fn(artist_id, [iid for iid, _ in uncached_items], session=px_session)
+                        b_res = fetch_batch_fn(artist_id, [iid for iid, _ in batch_candidates], session=px_session)
                         last_px_ts = time.time()
                         px_req_cnt += 1
+                        batch_req_cnt += 1
+                        did_batch_call = True
                         b_status = b_res.get("status")
 
                         if b_status == "rate_limited":
@@ -4982,16 +5002,16 @@ class MasterCascadeTagWorker(QRunnable):
                             _on_px_clean()
                             deleted_artist_ids.add(artist_id)
                             to_save_del = {f"pixiv_artist_deleted:{artist_id}": True}
-                            for iid, _ in uncached_items:
+                            for iid, _ in all_uncached:
                                 to_save_del[f"pixiv_meta:{iid}"] = {"status": "not_found"}
                             with self._db_lock:
                                 DanbooruTagResolverWorker._save_cache_entries(conn_p, cur_p, to_save_del)
-                            skip_fps = [fp for _, fps in uncached_items for fp in fps]
+                            skip_fps = [fp for _, fps in all_uncached for fp in fps]
                             with self._stat_lock:
                                 counters["px_deleted_artist_skipped"] += len(skip_fps)
                             _safe_emit(
                                 self.signals.log,
-                                f"⏭️ [Lane 2 Pixiv] ศิลปิน {artist_id} ลบบัญชีแล้ว (404) — ข้าม {len(uncached_items):,} IDs ส่งเข้า AI + ชื่อไฟล์ทันที"
+                                f"⏭️ [Lane 2 Pixiv] ศิลปิน {artist_id} ลบบัญชีแล้ว (404) — ข้าม {len(all_uncached):,} IDs ส่งเข้า AI + ชื่อไฟล์ทันที"
                             )
                             if skip_fps:
                                 _put_safe(ai_queue, skip_fps)
@@ -4999,38 +5019,45 @@ class MasterCascadeTagWorker(QRunnable):
                         else:
                             _on_px_clean()
                             works_map = b_res.get("works") or {}
-                            if works_map:
-                                to_save = {}
-                                still_left = []
-                                for iid, fps in uncached_items:
-                                    w_payload = works_map.get(iid)
-                                    if w_payload and w_payload.get("status") == "ok":
-                                        to_save[f"pixiv_meta:{iid}"] = w_payload
-                                        pending_ok[iid] = (w_payload, fps)
-                                        with self._stat_lock:
-                                            counters["px_batch_hits"] += 1
-                                    else:
-                                        still_left.append((iid, fps))
-                                if to_save:
-                                    with self._db_lock:
-                                        DanbooruTagResolverWorker._save_cache_entries(conn_p, cur_p, to_save)
-                                if len(pending_ok) >= 12:
-                                    _flush_pending_ok()
-                                remaining_after_batch = still_left
+                            to_save = {}
+                            still_left = []
+                            for iid, fps in batch_candidates:
+                                w_payload = works_map.get(iid)
+                                if w_payload and w_payload.get("status") == "ok":
+                                    to_save[f"pixiv_meta:{iid}"] = w_payload
+                                    pending_ok[iid] = (w_payload, fps)
+                                    with self._stat_lock:
+                                        counters["px_batch_hits"] += 1
+                                else:
+                                    # Remember that anonymous 48-ID batch omitted this ID (likely R-18) so resume skips Stage 2A in 0ms!
+                                    to_save[f"pixiv_batch_checked:{iid}"] = 1
+                                    still_left.append((iid, fps))
+                            if to_save:
+                                with self._db_lock:
+                                    DanbooruTagResolverWorker._save_cache_entries(conn_p, cur_p, to_save)
+                            if len(pending_ok) >= 12:
+                                _flush_pending_ok()
+                            remaining_after_batch = list(already_batch_checked) + still_left
 
-                    if not remaining_after_batch or not self.running:
-                        return
+                    if remaining_after_batch and self.running:
+                        # 2B. Fast Batch-Only Mode: skip per-ID Pixiv requests -> route straight to Lane 3 (AI + Filename/Wiki)
+                        if self.pixiv_batch_only:
+                            ai_batch_fps = [fp for _, fps in remaining_after_batch for fp in fps]
+                            if ai_batch_fps:
+                                _put_safe(ai_queue, ai_batch_fps)
+                        else:
+                            # 2C. Full Mode: defer remaining R-18 / small-folder items so ALL 48-ID artist batches sweep first!
+                            for iid, fps in remaining_after_batch:
+                                deferred_single_items.append((artist_id, iid, fps))
 
-                    # 2B. Fast Batch-Only Mode: skip per-ID Pixiv requests -> route straight to Lane 3 (AI + Filename/Wiki)
-                    if self.pixiv_batch_only:
-                        ai_batch_fps = [fp for _, fps in remaining_after_batch for fp in fps]
-                        if ai_batch_fps:
-                            _put_safe(ai_queue, ai_batch_fps)
-                        return
-
-                    # 2C. Full Mode: defer remaining R-18 / single-work items so ALL 48-ID artist batches sweep first!
-                    for iid, fps in remaining_after_batch:
-                        deferred_single_items.append((artist_id, iid, fps))
+                    if did_batch_call and batch_req_cnt % 25 == 0:
+                        with self._stat_lock:
+                            t1, t2, t3 = counters["t1"], counters["t2"], counters["t3"]
+                        _safe_emit(
+                            self.signals.log,
+                            f"📦 [Lane 2A Pixiv Batch] กวาดชุดเหมาศิลปินแล้ว {batch_req_cnt:,} กลุ่ม (×{pace_mult:.2f}) | "
+                            f"Danbooru: {t1:,} | Pixiv: {t2:,} | AI: {t3:,} | รอเก็บตก R-18: {len(deferred_single_items):,} IDs"
+                        )
 
                 def _fetch_single_item(artist_id, iid, fps):
                     """Stage 2C: Polite per-ID `/ajax/illust/{id}` for deferred R-18 / single-work items."""

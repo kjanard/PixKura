@@ -1790,6 +1790,7 @@ class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
                 pixiv_delay_range=(0.0, 0.0),
                 run_ai_tier=False,
                 pixiv_batch_only=False,
+                pixiv_batch_min_group=2,
             )
             worker.run_cascade()
 
@@ -1899,6 +1900,7 @@ class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
                 pixiv_delay_range=(0.0, 0.0),
                 run_ai_tier=False,
                 pixiv_batch_only=False,
+                pixiv_batch_min_group=2,
             )
             # Bypass 30s sleep in unit test while keeping full AIMD rate-limit retry logic
             worker._interruptible_sleep = lambda s, step=0.2: None
@@ -2090,6 +2092,104 @@ class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
                 t = get_file_tags(temp_db, fp)
                 self.assertEqual(t["rating"], "explicit")
                 self.assertIn("hatsune_miku", [c[0] for c in t["characters"]])
+        finally:
+            import workers
+            workers.close_all_thread_local_conns()
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def test_14_pixiv_batch_checked_cache_and_min_group_threshold(self):
+        import shutil
+        from PIL import Image
+        from workers import MasterCascadeTagWorker, DanbooruTagResolverWorker
+
+        temp_dir = tempfile.mkdtemp()
+        temp_db = os.path.join(temp_dir, "batch_checked_cache.db")
+        DatabaseSetup(temp_db)
+
+        small_artist = os.path.join(temp_dir, "33330001")  # 3 IDs (< default min_group 4) -> skip Stage 2A
+        big_artist = os.path.join(temp_dir, "33330002")    # 5 IDs (>= 4) -> runs Stage 2A once, caches pixiv_batch_checked
+        os.makedirs(small_artist, exist_ok=True)
+        os.makedirs(big_artist, exist_ok=True)
+
+        for i in range(3):
+            Image.new("RGB", (16, 16), (90, 90, 90)).save(os.path.join(small_artist, f"3100000{i}_p0 - s.png"))
+        big_ids = []
+        for i in range(5):
+            pid = f"3200000{i}"
+            big_ids.append(pid)
+            Image.new("RGB", (16, 16), (90, 90, 90)).save(os.path.join(big_artist, f"{pid}_p0 - b.png"))
+
+        batch_calls = []
+        single_calls = []
+
+        class MockDanEmpty:
+            def fetch_posts_by_pixiv_ids(self, ids, cancel_check=None, include_general=False):
+                return {iid: [] for iid in ids}
+            def resolve_cjk_character_names_batch(self, names, cancel_check=None, **kw):
+                return {n: None for n in names}
+            def resolve_cjk_copyright_names_batch(self, names, cancel_check=None):
+                return {n: None for n in names}
+            def resolve_character_slugs_batch(self, slugs, cancel_check=None):
+                return set()
+
+        def mock_batch(aid, ids, session=None):
+            batch_calls.append((aid, list(ids)))
+            # Simulate all works being R-18 (omitted from anonymous batch)
+            return {"status": "ok", "works": {}}
+
+        def mock_single_stop(iid, session=None):
+            single_calls.append(iid)
+            # Simulate rate_limited abort before tagging so files remain untagged for resume test
+            return {"status": "error", "illust_id": iid, "tags": []}
+
+        try:
+            # Run 1: default pixiv_batch_min_group=4 -> ONLY big_artist (5 IDs) calls Stage 2A; small_artist (3 IDs) skips Stage 2A!
+            w1 = MasterCascadeTagWorker(
+                root_path=temp_dir,
+                db_file=temp_db,
+                use_gpu=False,
+                danbooru_client=MockDanEmpty(),
+                pixiv_fetcher=mock_single_stop,
+                pixiv_batch_fetcher=mock_batch,
+                pixiv_delay_range=(0.0, 0.0),
+                run_ai_tier=False,
+                pixiv_batch_only=False,
+            )
+            w1.run_cascade()
+
+            self.assertEqual([aid for aid, _ in batch_calls], ["33330002"], "Only >=4-ID folder should invoke Stage 2A batch")
+
+            # Verify pixiv_batch_checked cached for all 5 omitted R-18 IDs of big_artist
+            conn = sqlite3.connect(temp_db)
+            chk = DanbooruTagResolverWorker._load_cache_entries(conn.cursor(), [f"pixiv_batch_checked:{pid}" for pid in big_ids])
+            conn.close()
+            for pid in big_ids:
+                self.assertTrue(chk.get(f"pixiv_batch_checked:{pid}", (0, 0))[0], f"Expected pixiv_batch_checked:{pid} cached")
+
+            # Run 2 (Resume): ALL 5 IDs of big_artist are cached as pixiv_batch_checked -> 0 Stage 2A batch calls!
+            batch_calls.clear()
+            single_calls.clear()
+            def mock_single_ok(iid, session=None):
+                single_calls.append(iid)
+                return {"status": "ok", "illust_id": iid, "x_restrict": 1, "tags": [{"tag": "R-18", "en": ""}, {"tag": "breasts", "en": "breasts"}]}
+
+            w2 = MasterCascadeTagWorker(
+                root_path=temp_dir,
+                db_file=temp_db,
+                use_gpu=False,
+                danbooru_client=MockDanEmpty(),
+                pixiv_fetcher=mock_single_ok,
+                pixiv_batch_fetcher=mock_batch,
+                pixiv_delay_range=(0.0, 0.0),
+                run_ai_tier=False,
+                pixiv_batch_only=False,
+            )
+            total_tagged, err_cnt, _ = w2.run_cascade()
+
+            self.assertEqual(batch_calls, [], "Resumed scan must skip Stage 2A in 0ms for pixiv_batch_checked IDs!")
+            self.assertEqual(len(single_calls), 8, "All 8 R-18 IDs should go straight to Stage 2C")
+            self.assertEqual(total_tagged, 8)
+            self.assertEqual(err_cnt, 0)
         finally:
             import workers
             workers.close_all_thread_local_conns()
