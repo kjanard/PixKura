@@ -5,14 +5,14 @@ from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QProgressBar, QTextEdit, QSlider, QCheckBox, QComboBox,
     QGroupBox, QMessageBox, QFrame, QWidget, QSplitter, QFileDialog,
-    QTabWidget
+    QTabWidget, QLineEdit
 )
 from PyQt6.QtCore import Qt, QThreadPool, pyqtSlot, QThread, pyqtSignal, QTimer, QObject, QRunnable
 from PyQt6.QtGui import QFont, QColor, QIcon, QPixmap
 
 from config import (
     DB_FILE, DEFAULT_CHARACTER_THRESHOLD, DEFAULT_GENERAL_THRESHOLD,
-    AVAILABLE_AI_MODELS, DEFAULT_MODEL_KEY, load_app_config
+    AVAILABLE_AI_MODELS, DEFAULT_MODEL_KEY, load_app_config, update_app_config
 )
 from tagger import WD14Tagger, get_model_paths
 from workers import AiTaggingWorker, DanbooruTagResolverWorker, MasterCascadeTagWorker
@@ -440,10 +440,105 @@ class AiTagDialog(MinimizableDialog):
         tab_adv_layout.addLayout(tools_row)
         tab_adv_layout.addStretch()
 
+        # --- TAB 2: API Keys (Danbooru & Gelbooru — DPAPI Protected) ---
+        tab_api = QWidget()
+        tab_api_layout = QVBoxLayout(tab_api)
+        tab_api_layout.setContentsMargins(14, 14, 14, 12)
+        tab_api_layout.setSpacing(10)
+
+        input_style = """
+            QLineEdit {
+                background-color: #1e293b;
+                color: #f8fafc;
+                border: 1px solid #475569;
+                border-radius: 5px;
+                padding: 4px 10px;
+                min-height: 24px;
+                font-size: 12px;
+            }
+            QLineEdit:focus { border-color: #38bdf8; }
+            QLineEdit:disabled { background-color: #0f172a; color: #64748b; border-color: #334155; }
+        """
+
+        lbl_api_info = QLabel(
+            "🔒 คีย์ทั้งหมดจะถูกเข้ารหัสด้วย Windows DPAPI และบันทึกไว้ใน config.json อัตโนมัติ (กรอกครั้งเดียวจำตลอด ไม่ต้องกรอกซ้ำทุกครั้ง)"
+        )
+        lbl_api_info.setWordWrap(True)
+        lbl_api_info.setStyleSheet(
+            "background-color: #0f291e; color: #a7f3d0; border: 1px solid #047857; "
+            "border-radius: 5px; padding: 6px 10px; font-size: 11px;"
+        )
+        tab_api_layout.addWidget(lbl_api_info)
+
+        # Danbooru Credentials Row
+        dan_row = QHBoxLayout()
+        dan_row.setSpacing(8)
+        lbl_dan_api = QLabel("Danbooru API:")
+        lbl_dan_api.setStyleSheet(lbl_style)
+        self.input_danbooru_user = QLineEdit()
+        self.input_danbooru_user.setPlaceholderText("Username (ไม่บังคับ)")
+        self.input_danbooru_user.setStyleSheet(input_style)
+        self.input_danbooru_user.setMinimumHeight(32)
+        self.input_danbooru_key = QLineEdit()
+        self.input_danbooru_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.input_danbooru_key.setPlaceholderText("Danbooru API Key (เร่งความเร็ว Danbooru 3× — เข้ารหัส DPAPI)")
+        self.input_danbooru_key.setStyleSheet(input_style)
+        self.input_danbooru_key.setMinimumHeight(32)
+        dan_row.addWidget(lbl_dan_api)
+        dan_row.addWidget(self.input_danbooru_user, 2)
+        dan_row.addWidget(self.input_danbooru_key, 3)
+        tab_api_layout.addLayout(dan_row)
+
+        # Gelbooru Credentials Row
+        gel_row = QHBoxLayout()
+        gel_row.setSpacing(8)
+        lbl_gel_api = QLabel("Gelbooru API:")
+        lbl_gel_api.setStyleSheet(lbl_style)
+        self.input_gelbooru_uid = QLineEdit()
+        self.input_gelbooru_uid.setPlaceholderText("User ID ตัวเลข (เช่น 1234567)")
+        self.input_gelbooru_uid.setStyleSheet(input_style)
+        self.input_gelbooru_uid.setMinimumHeight(32)
+        self.input_gelbooru_key = QLineEdit()
+        self.input_gelbooru_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.input_gelbooru_key.setPlaceholderText("Gelbooru API Key (ค้นหา MD5 ~7 req/s ดักจับ R-18 ก่อน Pixiv — DPAPI)")
+        self.input_gelbooru_key.setStyleSheet(input_style)
+        self.input_gelbooru_key.setMinimumHeight(32)
+        gel_row.addWidget(lbl_gel_api)
+        gel_row.addWidget(self.input_gelbooru_uid, 2)
+        gel_row.addWidget(self.input_gelbooru_key, 3)
+        tab_api_layout.addLayout(gel_row)
+
+        # Save + Toggle Visibility + Status Row
+        api_btn_row = QHBoxLayout()
+        api_btn_row.setSpacing(10)
+        self.btn_save_api_keys = QPushButton("💾 บันทึก API Keys")
+        self.btn_save_api_keys.setMinimumHeight(32)
+        self.btn_save_api_keys.setStyleSheet("""
+            QPushButton { background-color: #2563eb; color: white; padding: 5px 16px; border-radius: 5px; font-weight: bold; font-size: 12px; }
+            QPushButton:hover { background-color: #3b82f6; }
+            QPushButton:disabled { background-color: #334155; color: #64748b; }
+        """)
+        self.btn_save_api_keys.clicked.connect(lambda: self.save_api_keys(silent=False))
+
+        self.chk_show_api_keys = QCheckBox("👁️ แสดงคีย์")
+        self.chk_show_api_keys.setStyleSheet("color: #cbd5e1; font-size: 12px;")
+        self.chk_show_api_keys.toggled.connect(self._toggle_api_key_visibility)
+
+        self.lbl_api_status = QLabel("")
+        self.lbl_api_status.setStyleSheet("color: #94a3b8; font-size: 11px; font-weight: bold;")
+
+        api_btn_row.addWidget(self.btn_save_api_keys)
+        api_btn_row.addWidget(self.chk_show_api_keys)
+        api_btn_row.addWidget(self.lbl_api_status, 1)
+        tab_api_layout.addLayout(api_btn_row)
+        tab_api_layout.addStretch()
+
         self.settings_tabs.addTab(tab_main, "🎯 ตั้งค่าการสแกน (Scan Setup)")
-        self.settings_tabs.addTab(tab_adv, "⚙️ ฮาร์ดแวร์ && สำรองข้อมูล (Advanced)")
+        self.settings_tabs.addTab(tab_api, "🔑 บัญชี API (Danbooru / Gelbooru)")
+        self.settings_tabs.addTab(tab_adv, "⚙️ ฮาร์ดแวร์ && สำรองข้อมูล")
         main_layout.addWidget(self.settings_tabs)
 
+        self._load_saved_api_keys()
         self.update_storage_options()
         self.combo_scope.currentIndexChanged.connect(self.update_storage_options)
 
@@ -964,6 +1059,11 @@ class AiTagDialog(MinimizableDialog):
             self.chk_fast_pixiv_batch.setEnabled(False)
             self.combo_thresh_mode.setEnabled(False)
             self.slider_thresh.setEnabled(False)
+            self.input_danbooru_user.setEnabled(False)
+            self.input_danbooru_key.setEnabled(False)
+            self.input_gelbooru_uid.setEnabled(False)
+            self.input_gelbooru_key.setEnabled(False)
+            self.btn_save_api_keys.setEnabled(False)
         else:
             self.btn_pause.setEnabled(False)
             self.btn_stop.setEnabled(False)
@@ -977,10 +1077,69 @@ class AiTagDialog(MinimizableDialog):
             self.combo_scan_mode.setEnabled(True)
             self.chk_danbooru_fallback.setEnabled(True)
             self.combo_thresh_mode.setEnabled(True)
+            self.input_danbooru_user.setEnabled(True)
+            self.input_danbooru_key.setEnabled(True)
+            self.input_gelbooru_uid.setEnabled(True)
+            self.input_gelbooru_key.setEnabled(True)
+            self.btn_save_api_keys.setEnabled(True)
             self._on_scan_mode_changed()
             self.on_model_changed(self.combo_model.currentIndex())
 
+    def _toggle_api_key_visibility(self, checked: bool):
+        mode = QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password
+        self.input_danbooru_key.setEchoMode(mode)
+        self.input_gelbooru_key.setEchoMode(mode)
+
+    def _update_api_status_labels(self):
+        has_dan = bool(self.input_danbooru_user.text().strip() and self.input_danbooru_key.text().strip())
+        has_gel = bool(self.input_gelbooru_uid.text().strip() and self.input_gelbooru_key.text().strip())
+        parts = []
+        parts.append("Danbooru ✅ (3× Speed)" if has_dan else "Danbooru: Anonymous")
+        parts.append("Gelbooru MD5 ✅ (~7 req/s)" if has_gel else "Gelbooru: ปิดอยู่")
+        self.lbl_api_status.setText("  |  ".join(parts))
+        self.lbl_api_status.setStyleSheet(
+            "color: #34d399; font-size: 11px; font-weight: bold;" if (has_dan or has_gel)
+            else "color: #94a3b8; font-size: 11px;"
+        )
+        if has_gel:
+            self.lbl_mode_hint.setText(
+                "ℹ️ ทำงานขนาน 4 สาย:  Danbooru (60 ID)  ||  Gelbooru MD5 (~7/s ดัก R-18)  ||  Pixiv 48-ID + เก็บตก (ไม่ส่ง Cookie)  ||  AI + คลังชื่อไฟล์/Wiki"
+            )
+        else:
+            self.lbl_mode_hint.setText(
+                "ℹ️ ทำงานขนาน 3 สายพร้อมกัน:  Danbooru (ชุดละ 60 ID)  ||  Pixiv เหมาศิลปิน 48 ID + เก็บตก (ไม่ส่ง Cookie)  ||  AI ที่เลือก + คลังชื่อไฟล์/Wiki"
+            )
+
+    def _load_saved_api_keys(self):
+        try:
+            cfg = load_app_config()
+            self.input_danbooru_user.setText(str(cfg.get("danbooru_username") or ""))
+            self.input_danbooru_key.setText(str(cfg.get("danbooru_api_key") or ""))
+            self.input_gelbooru_uid.setText(str(cfg.get("gelbooru_user_id") or ""))
+            self.input_gelbooru_key.setText(str(cfg.get("gelbooru_api_key") or ""))
+        except Exception:
+            pass
+        self._update_api_status_labels()
+
+    def save_api_keys(self, silent: bool = False):
+        updates = {
+            "danbooru_username": self.input_danbooru_user.text().strip(),
+            "danbooru_api_key": self.input_danbooru_key.text().strip(),
+            "gelbooru_user_id": self.input_gelbooru_uid.text().strip(),
+            "gelbooru_api_key": self.input_gelbooru_key.text().strip(),
+        }
+        try:
+            update_app_config(updates)
+            self._update_api_status_labels()
+            if not silent:
+                self.lbl_api_status.setText("✅ บันทึก API Keys ลง config.json (เข้ารหัส DPAPI) เรียบร้อยแล้ว!")
+                self.lbl_api_status.setStyleSheet("color: #10b981; font-size: 11px; font-weight: bold;")
+        except Exception as e:
+            if not silent:
+                QMessageBox.critical(self, "บันทึกไม่สำเร็จ", f"ไม่สามารถบันทึก API Keys ได้:\n{e}")
+
     def start_scan(self):
+        self.save_api_keys(silent=True)
         scan_mode = self.combo_scan_mode.currentData()
         model_key = self.combo_model.currentData() or DEFAULT_MODEL_KEY
         if scan_mode != "cascade_3tier" and not WD14Tagger.is_model_installed(model_key):
@@ -1066,6 +1225,7 @@ class AiTagDialog(MinimizableDialog):
         self.thread_pool.start(self.worker)
 
     def start_danbooru_only_scan(self):
+        self.save_api_keys(silent=True)
         target_root = self.combo_scope.currentData()
         self._set_scan_controls_running(True)
         self.progress_bar.setValue(0)

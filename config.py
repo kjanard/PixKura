@@ -8,7 +8,7 @@ DB_FILE = "pixiv_artists.db"
 CONFIG_FILE = "config.json"
 
 _CONFIG_LOCK = threading.RLock()
-_SENSITIVE_KEYS = {"pixiv_cookie", "danbooru_api_key"}
+_SENSITIVE_KEYS = {"pixiv_cookie", "danbooru_api_key", "gelbooru_api_key"}
 _DPAPI_PREFIX = "dpapi:"
 
 
@@ -94,7 +94,7 @@ def decrypt_secret(stored_value: str) -> str:
 def load_app_config(config_path: str = CONFIG_FILE) -> dict:
     """
     Thread-safe configuration loader with UTF-8 encoding and automatic DPAPI decryption
-    for sensitive keys ('pixiv_cookie', 'danbooru_api_key').
+    for sensitive keys ('pixiv_cookie', 'danbooru_api_key', 'gelbooru_api_key').
     """
     with _CONFIG_LOCK:
         if not os.path.exists(config_path):

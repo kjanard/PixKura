@@ -2195,6 +2195,165 @@ class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
             workers.close_all_thread_local_conns()
             shutil.rmtree(temp_dir, ignore_errors=True)
 
+    def test_15_gelbooru_dpapi_config_md5_tier_and_dialog_ui(self):
+        import json
+        import shutil
+        from PIL import Image
+        from config import update_app_config, load_app_config
+        from danbooru_api import GelbooruClient, compute_file_md5, classify_gelbooru_tags
+        from workers import MasterCascadeTagWorker, DanbooruTagResolverWorker, load_local_danbooru_vocab
+
+        temp_dir = tempfile.mkdtemp()
+        temp_cfg = os.path.join(temp_dir, "test_cfg.json")
+        temp_db = os.path.join(temp_dir, "gelbooru_tier.db")
+        artist_dir = os.path.join(temp_dir, "77771111")
+        os.makedirs(artist_dir, exist_ok=True)
+        DatabaseSetup(temp_db)
+
+        try:
+            # 1. Verify DPAPI encryption & persistence for Danbooru + Gelbooru keys
+            update_app_config({
+                "danbooru_username": "demo_dan",
+                "danbooru_api_key": "secret_dan_key_123",
+                "gelbooru_user_id": "998877",
+                "gelbooru_api_key": "secret_gel_key_456",
+            }, config_path=temp_cfg)
+
+            with open(temp_cfg, "r", encoding="utf-8") as f:
+                raw_disk = json.load(f)
+            if os.name == "nt":
+                self.assertTrue(raw_disk["danbooru_api_key"].startswith("dpapi:"))
+                self.assertTrue(raw_disk["gelbooru_api_key"].startswith("dpapi:"))
+
+            loaded_cfg = load_app_config(config_path=temp_cfg)
+            self.assertEqual(loaded_cfg["danbooru_username"], "demo_dan")
+            self.assertEqual(loaded_cfg["danbooru_api_key"], "secret_dan_key_123")
+            self.assertEqual(loaded_cfg["gelbooru_user_id"], "998877")
+            self.assertEqual(loaded_cfg["gelbooru_api_key"], "secret_gel_key_456")
+
+            # 2. Verify MD5 computation & 0ms offline Gelbooru tag classification
+            fp_gb_hit = os.path.join(artist_dir, "91000001_p0 - gb_r18.png")
+            fp_px_fall = os.path.join(artist_dir, "91000002_p0 - px_r18.png")
+            Image.new("RGB", (24, 24), (200, 50, 80)).save(fp_gb_hit)
+            Image.new("RGB", (24, 24), (40, 180, 120)).save(fp_px_fall)
+
+            md5_hit = compute_file_md5(fp_gb_hit)
+            md5_miss = compute_file_md5(fp_px_fall)
+            self.assertEqual(len(md5_hit), 32)
+            self.assertNotEqual(md5_hit, md5_miss)
+
+            vocab = load_local_danbooru_vocab()
+            cls = classify_gelbooru_tags(
+                ["1girl", "hatsune_miku", "vocaloid", "breasts", "unknown_artist_xyz_999"],
+                vocab,
+            )
+            self.assertIn("hatsune_miku", cls["characters"])
+            self.assertIn("vocaloid", cls["series"])
+            self.assertIn("breasts", cls["general"])
+            self.assertNotIn("unknown_artist_xyz_999", cls["general"])
+
+            # 3. End-to-end Lane 1B Gelbooru inside MasterCascadeTagWorker
+            gb_client = GelbooruClient(user_id="998877", api_key="secret_gel_key_456", request_delay=0.0)
+            gb_queried = []
+
+            class FakeResp:
+                def __init__(self, payload):
+                    self.status_code = 200
+                    self._payload = payload
+                def json(self):
+                    return self._payload
+                def close(self):
+                    pass
+
+            class FakeSess:
+                def get(self, url, params=None, timeout=12):
+                    tag_q = (params or {}).get("tags", "")
+                    gb_queried.append(tag_q)
+                    if tag_q == f"md5:{md5_hit}":
+                        return FakeResp({
+                            "post": [{
+                                "id": 555111,
+                                "md5": md5_hit,
+                                "rating": "explicit",
+                                "tags": "1girl hatsune_miku vocaloid breasts nude unknown_artist_xyz",
+                                "source": "https://www.pixiv.net/artworks/91000001",
+                            }]
+                        })
+                    return FakeResp({})
+
+            gb_client._get_session = lambda: FakeSess()
+
+            px_single_calls = []
+
+            class MockDanEmpty:
+                def fetch_posts_by_pixiv_ids(self, ids, cancel_check=None, include_general=False):
+                    return {iid: [] for iid in ids}
+                def resolve_cjk_character_names_batch(self, names, cancel_check=None, **kw):
+                    return {n: None for n in names}
+                def resolve_cjk_copyright_names_batch(self, names, cancel_check=None):
+                    return {n: None for n in names}
+                def resolve_character_slugs_batch(self, slugs, cancel_check=None):
+                    return set()
+
+            def mock_px_single(iid, session=None):
+                px_single_calls.append(iid)
+                return {
+                    "status": "ok",
+                    "illust_id": iid,
+                    "x_restrict": 1,
+                    "tags": [{"tag": "R-18", "en": ""}, {"tag": "nude", "en": "nude"}],
+                }
+
+            worker = MasterCascadeTagWorker(
+                root_path=temp_dir,
+                db_file=temp_db,
+                use_gpu=False,
+                danbooru_client=MockDanEmpty(),
+                gelbooru_client=gb_client,
+                pixiv_fetcher=mock_px_single,
+                pixiv_batch_fetcher=lambda aid, ids, session=None: {"status": "ok", "works": {}},
+                pixiv_delay_range=(0.0, 0.0),
+                run_ai_tier=False,
+                pixiv_batch_only=False,
+            )
+            total_tagged, err_cnt, _ = worker.run_cascade()
+
+            self.assertEqual(total_tagged, 2)
+            self.assertEqual(err_cnt, 0)
+            self.assertIn(f"md5:{md5_hit}", gb_queried)
+            self.assertIn(f"md5:{md5_miss}", gb_queried)
+            # Hit file NEVER touched Pixiv; only the Gelbooru miss went to Pixiv!
+            self.assertEqual(px_single_calls, ["91000002"])
+
+            t_hit = get_file_tags(temp_db, fp_gb_hit)
+            self.assertEqual(t_hit["rating"], "explicit")
+            self.assertIn("hatsune_miku", [c[0] for c in t_hit["characters"]])
+            self.assertIn("vocaloid", [s[0] for s in t_hit["series"]])
+            self.assertIn("breasts", [g[0] for g in t_hit["general"]])
+
+            t_miss = get_file_tags(temp_db, fp_px_fall)
+            self.assertEqual(t_miss["rating"], "explicit")
+            self.assertIn("nude", [g[0] for g in t_miss["general"]])
+
+            # Verify gelbooru_md5 cache saved
+            conn = sqlite3.connect(temp_db)
+            gb_cache = DanbooruTagResolverWorker._load_cache_entries(conn.cursor(), [f"gelbooru_md5:{md5_hit}"])
+            conn.close()
+            self.assertIn(f"gelbooru_md5:{md5_hit}", gb_cache)
+
+            # 4. Verify AiTagDialog exposes Danbooru & Gelbooru API Key UI fields
+            dlg = AiTagDialog()
+            self.assertTrue(hasattr(dlg, "input_danbooru_user"))
+            self.assertTrue(hasattr(dlg, "input_danbooru_key"))
+            self.assertTrue(hasattr(dlg, "input_gelbooru_uid"))
+            self.assertTrue(hasattr(dlg, "input_gelbooru_key"))
+            self.assertTrue(hasattr(dlg, "btn_save_api_keys"))
+            dlg.close()
+        finally:
+            import workers
+            workers.close_all_thread_local_conns()
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
 class TestMainWindowAIIntegration(unittest.TestCase):
     def test_main_window_has_ai_tagger(self):
         window = PixivManagerApp()

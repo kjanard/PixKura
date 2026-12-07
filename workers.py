@@ -40,7 +40,8 @@ from utils import (
     detect_drive_media_type, compute_dhash, hamming_distance_hex
 )
 from danbooru_api import (
-    DanbooruClient, parse_pixiv_filename_info,
+    DanbooruClient, GelbooruClient, compute_file_md5, classify_gelbooru_tags,
+    parse_pixiv_filename_info,
     extract_character_candidates_from_title, collapse_same_character_tags,
     normalize_pixiv_tag_to_general, fetch_pixiv_public_illust_tags,
     fetch_pixiv_artist_illusts_batch, LATIN_STOPWORDS,
@@ -3731,6 +3732,7 @@ class MasterCascadeTagWorker(QRunnable):
         threshold_mode="recommended",
         inference_batch=16,
         danbooru_client=None,
+        gelbooru_client=None,
         pixiv_fetcher=None,
         pixiv_batch_fetcher=None,
         pixiv_delay_range=(1.05, 1.45),
@@ -3751,6 +3753,7 @@ class MasterCascadeTagWorker(QRunnable):
         self.threshold_mode = threshold_mode
         self.inference_batch = max(1, int(inference_batch or 16))
         self._external_danbooru_client = danbooru_client
+        self._external_gelbooru_client = gelbooru_client
         self._pixiv_fetcher = pixiv_fetcher
         self._pixiv_batch_fetcher = pixiv_batch_fetcher
         self.pixiv_delay_range = pixiv_delay_range
@@ -4612,6 +4615,9 @@ class MasterCascadeTagWorker(QRunnable):
 
         own_danbooru = self._external_danbooru_client is None
         danbooru_client = self._external_danbooru_client if self._external_danbooru_client is not None else DanbooruClient()
+        own_gelbooru = self._external_gelbooru_client is None
+        gelbooru_client = self._external_gelbooru_client if self._external_gelbooru_client is not None else GelbooruClient()
+        gelbooru_active = bool(gelbooru_client and gelbooru_client.is_configured)
         local_vocab = load_local_danbooru_vocab()
         local_ips_map = local_vocab.get("ips", {})
         if local_vocab["characters"] or local_vocab["general"]:
@@ -4620,12 +4626,17 @@ class MasterCascadeTagWorker(QRunnable):
                 f"📚 โหลดคลังคำศัพท์ Danbooru ในเครื่องแล้ว: ตัวละคร {len(local_vocab['characters']):,} | "
                 f"เรื่อง {len(local_vocab['series']):,} | แท็กทั่วไป {len(local_vocab['general']):,} รายการ (เช็กออฟไลน์ 0ms)"
             )
+        if gelbooru_active:
+            _safe_emit(
+                self.signals.log,
+                "🟦 [Tier 1B Gelbooru] ตรวจพบ Gelbooru API Key — เปิดใช้งานสายค้นหา MD5 ความเร็วสูง (~7 req/s) ดักจับภาพ R-18 ก่อนส่งต่อ Pixiv!"
+            )
         fetch_single_fn = self._pixiv_fetcher if self._pixiv_fetcher is not None else fetch_pixiv_public_illust_tags
         fetch_batch_fn = self._pixiv_batch_fetcher if self._pixiv_batch_fetcher is not None else fetch_pixiv_artist_illusts_batch
         d_min, d_max = self.pixiv_delay_range
 
         counters = {
-            "t1": 0, "t2": 0, "t3": 0,
+            "t1": 0, "t1b": 0, "t2": 0, "t3": 0,
             "errors": 0, "processed": 0,
             "px_batch_hits": 0, "px_deleted_artist_skipped": 0,
             "px_ratelimited": False,
@@ -4800,11 +4811,14 @@ class MasterCascadeTagWorker(QRunnable):
                 f"คิว Pixiv รอเก็บตกทันที {len(cached_empty_missed):,} IDs || ไฟล์ไม่มีเลข Pixiv {len(non_pixiv_files):,} ไฟล์"
             )
 
-            # Unbounded pixiv_queue & norm_queue ensure Lane 1 (Danbooru) and Lane 2A (Pixiv HTTP)
-            # NEVER stall behind downstream Wiki normalization or per-ID pacing
+            # Unbounded queues ensure upstream lanes NEVER stall behind downstream pacing
+            gelbooru_queue = queue.Queue() if gelbooru_active else None
             pixiv_queue = queue.Queue()
             norm_queue = queue.Queue()
             ai_queue = queue.Queue(maxsize=256)
+            dan_downstream_queue = gelbooru_queue if gelbooru_active else pixiv_queue
+            gelbooru_pre_groups = list(pre_cached_pixiv_groups) if gelbooru_active else []
+            pixiv_pre_groups = [] if gelbooru_active else list(pre_cached_pixiv_groups)
 
             # -----------------------------------------------------------------
             # LANE 1: DANBOORU FULL TAGS THREAD (60 IDs/Req, Runs Independently)
@@ -4837,26 +4851,196 @@ class MasterCascadeTagWorker(QRunnable):
 
                         _, missed_pairs = _commit_danbooru_matches(conn_d, cur_d, chunk, fetched)
                         for grp in _group_missed_by_artist(missed_pairs):
-                            if not _put_safe(pixiv_queue, grp):
+                            if not _put_safe(dan_downstream_queue, grp):
                                 break
 
                         if b_idx % 5 == 0 or b_idx == total_batches:
                             invalidate_tag_stats_cache(self.db_file)
                             with self._stat_lock:
-                                t1, t2, t3, proc = counters["t1"], counters["t2"], counters["t3"], counters["processed"]
+                                t1, t1b, t2, t3, proc = counters["t1"], counters["t1b"], counters["t2"], counters["t3"], counters["processed"]
+                            gb_part = f" | Gelbooru: {t1b:,}" if gelbooru_active else ""
                             _safe_emit(
                                 self.signals.log,
-                                f"🌐 [Lane 1 Danbooru] ชุด {b_idx}/{total_batches} | Danbooru: {t1:,} | Pixiv: {t2:,} | AI: {t3:,} ({min(proc, total_target_files):,}/{total_target_files:,})"
+                                f"🌐 [Lane 1 Danbooru] ชุด {b_idx}/{total_batches} | Danbooru: {t1:,}{gb_part} | Pixiv: {t2:,} | AI: {t3:,} ({min(proc, total_target_files):,}/{total_target_files:,})"
                             )
                 finally:
                     while True:
                         try:
-                            pixiv_queue.put(None, timeout=0.2)
+                            dan_downstream_queue.put(None, timeout=0.2)
                             break
                         except queue.Full:
                             if not self.running:
-                                try: pixiv_queue.get_nowait()
+                                try: dan_downstream_queue.get_nowait()
                                 except queue.Empty: pass
+
+            # -----------------------------------------------------------------
+            # LANE 1B: GELBOORU MD5 THREAD (Optional, ~7 req/s when API Key configured)
+            # Intercepts Danbooru misses (especially R-18!) by exact file MD5 hash,
+            # classifies tags in 0ms via 63k offline Danbooru vocab, and forwards only
+            # unmatched files to Lane 2 (Pixiv) so Pixiv workload shrinks drastically!
+            # -----------------------------------------------------------------
+            def _gelbooru_lane():
+                conn_g = get_thread_local_conn(self.db_file, timeout=30.0)
+                cur_g = conn_g.cursor()
+                gb_checked = 0
+                gb_auth_warned = False
+                image_exts = set(EXT_IMG) | set(EXT_GIF)
+
+                def _process_gelbooru_group(aid, items_list):
+                    nonlocal gb_checked, gb_auth_warned
+                    if not items_list or not self.running:
+                        return
+                    if not gelbooru_client.is_configured:
+                        if gelbooru_client.auth_failed and not gb_auth_warned:
+                            gb_auth_warned = True
+                            _safe_emit(
+                                self.signals.log,
+                                f"⚠️ [Lane 1B Gelbooru] {gelbooru_client.auth_error_msg or 'API Key ไม่ถูกต้อง'} — ส่งต่อสาย Pixiv/AI อัตโนมัติ"
+                            )
+                        _put_safe(pixiv_queue, (aid, items_list))
+                        return
+
+                    # 1. Compute MD5 for eligible image/GIF files
+                    fp_to_md5 = {}
+                    all_md5s = []
+                    seen_m = set()
+                    for iid, fps in items_list:
+                        for fp in fps:
+                            ext = os.path.splitext(fp)[1].lower()
+                            if ext not in image_exts:
+                                continue
+                            m = compute_file_md5(fp)
+                            if m:
+                                fp_to_md5[fp] = m
+                                if m not in seen_m:
+                                    seen_m.add(m)
+                                    all_md5s.append(m)
+
+                    if not all_md5s:
+                        _put_safe(pixiv_queue, (aid, items_list))
+                        return
+
+                    # 2. Check persistent SQLite cache (gelbooru_md5:{md5})
+                    cached_gb = DanbooruTagResolverWorker._load_cache_entries(
+                        cur_g, [f"gelbooru_md5:{m}" for m in all_md5s]
+                    )
+                    posts_by_md5 = {}
+                    uncached_md5s = []
+                    for m in all_md5s:
+                        ck = f"gelbooru_md5:{m}"
+                        if ck in cached_gb:
+                            payload, ts = cached_gb[ck]
+                            if isinstance(payload, dict) and payload.get("tags"):
+                                posts_by_md5[m] = payload
+                                continue
+                            if payload is None and (now - ts < self.NEGATIVE_CACHE_TTL):
+                                posts_by_md5[m] = None
+                                continue
+                        uncached_md5s.append(m)
+
+                    # 3. Fetch uncached MD5s concurrently (~7 req/s shared rate lock)
+                    if uncached_md5s and self.running and gelbooru_client.is_configured:
+                        self._wait_if_paused()
+                        if not self.running:
+                            return
+                        fetched_gb = gelbooru_client.fetch_posts_by_md5s(
+                            uncached_md5s,
+                            cancel_check=lambda: not self.running,
+                            max_workers=3,
+                        )
+                        if gelbooru_client.auth_failed and not gb_auth_warned:
+                            gb_auth_warned = True
+                            _safe_emit(
+                                self.signals.log,
+                                f"⚠️ [Lane 1B Gelbooru] {gelbooru_client.auth_error_msg or 'API Key ไม่ถูกต้อง'} — ส่งต่อสาย Pixiv/AI อัตโนมัติ"
+                            )
+                        to_save_gb = {}
+                        for m in uncached_md5s:
+                            if m in fetched_gb:
+                                posts_by_md5[m] = fetched_gb[m]
+                                if not gelbooru_client.auth_failed:
+                                    to_save_gb[f"gelbooru_md5:{m}"] = fetched_gb[m]
+                        if to_save_gb:
+                            with self._db_lock:
+                                DanbooruTagResolverWorker._save_cache_entries(conn_g, cur_g, to_save_gb)
+
+                    # 4. Classify hits in 0ms via 63k offline Danbooru vocab & commit; forward only misses to Pixiv!
+                    gb_rows = []
+                    leftover_items = []
+                    for iid, fps in items_list:
+                        missed_fps = []
+                        for fp in fps:
+                            gb_checked += 1
+                            m = fp_to_md5.get(fp)
+                            post = posts_by_md5.get(m) if m else None
+                            if post and post.get("tags"):
+                                classified = classify_gelbooru_tags(post["tags"], local_vocab, local_ips_map)
+                                chars = classified["characters"]
+                                series = classified["series"]
+                                general = classified["general"]
+                                rating = post.get("rating") or "general"
+                                if chars or series or general:
+                                    for c in chars:
+                                        gb_rows.append((fp, c, 4, 1.0))
+                                    for s in series:
+                                        gb_rows.append((fp, s, 3, 1.0))
+                                    for g in general:
+                                        gb_rows.append((fp, g, 0, 1.0))
+                                    gb_rows.append((fp, rating, 5, 1.0))
+                                    with self._stat_lock:
+                                        counters["t1b"] += 1
+                                    _safe_emit(
+                                        self.signals.item_tagged,
+                                        fp,
+                                        [(c, 1.0) for c in chars],
+                                        [(s, 1.0) for s in series],
+                                        [(g, 1.0) for g in general[:8]],
+                                        rating
+                                    )
+                                    _advance_progress(fp)
+                                    continue
+                            missed_fps.append(fp)
+                        if missed_fps:
+                            leftover_items.append((iid, missed_fps))
+
+                    if gb_rows:
+                        with self._db_lock:
+                            cur_g.executemany(
+                                "INSERT OR REPLACE INTO file_tags (path, tag_name, category, confidence) VALUES (?, ?, ?, ?)",
+                                gb_rows
+                            )
+                            conn_g.commit()
+
+                    if leftover_items:
+                        _put_safe(pixiv_queue, (aid, leftover_items))
+
+                    if gb_checked >= 100 and gb_checked % 100 < max(1, sum(len(fps) for _, fps in items_list)):
+                        with self._stat_lock:
+                            t1, t1b, t2, t3, proc = counters["t1"], counters["t1b"], counters["t2"], counters["t3"], counters["processed"]
+                        _safe_emit(
+                            self.signals.log,
+                            f"🟦 [Lane 1B Gelbooru] ตรวจ MD5 แล้ว {gb_checked:,} ไฟล์ | เจอ: {t1b:,} | Danbooru: {t1:,} | Pixiv: {t2:,} | AI: {t3:,} ({min(proc, total_target_files):,}/{total_target_files:,})"
+                        )
+
+                try:
+                    # 1. Sweep pre-cached Danbooru misses first at t=0
+                    for aid, items_list in gelbooru_pre_groups:
+                        if not self.running:
+                            break
+                        _process_gelbooru_group(aid, items_list)
+
+                    # 2. Drain live Danbooru misses from gelbooru_queue
+                    while self.running:
+                        try:
+                            item = gelbooru_queue.get(timeout=0.25)
+                        except queue.Empty:
+                            continue
+                        if item is None:
+                            break
+                        aid, items_list = item
+                        _process_gelbooru_group(aid, items_list)
+                finally:
+                    pixiv_queue.put(None)
 
             # -----------------------------------------------------------------
             # LANE 2: PIXIV THREAD (2-Stage: 48-ID Batch -> Polite Per-ID R-18 + 404 Fast-Skip + AIMD Adaptive Pacing)
@@ -5106,7 +5290,7 @@ class MasterCascadeTagWorker(QRunnable):
                         _put_safe(ai_queue, non_pixiv_files)
 
                     # 1. Sweep all already-cached Danbooru misses via fast 48-ID artist batches first (t=0!)
-                    for aid, items_list in pre_cached_pixiv_groups:
+                    for aid, items_list in pixiv_pre_groups:
                         if not self.running or counters["px_ratelimited"]:
                             break
                         _sweep_artist_batch(aid, items_list)
@@ -5291,27 +5475,33 @@ class MasterCascadeTagWorker(QRunnable):
                 if pending_ai_fps and self.running:
                     _flush_ai_buf()
 
-            # Launch all parallel lanes simultaneously (Danbooru || Pixiv HTTP || Pixiv Wiki Normalizer || GPU AI)!
+            # Launch all parallel lanes simultaneously (Danbooru || [Gelbooru MD5] || Pixiv HTTP || Pixiv Wiki Normalizer || GPU AI)!
             t_dan = threading.Thread(target=_danbooru_lane, name="Cascade-Danbooru", daemon=True)
+            t_gel = threading.Thread(target=_gelbooru_lane, name="Cascade-Gelbooru", daemon=True) if gelbooru_active else None
             t_pxv = threading.Thread(target=_pixiv_lane, name="Cascade-Pixiv", daemon=True)
             t_norm = threading.Thread(target=_pixiv_norm_lane, name="Cascade-PixivNorm", daemon=True)
             t_ai = threading.Thread(target=_ai_lane, name="Cascade-AI", daemon=True)
             t_dan.start()
+            if t_gel is not None:
+                t_gel.start()
             t_pxv.start()
             t_norm.start()
             t_ai.start()
 
             t_dan.join()
+            if t_gel is not None:
+                t_gel.join()
             t_pxv.join()
             t_norm.join()
             t_ai.join()
 
-            total_tagged = counters["t1"] + counters["t2"] + counters["t3"]
+            total_tagged = counters["t1"] + counters["t1b"] + counters["t2"] + counters["t3"]
             total_elapsed = time.time() - start_time
             invalidate_tag_stats_cache(self.db_file)
+            gb_summary = f" | Gelbooru {counters['t1b']:,}" if (gelbooru_active or counters["t1b"] > 0) else ""
             _safe_emit(
                 self.signals.log,
-                f"🎉 3-Lane Parallel เสร็จสิ้น: Danbooru {counters['t1']:,} | Pixiv {counters['t2']:,} (Batch 48 ฮิต {counters['px_batch_hits']:,} ID) | AI {counters['t3']:,} ไฟล์ "
+                f"🎉 3-Lane Parallel เสร็จสิ้น: Danbooru {counters['t1']:,}{gb_summary} | Pixiv {counters['t2']:,} (Batch 48 ฮิต {counters['px_batch_hits']:,} ID) | AI {counters['t3']:,} ไฟล์ "
                 f"(รวม {total_tagged:,} ไฟล์ ใน {total_elapsed:.1f} วินาที)"
             )
             return total_tagged, counters["errors"], total_elapsed
@@ -5320,6 +5510,11 @@ class MasterCascadeTagWorker(QRunnable):
             if own_danbooru:
                 try:
                     danbooru_client.close()
+                except Exception:
+                    pass
+            if own_gelbooru:
+                try:
+                    gelbooru_client.close()
                 except Exception:
                     pass
 

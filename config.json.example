@@ -3,5 +3,7 @@
   "pixiv_cookie": "",
   "lightbox_bg_mode": "AUTO",
   "danbooru_username": "",
-  "danbooru_api_key": ""
+  "danbooru_api_key": "",
+  "gelbooru_user_id": "",
+  "gelbooru_api_key": ""
 }
