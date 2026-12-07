@@ -2349,6 +2349,39 @@ class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
             self.assertTrue(hasattr(dlg, "input_gelbooru_key"))
             self.assertTrue(hasattr(dlg, "btn_save_api_keys"))
             dlg.close()
+
+            # 5. Verify Danbooru 401 Unauthorized automatically falls back to anonymous & succeeds
+            from danbooru_api import DanbooruClient
+            dan = DanbooruClient(username="bad_user", api_key="bad_key", delay=0.0)
+            dan_calls = []
+
+            class FakeDanResp:
+                def __init__(self, code, payload):
+                    self.status_code = code
+                    self._payload = payload
+                    self.headers = {}
+                def json(self):
+                    return self._payload
+                def close(self):
+                    pass
+
+            def fake_dan_req(method, url, params=None, timeout=12, **kw):
+                dan_calls.append(dan.session.auth is not None)
+                if dan.session.auth is not None:
+                    return FakeDanResp(401, {"success": False, "message": "Access Denied"})
+                return FakeDanResp(200, [{
+                    "id": 42, "pixiv_id": 123456, "source": "https://i.pximg.net/img-original/img/123456_p0.png",
+                    "tag_string_character": "hatsune_miku", "tag_string_copyright": "vocaloid",
+                    "tag_string_general": "1girl", "rating": "g"
+                }])
+
+            dan.session.request = fake_dan_req
+            out = dan.fetch_posts_by_pixiv_ids(["123456"], include_general=True)
+            self.assertTrue(dan.auth_failed)
+            self.assertIsNone(dan.session.auth)
+            self.assertEqual(dan_calls, [True, False], "Should retry anonymously right after 401")
+            self.assertEqual(out["123456"][0]["characters"], ["hatsune_miku"])
+            dan.close()
         finally:
             import workers
             workers.close_all_thread_local_conns()

@@ -870,8 +870,9 @@ class DanbooruClient:
         if delay is not None:
             self.delay = max(0.2, float(delay))
         else:
-            self.delay = 0.25 if (self.username and self.api_key) else 0.75
+            self.delay = 0.35 if (self.username and self.api_key) else 0.75
 
+        self.auth_failed = False
         self.session = requests.Session()
         self._update_session_auth_and_headers()
 
@@ -942,16 +943,39 @@ class DanbooruClient:
                 with self._req_lock:
                     response = self.session.request(method, url, params=params, timeout=12, **kwargs)
 
+                if response.status_code == 401 and self.session.auth is not None:
+                    logger.warning("Danbooru 401 Unauthorized — invalid username/api_key; falling back to anonymous read.")
+                    try:
+                        response.close()
+                    except Exception:
+                        pass
+                    self.auth_failed = True
+                    self.session.auth = None
+                    self.delay = max(self.delay, 0.75)
+                    continue
+
                 if response.status_code == 429:
                     retry_after = response.headers.get("Retry-After")
-                    wait_time = float(retry_after) if retry_after else backoff
+                    try:
+                        wait_time = float(retry_after) if retry_after else backoff
+                    except Exception:
+                        wait_time = backoff
+                    try:
+                        response.close()
+                    except Exception:
+                        pass
                     logger.warning(f"Danbooru 429 User Throttled. Waiting {wait_time:.1f}s (Attempt {attempt+1}/{max_retries})")
                     time.sleep(wait_time)
                     backoff *= 2.0
                     continue
 
                 if response.status_code in (500, 502, 503, 504):
-                    logger.warning(f"Danbooru server error {response.status_code}. Retrying in {backoff:.1f}s...")
+                    code = response.status_code
+                    try:
+                        response.close()
+                    except Exception:
+                        pass
+                    logger.warning(f"Danbooru server error {code}. Retrying in {backoff:.1f}s...")
                     time.sleep(backoff)
                     backoff *= 1.5
                     continue
@@ -1033,15 +1057,12 @@ class DanbooruClient:
             f"*pixiv.net*/{aid}*",
             f"*pixiv.net*id={aid}*"
         ]
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        }
         for pattern in patterns:
             url = f"{self.SAFEBOORU_URL}/artists.json?search[url_matches]={pattern}"
             res = None
             try:
                 self._wait_rate_limit()
-                res = self.session.get(url, headers=headers, timeout=8)
+                res = self.session.get(url, timeout=8)
                 if res.status_code == 200:
                     data = res.json()
                     if isinstance(data, list) and len(data) > 0:
@@ -1108,12 +1129,14 @@ class DanbooruClient:
                 data = None
                 try:
                     res = self._request_with_retry("GET", f"{self.BASE_URL}/posts.json", params=params)
-                    if res and res.status_code == 200:
+                    if res is None:
+                        raise requests.RequestException("Danbooru request failed after retries")
+                    if res.status_code == 200:
                         parsed = res.json()
                         if isinstance(parsed, list):
                             data = parsed
-                except Exception as e:
-                    logger.debug(f"Error fetching Danbooru posts batch: {e}")
+                    elif res.status_code >= 500 or res.status_code == 429:
+                        raise requests.RequestException(f"Danbooru transient HTTP {res.status_code}")
                 finally:
                     if res is not None:
                         try: res.close()
