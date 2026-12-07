@@ -4798,8 +4798,10 @@ class MasterCascadeTagWorker(QRunnable):
                 f"คิว Pixiv รอเก็บตกทันที {len(cached_empty_missed):,} IDs || ไฟล์ไม่มีเลข Pixiv {len(non_pixiv_files):,} ไฟล์"
             )
 
-            # Unbounded pixiv_queue ensures Lane 1 (Danbooru) NEVER stalls behind Lane 2 (Pixiv per-ID pacing)
+            # Unbounded pixiv_queue & norm_queue ensure Lane 1 (Danbooru) and Lane 2A (Pixiv HTTP)
+            # NEVER stall behind downstream Wiki normalization or per-ID pacing
             pixiv_queue = queue.Queue()
+            norm_queue = queue.Queue()
             ai_queue = queue.Queue(maxsize=256)
 
             # -----------------------------------------------------------------
@@ -4865,7 +4867,7 @@ class MasterCascadeTagWorker(QRunnable):
                 px_req_cnt = 0
                 consecutive_429 = 0
                 pace_mult = 1.0
-                min_safe_mult = 0.90  # Ultra-Safe floor (~1.15s/req incl. breathers, ~50 req/min) to avoid Pixiv 429 overnight
+                min_safe_mult = 0.45  # AIMD floor (~0.55s/req = ~90-100 req/min); auto-locks higher floor on first 429
                 clean_streak = 0
                 pending_ok = {}  # iid -> (payload, fps)
                 deferred_single_items = deque()  # (artist_id, iid, fps) queued for polite per-ID R-18 lookup
@@ -4874,8 +4876,8 @@ class MasterCascadeTagWorker(QRunnable):
                     nonlocal consecutive_429, clean_streak, pace_mult
                     consecutive_429 = 0
                     clean_streak += 1
-                    # Conservative AIMD speedup: only nudge -0.05x after every 40 clean requests, never below min_safe_mult
-                    if clean_streak >= 40:
+                    # Smooth AIMD speedup: nudge -0.05x after every 30 clean requests down to min_safe_mult
+                    if clean_streak >= 30:
                         clean_streak = 0
                         if pace_mult > min_safe_mult:
                             pace_mult = max(min_safe_mult, round(pace_mult - 0.05, 3))
@@ -4906,8 +4908,8 @@ class MasterCascadeTagWorker(QRunnable):
                 def _polite_px_wait():
                     nonlocal last_px_ts, px_req_cnt
                     if last_px_ts > 0.0 and d_max > 0.0:
-                        if px_req_cnt > 0 and px_req_cnt % 30 == 0:
-                            gap = random.uniform(3.5, 5.5) * pace_mult
+                        if px_req_cnt > 0 and px_req_cnt % 60 == 0:
+                            gap = random.uniform(1.8, 2.8) * pace_mult
                         else:
                             gap = random.uniform(d_min, d_max) * pace_mult
                         elapsed_px = time.time() - last_px_ts
@@ -4915,51 +4917,11 @@ class MasterCascadeTagWorker(QRunnable):
                             self._interruptible_sleep(gap - elapsed_px)
 
                 def _flush_pending_ok():
+                    """Non-blocking handoff to Lane 2B Normalizer so Pixiv HTTP never stalls on Danbooru Wiki."""
                     if not pending_ok:
                         return
-                    payload_only = {k: v[0] for k, v in pending_ok.items()}
-                    norm_map = self._normalize_pixiv_batch(conn_p, cur_p, danbooru_client, local_ips_map, payload_only, now, local_vocab=local_vocab)
-                    px_rows = []
-                    ai_fallback = []
-                    for pid, (_, fps_for_pid) in pending_ok.items():
-                        ntags = norm_map.get(pid)
-                        if not ntags:
-                            ai_fallback.extend(fps_for_pid)
-                            continue
-                        chars = ntags["characters"]
-                        series = ntags["series"]
-                        general = ntags["general"]
-                        rating = ntags["rating"]
-                        for fp in fps_for_pid:
-                            for c in chars:
-                                px_rows.append((fp, c, 4, 0.98))
-                            for s in series:
-                                px_rows.append((fp, s, 3, 0.98))
-                            for g in general:
-                                px_rows.append((fp, g, 0, 0.90))
-                            px_rows.append((fp, rating, 5, 0.95))
-                            with self._stat_lock:
-                                counters["t2"] += 1
-                            _safe_emit(
-                                self.signals.item_tagged,
-                                fp,
-                                [(c, 0.98) for c in chars],
-                                [(s, 0.98) for s in series],
-                                [(g, 0.90) for g in general[:8]],
-                                rating
-                            )
-                            _advance_progress(fp)
-
-                    if px_rows:
-                        with self._db_lock:
-                            cur_p.executemany(
-                                "INSERT OR REPLACE INTO file_tags (path, tag_name, category, confidence) VALUES (?, ?, ?, ?)",
-                                px_rows
-                            )
-                            conn_p.commit()
+                    norm_queue.put(dict(pending_ok))
                     pending_ok.clear()
-                    if ai_fallback:
-                        _put_safe(ai_queue, ai_fallback)
 
                 def _sweep_artist_batch(artist_id, items_list):
                     """Stage 2A: Sweeps cached entries + 48-ID artist batch; fast-skips 404 deleted artists straight to AI."""
@@ -5175,6 +5137,74 @@ class MasterCascadeTagWorker(QRunnable):
                         px_session.close()
                     except Exception:
                         pass
+                    norm_queue.put(None)
+
+            # -----------------------------------------------------------------
+            # LANE 2B: PIXIV TAG NORMALIZER THREAD (Decoupled Wiki/SQLite Commit)
+            # Runs concurrently with Lane 2A so Pixiv HTTP fetching NEVER pauses
+            # waiting for Danbooru Wiki translations or SQLite batch commits.
+            # -----------------------------------------------------------------
+            def _pixiv_norm_lane():
+                conn_n = get_thread_local_conn(self.db_file, timeout=30.0)
+                cur_n = conn_n.cursor()
+                try:
+                    while True:
+                        try:
+                            batch_dict = norm_queue.get(timeout=0.25)
+                        except queue.Empty:
+                            if not self.running:
+                                break
+                            continue
+                        if batch_dict is None:
+                            break
+                        if not self.running:
+                            break
+                        payload_only = {k: v[0] for k, v in batch_dict.items()}
+                        norm_map = self._normalize_pixiv_batch(
+                            conn_n, cur_n, danbooru_client, local_ips_map,
+                            payload_only, now, local_vocab=local_vocab
+                        )
+                        px_rows = []
+                        ai_fallback = []
+                        for pid, (_, fps_for_pid) in batch_dict.items():
+                            ntags = norm_map.get(pid)
+                            if not ntags:
+                                ai_fallback.extend(fps_for_pid)
+                                continue
+                            chars = ntags["characters"]
+                            series = ntags["series"]
+                            general = ntags["general"]
+                            rating = ntags["rating"]
+                            for fp in fps_for_pid:
+                                for c in chars:
+                                    px_rows.append((fp, c, 4, 0.98))
+                                for s in series:
+                                    px_rows.append((fp, s, 3, 0.98))
+                                for g in general:
+                                    px_rows.append((fp, g, 0, 0.90))
+                                px_rows.append((fp, rating, 5, 0.95))
+                                with self._stat_lock:
+                                    counters["t2"] += 1
+                                _safe_emit(
+                                    self.signals.item_tagged,
+                                    fp,
+                                    [(c, 0.98) for c in chars],
+                                    [(s, 0.98) for s in series],
+                                    [(g, 0.90) for g in general[:8]],
+                                    rating
+                                )
+                                _advance_progress(fp)
+
+                        if px_rows:
+                            with self._db_lock:
+                                cur_n.executemany(
+                                    "INSERT OR REPLACE INTO file_tags (path, tag_name, category, confidence) VALUES (?, ?, ?, ?)",
+                                    px_rows
+                                )
+                                conn_n.commit()
+                        if ai_fallback:
+                            _put_safe(ai_queue, ai_fallback)
+                finally:
                     while True:
                         try:
                             ai_queue.put(None, timeout=0.2)
@@ -5234,16 +5264,19 @@ class MasterCascadeTagWorker(QRunnable):
                 if pending_ai_fps and self.running:
                     _flush_ai_buf()
 
-            # Launch all 3 parallel lanes simultaneously!
+            # Launch all parallel lanes simultaneously (Danbooru || Pixiv HTTP || Pixiv Wiki Normalizer || GPU AI)!
             t_dan = threading.Thread(target=_danbooru_lane, name="Cascade-Danbooru", daemon=True)
             t_pxv = threading.Thread(target=_pixiv_lane, name="Cascade-Pixiv", daemon=True)
+            t_norm = threading.Thread(target=_pixiv_norm_lane, name="Cascade-PixivNorm", daemon=True)
             t_ai = threading.Thread(target=_ai_lane, name="Cascade-AI", daemon=True)
             t_dan.start()
             t_pxv.start()
+            t_norm.start()
             t_ai.start()
 
             t_dan.join()
             t_pxv.join()
+            t_norm.join()
             t_ai.join()
 
             total_tagged = counters["t1"] + counters["t2"] + counters["t3"]

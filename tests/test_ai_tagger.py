@@ -2011,6 +2011,90 @@ class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
             workers.close_all_thread_local_conns()
             shutil.rmtree(temp_dir, ignore_errors=True)
 
+    def test_13_decoupled_pixiv_norm_lane_non_blocking_http(self):
+        import shutil
+        import threading
+        import time
+        from PIL import Image
+        from workers import MasterCascadeTagWorker
+
+        temp_dir = tempfile.mkdtemp()
+        temp_db = os.path.join(temp_dir, "decoupled_norm.db")
+        artist_dir = os.path.join(temp_dir, "88887777")
+        os.makedirs(artist_dir, exist_ok=True)
+        DatabaseSetup(temp_db)
+
+        files = []
+        for idx in range(16):
+            pid = f"880000{idx:02d}"
+            fp = os.path.join(artist_dir, f"{pid}_p0 - r18_sample_{idx}.png")
+            Image.new("RGB", (16, 16), (120, 140, 200)).save(fp)
+            files.append((pid, fp))
+
+        wiki_threads = []
+        wiki_started = threading.Event()
+        px_finish_ts = []
+
+        class SlowWikiDanbooru:
+            def fetch_posts_by_pixiv_ids(self, ids, cancel_check=None, include_general=False):
+                return {iid: [] for iid in ids}
+            def resolve_cjk_character_names_batch(self, names, cancel_check=None, **kw):
+                wiki_threads.append(threading.current_thread().name)
+                wiki_started.set()
+                time.sleep(0.35)
+                return {n: "hatsune_miku" for n in names}
+            def resolve_cjk_copyright_names_batch(self, names, cancel_check=None):
+                return {n: None for n in names}
+            def resolve_character_slugs_batch(self, slugs, cancel_check=None):
+                return set()
+
+        def mock_batch(aid, ids, session=None):
+            # Simulate anonymous batch omitting all R-18 works
+            return {"status": "ok", "works": {}}
+
+        def mock_single(iid, session=None):
+            px_finish_ts.append(time.monotonic())
+            return {
+                "status": "ok",
+                "illust_id": iid,
+                "x_restrict": 1,
+                "tags": [
+                    {"tag": "R-18", "en": ""},
+                    {"tag": f"未登録テストキャラ{iid[-2:]}", "en": ""},
+                ],
+            }
+
+        try:
+            worker = MasterCascadeTagWorker(
+                root_path=temp_dir,
+                db_file=temp_db,
+                use_gpu=False,
+                danbooru_client=SlowWikiDanbooru(),
+                pixiv_fetcher=mock_single,
+                pixiv_batch_fetcher=mock_batch,
+                pixiv_delay_range=(0.0, 0.0),
+                run_ai_tier=False,
+                pixiv_batch_only=False,
+            )
+            total_tagged, err_cnt, _ = worker.run_cascade()
+
+            self.assertEqual(total_tagged, 16, "All 16 R-18 files must be tagged cleanly through Lane 2B")
+            self.assertEqual(err_cnt, 0)
+            self.assertTrue(wiki_threads, "Wiki normalizer should have been called")
+            self.assertTrue(all(t == "Cascade-PixivNorm" for t in wiki_threads), f"Expected Cascade-PixivNorm thread, got {wiki_threads}")
+            # All 16 HTTP fetches should finish quickly without waiting for the 0.35s Wiki sleep at item #12!
+            http_span = max(px_finish_ts) - min(px_finish_ts)
+            self.assertLess(http_span, 0.25, f"Pixiv HTTP thread stalled on Wiki normalizer! span={http_span:.3f}s")
+
+            for _, fp in files:
+                t = get_file_tags(temp_db, fp)
+                self.assertEqual(t["rating"], "explicit")
+                self.assertIn("hatsune_miku", [c[0] for c in t["characters"]])
+        finally:
+            import workers
+            workers.close_all_thread_local_conns()
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
 class TestMainWindowAIIntegration(unittest.TestCase):
     def test_main_window_has_ai_tagger(self):
         window = PixivManagerApp()
