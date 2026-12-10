@@ -1377,6 +1377,8 @@ class PixivDownloaderWorker(QRunnable):
         self.signals = DownloadSignals()
         self.running = True
         self.session = None
+        self._cached_meta_by_id = {}
+        self._local_vocab = None
 
     def stop(self):
         self.running = False
@@ -1451,9 +1453,152 @@ class PixivDownloaderWorker(QRunnable):
         
             cursor.execute('INSERT OR REPLACE INTO file_index (path, filename, parent_folder, mtime, size, ctime) VALUES (?, ?, ?, ?, ?, ?)',
                            (filepath, filename, parent_folder, mtime, size, ctime))
+
+            # 3. Immediately auto-tag downloaded file in 0ms offline using cached Pixiv metadata + 63k Danbooru vocab
+            #    (raw pixiv_meta:{id} also remains permanently cached in danbooru_tag_cache!)
+            applied_cnt = self._apply_cached_pixiv_tags_offline(cursor, filepath)
             conn.commit()
+            if applied_cnt > 0:
+                invalidate_tag_stats_cache(self.db_file)
         except Exception:
             pass
+
+    def _apply_cached_pixiv_tags_offline(self, cursor, filepath):
+        """
+        Immediately classifies cached Pixiv tags for `filepath` in 0ms offline using
+        the 63k local Danbooru vocabulary + xRestrict rating and writes them to `file_tags`.
+        Zero extra HTTP requests; preserves raw `pixiv_meta:{id}` in `danbooru_tag_cache`.
+        """
+        try:
+            pinfo = parse_pixiv_filename_info(os.path.basename(filepath))
+            pid = pinfo.get("illust_id")
+            if not pid:
+                return 0
+
+            meta = self._cached_meta_by_id.get(pid)
+            if not isinstance(meta, dict):
+                cached = DanbooruTagResolverWorker._load_cache_entries(cursor, [f"pixiv_meta:{pid}"])
+                entry = cached.get(f"pixiv_meta:{pid}")
+                if entry and isinstance(entry[0], dict):
+                    meta = entry[0]
+            if not isinstance(meta, dict) or meta.get("status") != "ok":
+                return 0
+
+            if self._local_vocab is None:
+                self._local_vocab = load_local_danbooru_vocab()
+            vocab = self._local_vocab or {"characters": set(), "series": set(), "general": set(), "ips": {}}
+            local_ips = vocab.get("ips", {})
+
+            from query_parser import NSFW_EXPLICIT_TAGS, SENSITIVE_ECCHI_TAGS
+            explicit_set = set(NSFW_EXPLICIT_TAGS)
+            sensitive_set = set(SENSITIVE_ECCHI_TAGS)
+
+            chars, seen_c = [], set()
+            series, seen_s = [], set()
+            general, seen_g = [], set()
+            has_original = False
+            raw_r18 = int(meta.get("x_restrict") or 0) >= 1
+
+            for t in meta.get("tags") or ():
+                if not isinstance(t, dict):
+                    continue
+                raw = str(t.get("tag") or "").strip()
+                en = str(t.get("en") or "").strip()
+                raw_low = raw.lower()
+                if raw_low in ("r-18", "r-18g", "r18", "r18g"):
+                    raw_r18 = True
+                    continue
+                if raw in ("オリジナル", "原创", "原創", "오리지널", "자캐") or raw_low in ("original", "oc"):
+                    has_original = True
+                    continue
+
+                off_hit = classify_pixiv_tag_offline(raw, en, vocab)
+                if off_hit is not None:
+                    off_cat, off_tag = off_hit
+                    if off_cat == 4 and off_tag not in seen_c:
+                        seen_c.add(off_tag)
+                        chars.append(off_tag)
+                    elif off_cat == 3 and off_tag not in seen_s:
+                        seen_s.add(off_tag)
+                        series.append(off_tag)
+                    elif off_cat == 0 and off_tag not in seen_g:
+                        seen_g.add(off_tag)
+                        general.append(off_tag)
+                    continue
+
+                g_tag = normalize_pixiv_tag_to_general(raw, en)
+                if g_tag and g_tag not in seen_g:
+                    seen_g.add(g_tag)
+                    general.append(g_tag)
+
+            # 0ms offline title fallback for series / character hints if Pixiv tags missed them
+            title_txt = str(meta.get("title") or pinfo.get("title") or "").strip()
+            if title_txt:
+                cand = extract_character_candidates_from_title(title_txt)
+                if cand.get("is_original"):
+                    has_original = True
+                for sh in cand.get("series_hints") or ():
+                    if sh and sh not in seen_s:
+                        seen_s.add(sh)
+                        series.append(sh)
+                if not chars:
+                    active_s = list(series)
+                    for grp in cand.get("latin_groups") or ():
+                        mw = resolve_multiword_latin_group_offline(grp, active_s, vocab)
+                        if mw and mw not in seen_c:
+                            seen_c.add(mw)
+                            chars.append(mw)
+                    for sc in resolve_single_and_series_latin_offline(cand.get("single_latin_words") or [], active_s, vocab):
+                        if sc not in seen_c:
+                            seen_c.add(sc)
+                            chars.append(sc)
+
+            # Auto-enrich series from local PixAI ips map for matched characters
+            for c in chars:
+                for ip in local_ips.get(c, ()):
+                    if ip and ip not in seen_s:
+                        seen_s.add(ip)
+                        series.append(ip)
+
+            if has_original and not series:
+                seen_s.add("original")
+                series.append("original")
+
+            if raw_r18 or any(g in explicit_set for g in general):
+                rating = "explicit"
+            elif any(g in sensitive_set for g in general):
+                rating = "sensitive"
+            else:
+                rating = "general"
+
+            rows = []
+            for c in chars:
+                rows.append((filepath, c, 4, 0.98))
+            for s in series:
+                rows.append((filepath, s, 3, 0.98))
+            for g in general:
+                rows.append((filepath, g, 0, 0.90))
+            rows.append((filepath, rating, 5, 0.95))
+
+            cursor.executemany(
+                "INSERT OR REPLACE INTO file_tags (path, tag_name, category, confidence) VALUES (?, ?, ?, ?)",
+                rows
+            )
+
+            parts = []
+            if chars:
+                parts.append(", ".join(chars[:3]))
+            if series:
+                parts.append(f"[{', '.join(series[:2])}]")
+            parts.append(f"rating:{rating}")
+            _safe_emit(
+                self.signals.log,
+                f"   🏷️ Auto-tagged: {' '.join(parts)} ({len(rows)} tags, 0ms offline)"
+            )
+            return len(rows)
+        except Exception as e:
+            logging.debug(f"Could not auto-tag downloaded file {filepath}: {e}")
+            return 0
 
     def _cache_pixiv_illust_meta(self, ill_id, body):
         """
@@ -1485,6 +1630,7 @@ class PixivDownloaderWorker(QRunnable):
                 "ai_type": int(body.get("aiType") or 0),
                 "tags": parsed_tags,
             }
+            self._cached_meta_by_id[pid] = payload
             conn = get_thread_local_conn(self.db_file, timeout=10.0)
             cursor = conn.cursor()
             DanbooruTagResolverWorker._ensure_cache_table(cursor)
@@ -4616,7 +4762,12 @@ class MasterCascadeTagWorker(QRunnable):
         own_danbooru = self._external_danbooru_client is None
         danbooru_client = self._external_danbooru_client if self._external_danbooru_client is not None else DanbooruClient()
         own_gelbooru = self._external_gelbooru_client is None
-        gelbooru_client = self._external_gelbooru_client if self._external_gelbooru_client is not None else GelbooruClient()
+        if self._external_gelbooru_client is False:
+            gelbooru_client = None
+        elif self._external_gelbooru_client is not None:
+            gelbooru_client = self._external_gelbooru_client
+        else:
+            gelbooru_client = GelbooruClient()
         gelbooru_active = bool(gelbooru_client and gelbooru_client.is_configured)
         local_vocab = load_local_danbooru_vocab()
         local_ips_map = local_vocab.get("ips", {})

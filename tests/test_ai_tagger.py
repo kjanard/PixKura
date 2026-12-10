@@ -1167,6 +1167,7 @@ class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
                 model_key="wd-v1-4-convnext-v2",
                 threshold_mode="recommended",
                 danbooru_client=mock_dan,
+                gelbooru_client=False,
                 pixiv_fetcher=mock_pixiv_fetcher,
                 pixiv_delay_range=(0.0, 0.0),
                 run_ai_tier=True,
@@ -1208,6 +1209,7 @@ class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
                 db_file=temp_db,
                 use_gpu=False,
                 danbooru_client=mock_dan2,
+                gelbooru_client=False,
                 pixiv_fetcher=mock_pixiv_fetcher,
                 pixiv_delay_range=(0.0, 0.0),
                 run_ai_tier=True,
@@ -1289,6 +1291,7 @@ class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
                 model_key="wd-v1-4-convnext-v2",
                 threshold_mode="recommended",
                 danbooru_client=MockDanFast(),
+                gelbooru_client=False,
                 pixiv_fetcher=mock_single_fetcher,
                 pixiv_batch_fetcher=mock_batch_fetcher,
                 pixiv_delay_range=(0.0, 0.0),
@@ -1785,6 +1788,7 @@ class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
                 db_file=temp_db,
                 use_gpu=False,
                 danbooru_client=MockDanEmpty(),
+                gelbooru_client=False,
                 pixiv_fetcher=mock_single,
                 pixiv_batch_fetcher=mock_batch,
                 pixiv_delay_range=(0.0, 0.0),
@@ -1895,6 +1899,7 @@ class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
                 db_file=temp_db,
                 use_gpu=False,
                 danbooru_client=MockDanEmpty(),
+                gelbooru_client=False,
                 pixiv_fetcher=mock_single,
                 pixiv_batch_fetcher=mock_batch,
                 pixiv_delay_range=(0.0, 0.0),
@@ -1963,13 +1968,28 @@ class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
             saved_cnt = dl_worker._cache_pixiv_illust_meta("88881234", fake_r18_body)
             self.assertEqual(saved_cnt, 3)
 
-            # Create the downloaded image file on disk
+            # Create the downloaded image file on disk & register it just like download_image() does
             artist_dir = os.path.join(out_dir, "777001")
             os.makedirs(artist_dir, exist_ok=True)
             img_fp = os.path.join(artist_dir, "88881234_p0 - R18 Sample.png")
             Image.new("RGB", (32, 32), (120, 90, 150)).save(img_fp)
+            dl_worker.register_file_in_db(img_fp, "777001", "DemoArtist")
 
-            # 2. Run MasterCascadeTagWorker: MUST reuse cached pixiv_meta with ZERO Pixiv API calls!
+            # 1b. Verify file_tags is IMMEDIATELY populated right after download (0ms offline, 0 extra requests)
+            t_instant = get_file_tags(temp_db, img_fp)
+            self.assertEqual(t_instant["rating"], "explicit")
+            self.assertIn("hatsune_miku", [c[0] for c in t_instant["characters"]])
+            self.assertIn("breasts", [g[0] for g in t_instant["general"]])
+
+            # 1c. Verify raw pixiv_meta:{id} ALSO remains permanently in danbooru_tag_cache!
+            conn_chk = sqlite3.connect(temp_db)
+            cached_raw = DanbooruTagResolverWorker._load_cache_entries(conn_chk.cursor(), ["pixiv_meta:88881234"])
+            conn_chk.close()
+            self.assertIn("pixiv_meta:88881234", cached_raw)
+
+            # 2. Even after clearing file_tags, MasterCascadeTagWorker MUST reuse cached pixiv_meta with 0 Pixiv calls!
+            from database import clear_all_ai_tags
+            clear_all_ai_tags(temp_db)
             px_called = {"batch": 0, "single": 0}
 
             class MockDanMiss:
@@ -1995,6 +2015,7 @@ class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
                 db_file=temp_db,
                 use_gpu=False,
                 danbooru_client=MockDanMiss(),
+                gelbooru_client=False,
                 pixiv_fetcher=fail_single,
                 pixiv_batch_fetcher=fail_batch,
                 pixiv_delay_range=(0.0, 0.0),
@@ -2072,6 +2093,7 @@ class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
                 db_file=temp_db,
                 use_gpu=False,
                 danbooru_client=SlowWikiDanbooru(),
+                gelbooru_client=False,
                 pixiv_fetcher=mock_single,
                 pixiv_batch_fetcher=mock_batch,
                 pixiv_delay_range=(0.0, 0.0),
@@ -2149,6 +2171,7 @@ class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
                 db_file=temp_db,
                 use_gpu=False,
                 danbooru_client=MockDanEmpty(),
+                gelbooru_client=False,
                 pixiv_fetcher=mock_single_stop,
                 pixiv_batch_fetcher=mock_batch,
                 pixiv_delay_range=(0.0, 0.0),
@@ -2178,6 +2201,7 @@ class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
                 db_file=temp_db,
                 use_gpu=False,
                 danbooru_client=MockDanEmpty(),
+                gelbooru_client=False,
                 pixiv_fetcher=mock_single_ok,
                 pixiv_batch_fetcher=mock_batch,
                 pixiv_delay_range=(0.0, 0.0),
