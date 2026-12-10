@@ -39,10 +39,11 @@ All notable changes to the PixKura project will be documented in this file.
 ### Fixed & Optimized
 * **Redesigned 2-Tab `AiTagDialog` (`860×740`) (`ai_tag_dialog.py`)**:
   * Reorganized into `🎯 ตั้งค่าการสแกน (Scan Setup)` and `⚙️ ฮาร์ดแวร์ & สำรองข้อมูล (Advanced)` tabs, eliminating Thai text clipping, cramped ComboBoxes, button truncation, and Qt `&` mnemonic underline artifacts.
-* **Precision Hardening on Single-Word Character & Series Matching (`danbooru_api.py`, `workers.py`)**:
+* **Precision Hardening on Single-Word Character, OC/Original & Pixiv Tag Matching (`danbooru_api.py`, `workers.py`)**:
   * Excluded tokens inside multi-word Latin phrases, explicit OC/Original titles, common Western names/nouns, CJK-glued acronyms (`ガンダムFF`), and generic English phrases (`With You`, `Do It Yourself`) while stripping matched series phrases before character name parsing (`Chainsaw Man Mitaka Asa` → `chainsaw_man` + `mitaka_asa`).
+  * Added `is_pixiv_original_tag()` recognizing `OC`/`oc`, `オリキャラ`, `一次創作`, `オリジナル50users入り` bookmark milestones, and `原创`/`자캐` as `series: original` (preventing `oc` from polluting general tags), plus `is_false_generic_franchise_char()` preventing generic RPG class/weapon Pixiv nouns (`剣士`, `エペ`, `騎士`, etc.) from mis-matching franchise characters (`swordsman_(ragnarok_online)`, `epee_(azur_lane)`) on OC/unrelated works while still allowing them when the matching series tag is present.
 * **Automated Unit Test Expansion (`tests/test_ai_tagger.py`, `tests/test_query_parser.py`)**:
-  * Expanded test suite from `42` to **66 passing unit tests** covering calibrated thresholds, 3-lane parallel cascade, Lane 1B Gelbooru MD5 interceptor & DPAPI API key persistence, 2-stage Pixiv batch-first sweep, `pixiv_batch_checked:` 0ms resume cache & `>= 4` batch threshold, decoupled Lane 2B Pixiv Wiki normalizer, 404 deleted-artist fast-skip, AIMD speed probe & 429 retry, zero-extra-request downloader tag caching, offline 63k vocab, full `EN / JP / CN / KO` smart filename/series/OC rules, `Speed Duo 2-in-1`, and isolated temp DB testing.
+  * Expanded test suite from `42` to **67 passing unit tests** covering calibrated thresholds, 3-lane parallel cascade, Lane 1B Gelbooru MD5 interceptor & DPAPI API key persistence, 2-stage Pixiv batch-first sweep, `pixiv_batch_checked:` 0ms resume cache & `>= 4` batch threshold, decoupled Lane 2B Pixiv Wiki normalizer, 404 deleted-artist fast-skip, AIMD speed probe & 429 retry, instant offline auto-tagging on download, OC/Original & generic-noun false-character guards, offline 63k vocab, full `EN / JP / CN / KO` smart filename/series/OC rules, `Speed Duo 2-in-1`, and isolated temp DB testing.
 
 ---
 

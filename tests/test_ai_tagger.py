@@ -2411,6 +2411,142 @@ class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
             workers.close_all_thread_local_conns()
             shutil.rmtree(temp_dir, ignore_errors=True)
 
+    def test_16_pixiv_oc_original_and_generic_noun_char_guard(self):
+        import shutil
+        from workers import (
+            MasterCascadeTagWorker, PixivDownloaderWorker, DanbooruTagResolverWorker,
+            is_pixiv_original_tag, is_false_generic_franchise_char, load_local_danbooru_vocab,
+        )
+
+        # 1. Verify OC / Original tag variants (including Pixiv bookmark milestones)
+        for raw, en in [
+            ("OC", ""), ("oc", ""), ("オリジナル", "original"), ("オリキャラ", "Original Character"),
+            ("一次創作", "Original"), ("オリジナル50users入り", ""), ("オリジナル1000users入り", ""),
+            ("原创", ""), ("자캐", ""),
+        ]:
+            self.assertTrue(is_pixiv_original_tag(raw, en), f"Expected original tag for ({raw!r}, {en!r})")
+        self.assertFalse(is_pixiv_original_tag("初音ミク", "Hatsune Miku"))
+
+        # 2. Verify generic noun & OC franchise-character guard directly
+        self.assertTrue(is_false_generic_franchise_char("剣士", "swordsman", "swordsman_(ragnarok_online)", True, set()))
+        self.assertTrue(is_false_generic_franchise_char("剣士", "swordsman", "swordsman_(ragnarok_online)", False, set()))
+        self.assertTrue(is_false_generic_franchise_char("エペ", "", "epee_(azur_lane)", True, set()))
+        self.assertTrue(is_false_generic_franchise_char("エペ", "", "epee_(azur_lane)", False, set()))
+        # Confirmed series MUST still pass!
+        self.assertFalse(is_false_generic_franchise_char("剣士", "swordsman", "swordsman_(ragnarok_online)", False, {"ragnarok_online"}))
+        self.assertFalse(is_false_generic_franchise_char("エペ", "", "epee_(azur_lane)", False, {"azur_lane"}))
+        self.assertFalse(is_false_generic_franchise_char("ワス先輩", "", "wasu_(madoka_magica)", False, {"mahou_shoujo_madoka_magica"}))
+
+        # 3. End-to-end _normalize_pixiv_batch regression test on real folder 100502107 patterns
+        temp_dir = tempfile.mkdtemp()
+        temp_db = os.path.join(temp_dir, "oc_guard.db")
+        DatabaseSetup(temp_db)
+
+        class MockWikiClient:
+            def resolve_cjk_character_names_batch(self, names, cancel_check=None, **kw):
+                mapping = {
+                    "剣士": "swordsman_(ragnarok_online)",
+                    "エペ": "epee_(azur_lane)",
+                    "ワス先輩": "wasu_(madoka_magica)",
+                }
+                return {n: mapping.get(n) for n in names}
+            def resolve_cjk_copyright_names_batch(self, names, cancel_check=None):
+                mapping = {
+                    "ラグナロクオンライン": "ragnarok_online",
+                    "魔法少女まどか☆マギカ": "mahou_shoujo_madoka_magica",
+                }
+                return {n: mapping.get(n) for n in names}
+            def resolve_character_slugs_batch(self, slugs, cancel_check=None):
+                return set()
+
+        try:
+            conn = sqlite3.connect(temp_db)
+            cur = conn.cursor()
+            DanbooruTagResolverWorker._ensure_cache_table(cur)
+            conn.commit()
+            worker = MasterCascadeTagWorker(db_file=temp_db, use_gpu=False, gelbooru_client=False)
+            vocab = load_local_danbooru_vocab()
+
+            payloads = {
+                # OC with '剣士' + 'OC' -> MUST be series=['original'], chars=[], general includes 'swordsman'
+                "126368653": {
+                    "status": "ok", "illust_id": "126368653", "x_restrict": 0,
+                    "tags": [{"tag": "剣士", "en": "swordsman"}, {"tag": "騎士", "en": "knight"}, {"tag": "OC", "en": ""}],
+                },
+                # Aoi 2 remake with '剣士' (no OC tag) -> MUST NOT match swordsman_(ragnarok_online)!
+                "126204578": {
+                    "status": "ok", "illust_id": "126204578", "x_restrict": 0,
+                    "tags": [{"tag": "剣士", "en": "swordsman"}, {"tag": "レイピア", "en": "rapier"}],
+                },
+                # Fencer OC with 'エペ' + 'oc' -> MUST be series=['original'], chars=[] (NOT epee_(azur_lane)!)
+                "128417637": {
+                    "status": "ok", "illust_id": "128417637", "x_restrict": 0,
+                    "tags": [{"tag": "oc", "en": ""}, {"tag": "エペ", "en": ""}, {"tag": "フェンシング", "en": "fencing"}],
+                },
+                # Bookmark-milestone OC tag 'オリジナル50users入り' -> MUST set series=['original']!
+                "148841605": {
+                    "status": "ok", "illust_id": "148841605", "x_restrict": 0,
+                    "tags": [{"tag": "青髪", "en": "blue hair"}, {"tag": "オリジナル50users入り", "en": ""}],
+                },
+                # Genuine Ragnarok Online fanart -> MUST keep swordsman_(ragnarok_online)!
+                "99900001": {
+                    "status": "ok", "illust_id": "99900001", "x_restrict": 0,
+                    "tags": [{"tag": "ラグナロクオンライン", "en": "Ragnarok Online"}, {"tag": "剣士", "en": "swordsman"}],
+                },
+                # Genuine Madoka Magica fanart -> MUST keep wasu_(madoka_magica)!
+                "150146713": {
+                    "status": "ok", "illust_id": "150146713", "x_restrict": 0,
+                    "tags": [{"tag": "魔法少女まどか☆マギカ", "en": "Puella Magi Madoka Magica"}, {"tag": "ワス先輩", "en": ""}],
+                },
+            }
+
+            norm = worker._normalize_pixiv_batch(conn, cur, MockWikiClient(), vocab.get("ips", {}), payloads, 1000.0, local_vocab=vocab)
+            conn.close()
+
+            self.assertEqual(norm["126368653"]["characters"], [])
+            self.assertEqual(norm["126368653"]["series"], ["original"])
+            self.assertIn("swordsman", norm["126368653"]["general"])
+            self.assertNotIn("oc", norm["126368653"]["general"])
+
+            self.assertEqual(norm["126204578"]["characters"], [])
+            self.assertIn("swordsman", norm["126204578"]["general"])
+
+            self.assertEqual(norm["128417637"]["characters"], [])
+            self.assertEqual(norm["128417637"]["series"], ["original"])
+
+            self.assertEqual(norm["148841605"]["series"], ["original"])
+
+            self.assertIn("swordsman_(ragnarok_online)", norm["99900001"]["characters"])
+            self.assertIn("ragnarok_online", norm["99900001"]["series"])
+
+            self.assertIn("wasu_(madoka_magica)", norm["150146713"]["characters"])
+            self.assertIn("mahou_shoujo_madoka_magica", norm["150146713"]["series"])
+
+            # 4. Verify PixivDownloaderWorker instant auto-tagging sets series=['original'] for OC & bookmark-milestone tags
+            out_dir = os.path.join(temp_dir, "lib", "100502107")
+            os.makedirs(out_dir, exist_ok=True)
+            fp_oc = os.path.join(out_dir, "133113584_p0 - Aoi9.png")
+            Image.new("RGB", (16, 16), (90, 120, 180)).save(fp_oc)
+            dl = PixivDownloaderWorker("ILLUST", "133113584", os.path.join(temp_dir, "lib"), db_file=temp_db)
+            dl._cache_pixiv_illust_meta("133113584", {
+                "illustId": "133113584", "illustTitle": "Aoi9", "xRestrict": 0, "aiType": 1,
+                "tags": {"tags": [
+                    {"tag": "oc", "translation": {}},
+                    {"tag": "青髪", "translation": {"en": "blue hair"}},
+                    {"tag": "鎧", "translation": {"en": "armor"}},
+                ]},
+            })
+            dl.register_file_in_db(fp_oc, "100502107", "yuu")
+            t_oc = get_file_tags(temp_db, fp_oc)
+            self.assertEqual([s[0] for s in t_oc["series"]], ["original"])
+            self.assertEqual(t_oc["characters"], [])
+            self.assertIn("blue_hair", [g[0] for g in t_oc["general"]])
+            self.assertNotIn("oc", [g[0] for g in t_oc["general"]])
+        finally:
+            import workers
+            workers.close_all_thread_local_conns()
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
 class TestMainWindowAIIntegration(unittest.TestCase):
     def test_main_window_has_ai_tagger(self):
         window = PixivManagerApp()

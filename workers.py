@@ -1499,6 +1499,20 @@ class PixivDownloaderWorker(QRunnable):
             has_original = False
             raw_r18 = int(meta.get("x_restrict") or 0) >= 1
 
+            # Pass 1: Pre-scan OC/original markers & series across all tags so tag ordering never matters
+            pre_series = set()
+            for t in meta.get("tags") or ():
+                if not isinstance(t, dict):
+                    continue
+                raw0 = str(t.get("tag") or "").strip()
+                en0 = str(t.get("en") or "").strip()
+                if is_pixiv_original_tag(raw0, en0):
+                    has_original = True
+                    continue
+                off0 = classify_pixiv_tag_offline(raw0, en0, vocab)
+                if off0 is not None and off0[0] == 3:
+                    pre_series.add(off0[1])
+
             for t in meta.get("tags") or ():
                 if not isinstance(t, dict):
                     continue
@@ -1508,23 +1522,27 @@ class PixivDownloaderWorker(QRunnable):
                 if raw_low in ("r-18", "r-18g", "r18", "r18g"):
                     raw_r18 = True
                     continue
-                if raw in ("オリジナル", "原创", "原創", "오리지널", "자캐") or raw_low in ("original", "oc"):
+                if is_pixiv_original_tag(raw, en):
                     has_original = True
                     continue
 
                 off_hit = classify_pixiv_tag_offline(raw, en, vocab)
                 if off_hit is not None:
                     off_cat, off_tag = off_hit
-                    if off_cat == 4 and off_tag not in seen_c:
-                        seen_c.add(off_tag)
-                        chars.append(off_tag)
+                    if off_cat == 4:
+                        if not is_false_generic_franchise_char(raw, en, off_tag, has_original, pre_series):
+                            if off_tag not in seen_c:
+                                seen_c.add(off_tag)
+                                chars.append(off_tag)
+                            continue
                     elif off_cat == 3 and off_tag not in seen_s:
                         seen_s.add(off_tag)
                         series.append(off_tag)
+                        continue
                     elif off_cat == 0 and off_tag not in seen_g:
                         seen_g.add(off_tag)
                         general.append(off_tag)
-                    continue
+                        continue
 
                 g_tag = normalize_pixiv_tag_to_general(raw, en)
                 if g_tag and g_tag not in seen_g:
@@ -3095,6 +3113,110 @@ def classify_pixiv_tag_offline(raw_tag: str, en_trans: str, vocab: dict):
     return None
 
 
+_PIXIV_ORIGINAL_EXACT = {
+    "original", "oc", "original_character", "original character", "original work",
+    "オリジナル", "オリキャラ", "オリジナルキャラクター", "オリジナルキャラ",
+    "一次創作", "創作", "創作男女", "創作百合", "創作bl", "オリジナル漫画",
+    "原创", "原創", "오리지널", "자캐", "창작",
+}
+_PIXIV_ORIGINAL_USERS_RE = re.compile(r'^(?:オリジナル|創作|一次創作)\d+users入り$', re.IGNORECASE)
+
+_GENERIC_CHAR_BASE_BLOCKLIST = {
+    # RPG classes, occupations, fantasy archetypes & generic titles
+    "swordsman", "swordswoman", "knight", "female_knight", "archer", "mage", "wizard",
+    "witch", "priest", "priestess", "cleric", "healer", "paladin", "warrior", "fighter",
+    "monk", "thief", "rogue", "assassin", "ninja", "samurai", "lancer", "rider", "caster",
+    "berserker", "saber", "shielder", "ruler", "avenger", "gunner", "sniper", "ranger",
+    "hunter", "bard", "dancer", "alchemist", "merchant", "blacksmith", "summoner",
+    "necromancer", "valkyrie", "hero", "heroine", "princess", "prince", "queen", "king",
+    "maid", "butler", "nurse", "doctor", "teacher", "student", "sister", "nun", "shrine_maiden",
+    "miko", "idol", "angel", "demon", "devil", "vampire", "dragon", "elf", "fairy", "goblin",
+    "slime", "ghost", "zombie", "pirate", "soldier", "commander", "captain", "admiral",
+    "fencer", "gladiator", "crusader", "templar", "druid", "shaman", "warlock", "sorcerer",
+    # Weapons, fencing terms & everyday nouns that collide with shipgirl/game character names
+    "epee", "sabre", "foil", "rapier", "katana", "sword", "spear", "lance", "bow",
+    "dagger", "axe", "hammer", "staff", "wand", "shield", "rifle", "pistol", "revolver",
+    "shotgun", "cannon", "anchor", "crown", "rose", "lily", "iris", "sakura",
+}
+
+_GENERIC_CJK_CHAR_BLOCKLIST = {
+    "剣士", "女剣士", "騎士", "女騎士", "エペ", "サーブル", "サーベル", "フルーレ", "レイピア",
+    "魔法使い", "魔女", "勇者", "魔王", "聖職者", "僧侶", "司祭", "神官", "弓兵", "弓使い",
+    "忍者", "侍", "武士", "メイド", "執事", "シスター", "修道女", "巫女", "天使", "悪魔",
+    "吸血鬼", "エルフ", "妖精", "姫", "王女", "王子", "女王", "アイドル", "生徒", "先生",
+    "医者", "看護師", "海賊", "兵士", "司令官", "提督", "艦長", "指揮官", "フェンサー",
+    "冒険者", "狩人", "ハンター", "暗殺者", "アサシン", "ランサー", "アーチャー", "セイバー",
+    "ライダー", "キャスター", "バーサーカー", "パラディン", "クルセイダー", "モンク", "シーフ",
+}
+
+
+def is_pixiv_original_tag(raw_tag: str, en_trans: str = "") -> bool:
+    """
+    Returns True if a Pixiv tag indicates an Original / OC illustration
+    (e.g. `OC`, `オリジナル`, `オリキャラ`, `一次創作`, `オリジナル50users入り`, `原创`, `자캐`).
+    """
+    raw = str(raw_tag or "").strip()
+    en = str(en_trans or "").strip().lower()
+    raw_low = raw.lower()
+    if raw_low in _PIXIV_ORIGINAL_EXACT or en in _PIXIV_ORIGINAL_EXACT:
+        return True
+    if raw and _PIXIV_ORIGINAL_USERS_RE.match(raw):
+        return True
+    if en.startswith("original") and ("bookmark" in en or "character" in en or "work" in en):
+        return True
+    return False
+
+
+def is_false_generic_franchise_char(
+    raw_tag: str,
+    en_trans: str,
+    matched_char: str,
+    has_original: bool,
+    detected_series: set,
+) -> bool:
+    """
+    Guards against false-positive franchise character matches from generic Pixiv words
+    (e.g. `剣士` -> `swordsman_(ragnarok_online)` or `エペ` -> `epee_(azur_lane)`).
+    Returns True if `matched_char` should be REJECTED as a false positive.
+    """
+    mc = str(matched_char or "").strip().lower()
+    if not mc or "_(" not in mc or not mc.endswith(")"):
+        return False
+
+    idx_p = mc.rfind("_(")
+    base_name = mc[:idx_p]
+    series_suf = mc[idx_p + 2:-1]
+
+    # Check if the artwork's detected series actually confirms this franchise
+    series_confirmed = False
+    for s in detected_series or ():
+        sl = str(s or "").strip().lower()
+        if not sl or sl == "original":
+            continue
+        if sl == series_suf or series_suf in sl or sl in series_suf:
+            series_confirmed = True
+            break
+
+    if series_confirmed:
+        return False
+
+    # 1. Explicit OC / Original work without any matching franchise tag -> reject franchise character guess
+    if has_original:
+        return True
+
+    # 2. Generic RPG class / occupation / weapon noun without matching franchise series tag -> reject!
+    raw_clean = str(raw_tag or "").strip()
+    en_slug = "_".join(str(en_trans or "").strip().lower().split())
+    if (
+        base_name in _GENERIC_CHAR_BASE_BLOCKLIST
+        or raw_clean in _GENERIC_CJK_CHAR_BLOCKLIST
+        or en_slug in _GENERIC_CHAR_BASE_BLOCKLIST
+    ):
+        return True
+
+    return False
+
+
 class DanbooruTagResolverWorker(QRunnable):
     """
     Safe Danbooru-only resolver for Unknown Character images (zero Pixiv API requests):
@@ -4506,7 +4628,7 @@ class MasterCascadeTagWorker(QRunnable):
                 raw = str(t.get("tag") or "").strip()
                 en = str(t.get("en") or "").strip()
                 raw_low = raw.lower()
-                if not raw or raw_low in ("r-18", "r-18g", "r18", "r18g") or raw in ("オリジナル",) or raw_low == "original":
+                if not raw or raw_low in ("r-18", "r-18g", "r18", "r18g") or is_pixiv_original_tag(raw, en):
                     continue
 
                 pair_key = (raw, en)
@@ -4634,6 +4756,27 @@ class MasterCascadeTagWorker(QRunnable):
             has_original = False
             raw_r18 = int(payload.get("x_restrict") or 0) >= 1
 
+            # Pass 1 (0ms pre-scan): detect OC/Original markers and series hints across ALL tags
+            # before classifying characters so generic nouns (`剣士`, `エペ`) never mis-match franchises!
+            pre_series = set()
+            for t in payload.get("tags") or []:
+                raw0 = str(t.get("tag") or "").strip()
+                en0 = str(t.get("en") or "").strip()
+                if is_pixiv_original_tag(raw0, en0):
+                    has_original = True
+                    continue
+                off0 = offline_hits.get((raw0, en0))
+                if off0 is not None and off0[0] == 3:
+                    pre_series.add(off0[1])
+                ser0 = cjk_series_map.get(raw0)
+                if ser0:
+                    pre_series.add(ser0)
+                for hint_txt in (raw0, en0):
+                    if hint_txt:
+                        for sh in extract_character_candidates_from_title(hint_txt).get("series_hints") or ():
+                            pre_series.add(sh)
+
+            # Pass 2: Full classification with OC & generic-noun franchise guard active
             for t in payload.get("tags") or []:
                 raw = str(t.get("tag") or "").strip()
                 en = str(t.get("en") or "").strip()
@@ -4641,7 +4784,7 @@ class MasterCascadeTagWorker(QRunnable):
                 if raw_low in ("r-18", "r-18g", "r18", "r18g"):
                     raw_r18 = True
                     continue
-                if raw in ("オリジナル",) or raw_low == "original":
+                if is_pixiv_original_tag(raw, en):
                     has_original = True
                     continue
 
@@ -4650,14 +4793,15 @@ class MasterCascadeTagWorker(QRunnable):
                 if off_hit is not None:
                     off_cat, off_tag = off_hit
                     if off_cat == 4:
-                        if off_tag not in seen_c:
-                            seen_c.add(off_tag)
-                            chars.append(off_tag)
-                            for ip_s in local_ips_map.get(off_tag, ()):
-                                if ip_s not in seen_s:
-                                    seen_s.add(ip_s)
-                                    series.append(ip_s)
-                        continue
+                        if not is_false_generic_franchise_char(raw, en, off_tag, has_original, pre_series):
+                            if off_tag not in seen_c:
+                                seen_c.add(off_tag)
+                                chars.append(off_tag)
+                                for ip_s in local_ips_map.get(off_tag, ()):
+                                    if ip_s not in seen_s:
+                                        seen_s.add(ip_s)
+                                        series.append(ip_s)
+                            continue
                     elif off_cat == 3:
                         if off_tag not in seen_s:
                             seen_s.add(off_tag)
@@ -4678,6 +4822,9 @@ class MasterCascadeTagWorker(QRunnable):
                         if collapsed:
                             matched_char = collapsed
                             break
+
+                if matched_char and is_false_generic_franchise_char(raw, en, matched_char, has_original, pre_series):
+                    matched_char = None
 
                 if matched_char:
                     if matched_char not in seen_c:
