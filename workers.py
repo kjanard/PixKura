@@ -1530,7 +1530,7 @@ class PixivDownloaderWorker(QRunnable):
                 if off_hit is not None:
                     off_cat, off_tag = off_hit
                     if off_cat == 4:
-                        if not is_false_generic_franchise_char(raw, en, off_tag, has_original, pre_series):
+                        if not is_false_generic_franchise_char(raw, en, off_tag, has_original, pre_series, local_ips):
                             if off_tag not in seen_c:
                                 seen_c.add(off_tag)
                                 chars.append(off_tag)
@@ -3130,23 +3130,29 @@ _GENERIC_CHAR_BASE_BLOCKLIST = {
     "hunter", "bard", "dancer", "alchemist", "merchant", "blacksmith", "summoner",
     "necromancer", "valkyrie", "hero", "heroine", "princess", "prince", "queen", "king",
     "maid", "butler", "nurse", "doctor", "teacher", "student", "sister", "nun", "shrine_maiden",
-    "miko", "idol", "angel", "demon", "devil", "vampire", "dragon", "elf", "fairy", "goblin",
-    "slime", "ghost", "zombie", "pirate", "soldier", "commander", "captain", "admiral",
-    "fencer", "gladiator", "crusader", "templar", "druid", "shaman", "warlock", "sorcerer",
-    # Weapons, fencing terms & everyday nouns that collide with shipgirl/game character names
-    "epee", "sabre", "foil", "rapier", "katana", "sword", "spear", "lance", "bow",
+    "miko", "idol", "angel", "demon", "devil", "vampire", "dragon", "elf", "dark_elf",
+    "fairy", "goblin", "slime", "ghost", "zombie", "pirate", "soldier", "commander",
+    "captain", "admiral", "fencer", "gladiator", "crusader", "templar", "druid", "shaman",
+    "warlock", "sorcerer", "succubus", "incubus", "sage", "picnicker", "trainer",
+    "producer", "master", "sensei", "monster", "gothic",
+    # Clothing, weapons, fencing terms & everyday nouns colliding with game/anime characters
+    "garterbelt", "garter_belt", "brief", "briefs",
+    "epee", "fleuret", "sabre", "foil", "rapier", "katana", "sword", "spear", "lance", "bow",
     "dagger", "axe", "hammer", "staff", "wand", "shield", "rifle", "pistol", "revolver",
     "shotgun", "cannon", "anchor", "crown", "rose", "lily", "iris", "sakura",
+    "usagi", "bunny", "cat", "neko", "dog", "inu", "wolf", "fox", "kitsune", "bear", "orc", "oni",
 }
 
 _GENERIC_CJK_CHAR_BLOCKLIST = {
     "剣士", "女剣士", "騎士", "女騎士", "エペ", "サーブル", "サーベル", "フルーレ", "レイピア",
     "魔法使い", "魔女", "勇者", "魔王", "聖職者", "僧侶", "司祭", "神官", "弓兵", "弓使い",
     "忍者", "侍", "武士", "メイド", "執事", "シスター", "修道女", "巫女", "天使", "悪魔",
-    "吸血鬼", "エルフ", "妖精", "姫", "王女", "王子", "女王", "アイドル", "生徒", "先生",
-    "医者", "看護師", "海賊", "兵士", "司令官", "提督", "艦長", "指揮官", "フェンサー",
-    "冒険者", "狩人", "ハンター", "暗殺者", "アサシン", "ランサー", "アーチャー", "セイバー",
-    "ライダー", "キャスター", "バーサーカー", "パラディン", "クルセイダー", "モンク", "シーフ",
+    "吸血鬼", "エルフ", "ダークエルフ", "妖精", "姫", "王女", "王子", "女王", "アイドル",
+    "生徒", "先生", "医者", "看護師", "ナース", "海賊", "兵士", "司令官", "提督", "艦長",
+    "指揮官", "フェンサー", "冒険者", "狩人", "ハンター", "暗殺者", "アサシン", "ランサー",
+    "アーチャー", "セイバー", "ライダー", "キャスター", "バーサーカー", "パラディン",
+    "クルセイダー", "モンク", "シーフ", "サキュバス", "スライム", "ガーターベルト",
+    "ブリーフ", "賢者", "うさぎ", "猫", "ゴシック", "モンスター", "リボルバー",
 }
 
 
@@ -3173,10 +3179,14 @@ def is_false_generic_franchise_char(
     matched_char: str,
     has_original: bool,
     detected_series: set,
+    local_ips_map: dict = None,
 ) -> bool:
     """
     Guards against false-positive franchise character matches from generic Pixiv words
-    (e.g. `剣士` -> `swordsman_(ragnarok_online)` or `エペ` -> `epee_(azur_lane)`).
+    (e.g. `剣士` -> `swordsman_(ragnarok_online)`, `エペ` -> `epee_(azur_lane)`,
+    `サキュバス` -> `succubus_(ff14)`, `ガーターベルト` -> `garterbelt_(psg)`).
+    Always preserves genuine Artist OCs (`aoi_sora_(pairan)`, `sayano_(yakob_labo)`)
+    and genuine franchise characters when the matching series is present.
     Returns True if `matched_char` should be REJECTED as a false positive.
     """
     mc = str(matched_char or "").strip().lower()
@@ -3186,25 +3196,29 @@ def is_false_generic_franchise_char(
     idx_p = mc.rfind("_(")
     base_name = mc[:idx_p]
     series_suf = mc[idx_p + 2:-1]
+    series_suf_norm = re.sub(r'[^a-z0-9_]+', '', series_suf)
 
-    # Check if the artwork's detected series actually confirms this franchise
-    series_confirmed = False
+    # Never reject known Artist OCs whose canonical series is `original`
+    char_ips = [str(x).strip().lower() for x in ((local_ips_map or {}).get(mc) or ()) if x]
+    if char_ips and all(x == "original" for x in char_ips):
+        return False
+
+    # Check if the artwork's detected series actually confirms this franchise (via suffix or ips)
     for s in detected_series or ():
         sl = str(s or "").strip().lower()
         if not sl or sl == "original":
             continue
-        if sl == series_suf or series_suf in sl or sl in series_suf:
-            series_confirmed = True
-            break
+        sl_norm = re.sub(r'[^a-z0-9_]+', '', sl)
+        if sl == series_suf or series_suf in sl or sl in series_suf or (series_suf_norm and (sl_norm == series_suf_norm or series_suf_norm in sl_norm)):
+            return False
+        for ip in char_ips:
+            if ip == "original":
+                continue
+            ip_norm = re.sub(r'[^a-z0-9_]+', '', ip)
+            if sl == ip or ip in sl or sl in ip or (ip_norm and (sl_norm == ip_norm or ip_norm in sl_norm)):
+                return False
 
-    if series_confirmed:
-        return False
-
-    # 1. Explicit OC / Original work without any matching franchise tag -> reject franchise character guess
-    if has_original:
-        return True
-
-    # 2. Generic RPG class / occupation / weapon noun without matching franchise series tag -> reject!
+    # Reject generic RPG class / occupation / clothing / weapon nouns when franchise is NOT confirmed!
     raw_clean = str(raw_tag or "").strip()
     en_slug = "_".join(str(en_trans or "").strip().lower().split())
     if (
@@ -4793,7 +4807,7 @@ class MasterCascadeTagWorker(QRunnable):
                 if off_hit is not None:
                     off_cat, off_tag = off_hit
                     if off_cat == 4:
-                        if not is_false_generic_franchise_char(raw, en, off_tag, has_original, pre_series):
+                        if not is_false_generic_franchise_char(raw, en, off_tag, has_original, pre_series, local_ips_map):
                             if off_tag not in seen_c:
                                 seen_c.add(off_tag)
                                 chars.append(off_tag)
@@ -4823,7 +4837,7 @@ class MasterCascadeTagWorker(QRunnable):
                             matched_char = collapsed
                             break
 
-                if matched_char and is_false_generic_franchise_char(raw, en, matched_char, has_original, pre_series):
+                if matched_char and is_false_generic_franchise_char(raw, en, matched_char, has_original, pre_series, local_ips_map):
                     matched_char = None
 
                 if matched_char:

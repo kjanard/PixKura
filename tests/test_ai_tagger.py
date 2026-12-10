@@ -2432,6 +2432,11 @@ class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
         self.assertTrue(is_false_generic_franchise_char("剣士", "swordsman", "swordsman_(ragnarok_online)", False, set()))
         self.assertTrue(is_false_generic_franchise_char("エペ", "", "epee_(azur_lane)", True, set()))
         self.assertTrue(is_false_generic_franchise_char("エペ", "", "epee_(azur_lane)", False, set()))
+        self.assertTrue(is_false_generic_franchise_char("サキュバス", "", "succubus_(ff14)", False, set()))
+        self.assertTrue(is_false_generic_franchise_char("ガーターベルト", "", "garterbelt_(psg)", True, set()))
+        # Genuine Artist OCs MUST NEVER be rejected even when has_original=True!
+        self.assertFalse(is_false_generic_franchise_char("蒼空", "", "aoi_sora_(pairan)", True, {"original"}))
+        self.assertFalse(is_false_generic_franchise_char("さやの", "", "sayano_(yakob_labo)", True, {"original"}))
         # Confirmed series MUST still pass!
         self.assertFalse(is_false_generic_franchise_char("剣士", "swordsman", "swordsman_(ragnarok_online)", False, {"ragnarok_online"}))
         self.assertFalse(is_false_generic_franchise_char("エペ", "", "epee_(azur_lane)", False, {"azur_lane"}))
