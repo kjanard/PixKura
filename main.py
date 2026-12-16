@@ -1570,12 +1570,12 @@ class PixivManagerApp(QMainWindow):
 
     def randomize_folder_covers(self):
         msgBox = QMessageBox(self)
-        msgBox.setWindowTitle("Randomize All Covers")
-        msgBox.setText("Select Randomize Mode:\n\n"
-                       "• Quick Scan: Checks for incomplete cover collages (folders with > 4 files showing blank spots) and regenerates them. Fast.\n"
-                       "• Full Rebuild: Regenerates cover collages for ALL folders from scratch. Slow.")
+        msgBox.setWindowTitle("Randomize / Upgrade Folder Covers")
+        msgBox.setText("Select Cover Mode:\n\n"
+                       "• Quick Upgrade (Recommended): ตรวจจับและอัปเกรดเฉพาะปกเก่าที่มีช่องดำว่าง (โฟลเดอร์ 1–3 รูป หรือปกไม่เต็ม) ให้เป็นปก Adaptive เต็มกรอบอย่างรวดเร็ว\n"
+                       "• Full Rebuild: สุ่มและสร้างปกใหม่ให้ทุกโฟลเดอร์ทั้งหมด (ใช้เวลานานกว่า)")
         
-        btn_quick = msgBox.addButton("Quick Scan (Recommended)", QMessageBox.ButtonRole.AcceptRole)
+        btn_quick = msgBox.addButton("Quick Upgrade (Recommended)", QMessageBox.ButtonRole.AcceptRole)
         btn_full = msgBox.addButton("Full Rebuild", QMessageBox.ButtonRole.RejectRole)
         btn_cancel = msgBox.addButton("Cancel", QMessageBox.ButtonRole.DestructiveRole)
         msgBox.setEscapeButton(btn_cancel)
@@ -1902,6 +1902,32 @@ class PixivManagerApp(QMainWindow):
                 idx = self.folders_model.index(row, 0)
                 self.folders_model.dataChanged.emit(idx, idx, [Qt.ItemDataRole.DecorationRole, Qt.ItemDataRole.DisplayRole])
 
+    @staticmethod
+    def _is_legacy_empty_quadrant_cover(qimg: QImage) -> bool:
+        """
+        Detects pre-V.34 2x2 folder covers that left empty dark (30,30,30) quadrants
+        on folders with 1-3 images by sampling 5 points in the bottom-right quadrant (<0.005ms).
+        """
+        if qimg is None or qimg.isNull() or qimg.width() < 230 or qimg.height() < 230:
+            return False
+        for px, py in ((140, 140), (180, 180), (220, 140), (140, 220), (220, 220)):
+            c = qimg.pixelColor(px, py)
+            if abs(c.red() - 30) > 8 or abs(c.green() - 30) > 8 or abs(c.blue() - 30) > 8:
+                return False
+        return True
+
+    def _queue_adaptive_cover_upgrade(self, aid: str):
+        if not self.current_folder:
+            return
+        folder_path = os.path.join(self.current_folder, str(aid))
+        if not os.path.isdir(folder_path):
+            return
+        w = ThumbnailGeneratorWorker(
+            aid, folder_path, DB_FILE, self.scan_gen_id, force_update=True
+        )
+        w.signals.folder_updated.connect(self.handle_folder_updated)
+        self.bg_pool.start(w)
+
     # === Smooth Buffer & LRU Cache (Folder View) ===
     def load_visible_folder_icons(self):
         try:
@@ -1938,6 +1964,7 @@ class PixivManagerApp(QMainWindow):
 
             buf_start = max(0, min_row - 50)
             buf_end = min(total_items, max_row + 120)
+            upgrade_end = min(total_items, max_row + 16)
 
             current_active_ids = set()
             changed_rows = []
@@ -1952,17 +1979,35 @@ class PixivManagerApp(QMainWindow):
                 self.folder_icon_lru[aid] = True
                 self.folder_icon_lru.move_to_end(aid)
 
+                decoded_qimg = None
                 if not item_dict.get('icon_loaded', False):
                     grid_blob = item_dict.get('grid_blob')
                     if grid_blob:
                         qimg = QImage.fromData(grid_blob)
                         if not qimg.isNull():
+                            decoded_qimg = qimg
                             profile_blob = item_dict.get('profile_blob')
                             if profile_blob:
                                 qimg = overlay_avatar_on_grid(qimg, profile_blob)
                             item_dict['icon'] = QIcon(QPixmap.fromImage(qimg))
                     item_dict['icon_loaded'] = True
                     changed_rows.append(r)
+
+                # Seamlessly auto-upgrade visible legacy 1-3 image covers (with empty dark quadrants) in background
+                if (
+                    min_row <= r < upgrade_end
+                    and self.current_folder
+                    and not item_dict.get('adaptive_upgraded', False)
+                    and int(item_dict.get('count') or 0) in (1, 2, 3)
+                ):
+                    item_dict['adaptive_upgraded'] = True
+                    check_img = decoded_qimg
+                    if check_img is None:
+                        grid_blob = item_dict.get('grid_blob')
+                        if grid_blob:
+                            check_img = QImage.fromData(grid_blob)
+                    if check_img is not None and self._is_legacy_empty_quadrant_cover(check_img):
+                        self._queue_adaptive_cover_upgrade(aid)
 
             if changed_rows:
                 min_c = min(changed_rows)

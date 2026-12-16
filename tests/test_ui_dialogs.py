@@ -557,6 +557,14 @@ class TestUIDialogs(unittest.TestCase):
             bio1 = io.BytesIO()
             img_1.save(bio1, "JPEG", quality=85)
             self.assertTrue(worker.check_if_cover_incomplete(bio1.getvalue(), stored_file_count=1))
+
+            # Verify fast QImage legacy detector used by live viewport auto-upgrader
+            from PyQt6.QtGui import QImage
+            from main import PixivManagerApp
+            q_legacy = QImage.fromData(bio.getvalue())
+            q_adaptive = QImage.fromData(bio1.getvalue())
+            self.assertTrue(PixivManagerApp._is_legacy_empty_quadrant_cover(q_legacy))
+            self.assertFalse(PixivManagerApp._is_legacy_empty_quadrant_cover(q_adaptive))
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
 
