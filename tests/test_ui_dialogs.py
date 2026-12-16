@@ -649,14 +649,21 @@ class TestUIDialogs(unittest.TestCase):
             self.assertEqual(win.list_folders.iconSize(), QSize(240, 240))
             self.assertEqual(win.list_detail.iconSize(), QSize(240, 240))
 
-            # 3. 1-Click SFW Lock
+            # 3. 1-Click SFW & NSFW Mutually Exclusive Toggles
             win.current_folder = ""  # Avoid scanning disk during unit test
             win.btn_sfw_lock.setChecked(True)
             self.assertEqual(win.rating_filter.currentData(), "SFW")
             self.assertFalse(win.rating_filter.isEnabled())
             self.assertFalse(win.filter_chips_bar.isHidden())
 
-            win.btn_sfw_lock.setChecked(False)
+            # Switching directly to NSFW must auto-unlock SFW and lock rating to NSFW
+            win.btn_nsfw_lock.setChecked(True)
+            self.assertFalse(win.btn_sfw_lock.isChecked())
+            self.assertEqual(win.rating_filter.currentData(), "NSFW")
+            self.assertFalse(win.rating_filter.isEnabled())
+            self.assertFalse(win.filter_chips_bar.isHidden())
+
+            win.btn_nsfw_lock.setChecked(False)
             self.assertTrue(win.rating_filter.isEnabled())
             self.assertEqual(win.rating_filter.currentData(), "ALL")
 
@@ -766,6 +773,333 @@ class TestUIDialogs(unittest.TestCase):
             self.assertIn("5 รายการ", dlg.lbl_queue_count.text())
         finally:
             dlg.close()
+
+    def test_v34_lightbox_zoom_actual_fit_rotate_chips_filmstrip_and_shortcuts(self):
+        """Verify upgraded LightboxViewerDialog zoom/fit/actual(1:1), rotation, tag chips, custom tag delete, filmstrip & Pixiv ID."""
+        import tempfile
+        import shutil
+        import sqlite3
+        from PIL import Image
+        from PyQt6.QtWidgets import QPushButton
+        from database import DatabaseSetup, get_file_tags
+        from lightbox_viewer import LightboxViewerDialog, ZoomableImageLabel, extract_pixiv_illust_id
+
+        # 1. Pixiv Illust ID extractor
+        self.assertEqual(extract_pixiv_illust_id("118496907_p0 - illustration.png"), "118496907")
+        self.assertEqual(extract_pixiv_illust_id("99887766_ugoira1920x1080.mp4"), "99887766")
+        self.assertIsNone(extract_pixiv_illust_id("random_wallpaper.png"))
+
+        # 2. ZoomableImageLabel real-pixel percentage, rotation, and pan clamping
+        z = ZoomableImageLabel()
+        z.resize(800, 600)
+        from PyQt6.QtGui import QPixmap, QImage
+        qim = QImage(1600, 1200, QImage.Format.Format_RGB32)
+        qim.fill(0x336699)
+        z.set_image(QPixmap.fromImage(qim))
+        self.assertEqual(z.view_mode, "FIT")
+        self.assertEqual(z.get_actual_zoom_percent(), 50)  # 800/1600 = 50%
+        self.assertFalse(z._is_pannable())
+
+        z.set_view_mode("ACTUAL")
+        self.assertEqual(z.get_actual_zoom_percent(), 100)
+        self.assertTrue(z._is_pannable())
+
+        z.set_actual_zoom_percent(200.0)
+        self.assertEqual(z.get_actual_zoom_percent(), 200)
+        self.assertEqual(z.view_mode, "CUSTOM")
+
+        z.rotate_cw()
+        self.assertEqual(z.rotation_deg, 90)
+        self.assertEqual(z._effective_image_size(), (1200, 1600))
+
+        # 3. Full Lightbox dialog: clickable tag chips, custom tag add/delete, filmstrip, slideshow
+        temp_dir = tempfile.mkdtemp(prefix="pixkura_lb_v34_")
+        try:
+            db_path = os.path.join(temp_dir, "lb.db")
+            DatabaseSetup(db_path)
+            p1 = os.path.join(temp_dir, "118496907_p0 - miku.png")
+            p2 = os.path.join(temp_dir, "random_sketch.png")
+            Image.new("RGB", (1200, 900), (60, 130, 220)).save(p1)
+            Image.new("RGB", (900, 1200), (220, 100, 150)).save(p2)
+
+            conn = sqlite3.connect(db_path)
+            conn.executemany(
+                "INSERT INTO file_tags (path, tag_name, category, confidence) VALUES (?, ?, ?, ?)",
+                [
+                    (p1, "hatsune_miku", 4, 0.99),
+                    (p1, "vocaloid", 3, 0.99),
+                    (p1, "general", 9, 0.99),
+                    (p1, "twintails", 0, 0.95),
+                    (p1, "wallpaper", 11, 1.0),
+                ],
+            )
+            conn.commit()
+            conn.close()
+
+            dlg = LightboxViewerDialog([p1, p2], current_index=0, db_file=db_path)
+            try:
+                self.assertTrue(dlg.btn_open_pixiv.isEnabled())
+                self.assertFalse(dlg.filmstrip_bar.isHidden())
+                self.assertTrue(dlg.btn_mode_fit.isChecked())
+
+                # Switch to 1:1 Actual Size via button
+                dlg.btn_mode_actual.click()
+                self.assertEqual(dlg.img_view.view_mode, "ACTUAL")
+                self.assertTrue(dlg.btn_mode_actual.isChecked())
+
+                # Remove custom tag 'wallpaper' via remove helper
+                dlg.on_remove_custom_tag("wallpaper")
+                tags_after = get_file_tags(db_path, p1)
+                self.assertEqual([t[0] for t in tags_after.get("custom", [])], [])
+
+                # Jump via filmstrip to p2 -> Pixiv button disables on non-Pixiv filename
+                dlg.jump_to_index(1)
+                self.assertEqual(dlg.current_idx, 1)
+                self.assertFalse(dlg.btn_open_pixiv.isEnabled())
+
+                # Click character chip on p1 emits tag_search_requested
+                dlg.jump_to_index(0)
+                emitted = []
+                dlg.tag_search_requested.connect(emitted.append)
+                char_btns = dlg.chars_chips_widget.findChildren(QPushButton)
+                self.assertEqual(len(char_btns), 1)
+                char_btns[0].click()
+                self.assertEqual(emitted, ["char:hatsune_miku"])
+            finally:
+                dlg.close()
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def test_v34_dashboard_4tabs_storage_artists_and_query_builder(self):
+        """Verify V.34 DashboardDialog 4 tabs, extended analytics, live filters, and Multi-Tag Query Builder."""
+        import tempfile
+        import shutil
+        import sqlite3
+        from database import DatabaseSetup, get_dashboard_analytics
+        from dashboard_dialog import DashboardDialog
+
+        temp_dir = tempfile.mkdtemp(prefix="pixkura_dash_v34_")
+        try:
+            db_path = os.path.join(temp_dir, "dash.db")
+            DatabaseSetup(db_path)
+            conn = sqlite3.connect(db_path)
+            cur = conn.cursor()
+            cur.executemany(
+                "INSERT INTO file_index (path, filename, parent_folder, mtime, size, ctime) VALUES (?, ?, ?, 1.0, ?, 1.0)",
+                [
+                    ("/lib/1001/1_p0.png", "1_p0.png", "/lib/1001", 4_000_000),
+                    ("/lib/1001/2_p0.jpg", "2_p0.jpg", "/lib/1001", 2_000_000),
+                    ("/lib/1002/3_p0.gif", "3_p0.gif", "/lib/1002", 6_000_000),
+                    ("/lib/1002/4_ugoira.mp4", "4_ugoira.mp4", "/lib/1002", 12_000_000),
+                ],
+            )
+            cur.executemany("INSERT INTO artists (artist_id, name) VALUES (?, ?)", [("1001", "AlphaArt"), ("1002", "BetaAnim")])
+            cur.executemany("INSERT INTO thumbnails (artist_id, file_count) VALUES (?, ?)", [("1001", 2), ("1002", 2)])
+            cur.executemany(
+                "INSERT INTO file_tags (path, tag_name, category, confidence) VALUES (?, ?, ?, ?)",
+                [
+                    ("/lib/1001/1_p0.png", "hatsune_miku", 4, 0.99),
+                    ("/lib/1001/1_p0.png", "vocaloid", 3, 0.99),
+                    ("/lib/1001/1_p0.png", "general", 9, 0.99),
+                    ("/lib/1001/1_p0.png", "twintails", 0, 0.95),
+                    ("/lib/1001/1_p0.png", "wallpaper", 11, 1.0),
+                    ("/lib/1001/2_p0.jpg", "original", 3, 0.99),
+                    ("/lib/1001/2_p0.jpg", "sensitive", 9, 0.99),
+                    ("/lib/1002/3_p0.gif", "explicit", 9, 0.99),
+                    ("/lib/1002/4_ugoira.mp4", "general", 9, 0.99),
+                    ("/lib/1001/1_p0.png", "favorite", 10, 1.0),
+                ],
+            )
+            conn.commit()
+            conn.close()
+
+            data = get_dashboard_analytics(db_path, force_refresh=True)
+            self.assertEqual(data["total_files"], 4)
+            self.assertEqual(data["total_size_bytes"], 24_000_000)
+            self.assertEqual(data["original_count"], 1)
+            self.assertEqual(data["favorite_count"], 1)
+            self.assertEqual(data["rating_breakdown"]["general"], 2)
+            self.assertEqual(data["rating_breakdown"]["sensitive"], 1)
+            self.assertEqual(data["rating_breakdown"]["explicit"], 1)
+            self.assertEqual(len(data["top_artists"]), 2)
+            self.assertEqual(len(data["custom_tags"]), 1)
+
+            applied = []
+            dlg = DashboardDialog(on_apply_query=applied.append, db_file=db_path)
+            try:
+                dlg.on_data_loaded(data)
+                self.assertEqual(dlg.tabs.count(), 4)
+                self.assertIn("22.9 MB", dlg.card_storage["val"].text())
+
+                # Multi-Tag Query Builder combines multiple criteria cleanly
+                dlg.btn_multi_mode.setChecked(True)
+                dlg.handle_item_click("char:hatsune_miku")
+                dlg.handle_item_click("rating:sfw")
+                dlg.handle_item_click("tag:twintails")
+                self.assertEqual(len(dlg._builder_tokens), 3)
+                dlg.remove_builder_token("tag:twintails")
+                self.assertEqual(dlg._builder_tokens, ["char:hatsune_miku", "rating:sfw"])
+                dlg.run_query_builder()
+                self.assertEqual(applied, ["char:hatsune_miku rating:sfw"])
+            finally:
+                dlg.close()
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def test_v34_downloader_account_safety_circuit_breaker_and_queue_hardening(self):
+        """Verify PixivDownloaderWorker 429/403/401 circuit breaker, zero-waste disk skip, cookie scoping, and Dialog batch safety."""
+        import tempfile
+        import shutil
+        from unittest.mock import MagicMock, patch
+        from workers import PixivDownloaderWorker
+        from download_dialog import PixivDownloadDialog
+
+        # 1. HTTP & JSON API safety circuit breaker
+        for code in (429, 403, 401):
+            w = PixivDownloaderWorker("ILLUST", "12345", "")
+            self.assertFalse(w._check_http_safety(code, "unit-test"))
+            self.assertFalse(w.running)
+            self.assertTrue((w.safety_abort_reason or "").startswith("SAFETY_ABORT"))
+
+        w_ok = PixivDownloaderWorker("ILLUST", "12345", "")
+        self.assertTrue(w_ok._check_http_safety(200, "ok"))
+        self.assertTrue(w_ok._check_http_safety(404, "not-found"))
+        self.assertTrue(w_ok.running)
+        self.assertIsNone(w_ok.safety_abort_reason)
+
+        w_api = PixivDownloaderWorker("ILLUST", "12345", "")
+        self.assertFalse(w_api._check_api_error_safety("Rate limit exceeded", "test"))
+        self.assertFalse(w_api.running)
+        self.assertTrue((w_api.safety_abort_reason or "").startswith("SAFETY_ABORT"))
+
+        # 2. Windows-safe title sanitizer
+        self.assertEqual(PixivDownloaderWorker._sanitize_title("  Hello\n/World:*?  ... "), "Hello World")
+
+        # 3. ARTIST mode: zero /ajax/illust/ calls when all artworks already exist on disk
+        temp_dir = tempfile.mkdtemp(prefix="pixkura_dl_safe_")
+        try:
+            artist_dir = os.path.join(temp_dir, "777")
+            os.makedirs(artist_dir, exist_ok=True)
+            open(os.path.join(artist_dir, "1001_p0 - existing.jpg"), "wb").close()
+            open(os.path.join(artist_dir, "1002.png"), "wb").close()
+
+            requested_urls = []
+            def fake_get_all_exist(url, **kwargs):
+                requested_urls.append(url)
+                resp = MagicMock()
+                resp.status_code = 200
+                resp.json.return_value = {"error": False, "body": {"illusts": {"1001": None, "1002": None}, "manga": {}}}
+                return resp
+
+            w_skip = PixivDownloaderWorker("ARTIST", "777", temp_dir, cookie="12345_secret_token")
+            finished_skip = []
+            w_skip.signals.finished.connect(lambda ok, msg: finished_skip.append((ok, msg)))
+            w_skip.session = MagicMock()
+            w_skip.session.get.side_effect = fake_get_all_exist
+            w_skip.session.cookies = MagicMock()
+            w_skip._do_download()
+
+            self.assertEqual(len(requested_urls), 1)
+            self.assertIn("/profile/all", requested_urls[0])
+            self.assertEqual(finished_skip, [(True, "All illustrations of this artist are already downloaded.")])
+            # Verify PHPSESSID was scoped strictly to .pixiv.net
+            w_skip.session.cookies.set.assert_called_once_with(
+                "PHPSESSID", "12345_secret_token", domain=".pixiv.net", path="/"
+            )
+
+            # 4. ARTIST mode: HTTP 429 on artwork #1 immediately aborts and NEVER requests artwork #2
+            requested_429 = []
+            def fake_get_429(url, **kwargs):
+                requested_429.append(url)
+                resp = MagicMock()
+                if "/profile/all" in url:
+                    resp.status_code = 200
+                    resp.json.return_value = {"error": False, "body": {"illusts": {"2001": None, "2002": None, "2003": None}, "manga": {}}}
+                else:
+                    resp.status_code = 429
+                return resp
+
+            w_429 = PixivDownloaderWorker("ARTIST", "888", temp_dir)
+            finished_429 = []
+            w_429.signals.finished.connect(lambda ok, msg: finished_429.append((ok, msg)))
+            w_429.session = MagicMock()
+            w_429.session.get.side_effect = fake_get_429
+            with patch.object(w_429, "interruptible_sleep"):
+                w_429._do_download()
+
+            # Must be exactly 2 calls: /profile/all + first artwork (2003) -> immediate abort!
+            self.assertEqual(len(requested_429), 2)
+            self.assertEqual(len(finished_429), 1)
+            self.assertFalse(finished_429[0][0])
+            self.assertIn("SAFETY_ABORT", finished_429[0][1])
+
+            # 5. PixivDownloadDialog: Batch Queue auto-aborts on 429 & Cancel during cooldown never deadlocks UI
+            dlg = PixivDownloadDialog(default_dir=temp_dir)
+            try:
+                # Large queue (> 20) triggers amber caution label
+                big_list = "\n".join(f"https://www.pixiv.net/artworks/{10000 + i}" for i in range(25))
+                dlg.tabs.setCurrentIndex(1)
+                dlg.queue_input.setPlainText(big_list)
+                self.assertIn("25 รายการ", dlg.lbl_queue_count.text())
+                self.assertIn("พักอัตโนมัติ", dlg.lbl_queue_count.text())
+
+                # Batch Queue SAFETY_ABORT on item #1 halts immediately
+                dlg.batch_queue = [("ILLUST", "1"), ("ILLUST", "2"), ("ILLUST", "3")]
+                dlg.batch_index = 0
+                dlg.batch_succeeded = 0
+                dlg.batch_failed = 0
+                dlg.batch_cancelled = False
+                dlg.batch_safety_aborted = False
+                dlg.set_inputs_enabled(False)
+                dlg.btn_start.setEnabled(False)
+                dlg.btn_cancel.setEnabled(True)
+
+                with patch("PyQt6.QtWidgets.QMessageBox.critical") as mock_crit:
+                    dlg.download_finished(False, "SAFETY_ABORT (HTTP 429 Rate Limited)")
+                    self.assertTrue(mock_crit.called)
+                self.assertTrue(dlg.batch_safety_aborted)
+                self.assertEqual(dlg.batch_queue, [])
+                self.assertFalse(dlg._batch_timer.isActive())
+                self.assertTrue(dlg.btn_start.isEnabled())
+                self.assertFalse(dlg.btn_cancel.isEnabled())
+
+                # Cancel during Batch Cooldown timer (worker is None) must immediately unlock UI
+                dlg.batch_queue = [("ILLUST", "10"), ("ILLUST", "11")]
+                dlg.batch_index = 1
+                dlg.batch_succeeded = 1
+                dlg.batch_cancelled = False
+                dlg.batch_safety_aborted = False
+                dlg.worker = None
+                dlg.set_inputs_enabled(False)
+                dlg.btn_start.setEnabled(False)
+                dlg.btn_cancel.setEnabled(True)
+                dlg._batch_timer.start(10000)
+
+                with patch("PyQt6.QtWidgets.QMessageBox.information") as mock_info:
+                    dlg.cancel_download()
+                    self.assertTrue(mock_info.called)
+                self.assertFalse(dlg._batch_timer.isActive())
+                self.assertEqual(dlg.batch_queue, [])
+                self.assertTrue(dlg.btn_start.isEnabled())
+                self.assertFalse(dlg.btn_cancel.isEnabled())
+
+                # Bookmark URL on Tab 1 must auto-select rb_bookmark (not rb_artist)
+                dlg.tabs.setCurrentIndex(0)
+                dlg.rb_illust.setChecked(True)
+                dlg.id_input.setText("https://www.pixiv.net/en/users/555666/bookmarks/artworks")
+                with patch.object(dlg, "_get_pool") as mock_pool, patch.object(dlg, "_get_cleaned_cookie", return_value=None):
+                    dlg.start_download()
+                    self.assertTrue(dlg.rb_bookmark.isChecked())
+                    self.assertEqual(dlg.id_input.text(), "555666")
+                    self.assertTrue(mock_pool.return_value.start.called)
+                    # Double-start guard while worker active must NOT spawn a second worker
+                    dlg.start_download()
+                    self.assertEqual(mock_pool.return_value.start.call_count, 1)
+                dlg._disconnect_worker()
+            finally:
+                dlg.close()
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
 if __name__ == "__main__":
     unittest.main()

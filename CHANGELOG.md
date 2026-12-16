@@ -6,25 +6,37 @@ All notable changes to the PixKura project will be documented in this file.
 
 ## [Version 2.6.0-V.34] - 2026-12-16
 
-### Added (Comprehensive UI & UX Overhaul, Smart Adaptive Covers, Quick Inspector & Batch Download Queue)
-* **🎨 Smart Adaptive Folder Covers (`workers.py`)**:
-  * Upgraded `ThumbnailGeneratorWorker.composite()` to adaptively lay out `240×240` artist folder covers without empty dark squares: **1 image** = full-bleed `240×240`, **2 images** = side-by-side 2-column split, **3 images** = hero left + 2 stacked right, and **4+ images** = 2×2 mosaic with crisp 2px dark dividers.
-  * Upgraded `check_if_cover_incomplete(blob, stored_file_count)` to automatically regenerate legacy empty-quadrant covers and upgrade covers as folders grow from `< 4` files.
-* **🔍 Thumbnail Zoom Slider (`120px – 320px`) + `Ctrl + Mouse Wheel` (`main.py`, `style_sheet.py`)**:
-  * Added a compact status-bar zoom slider (`120px`–`320px`, persisted via debounced save to `config.json`) and viewport `Ctrl + Scroll` event filter across Folders, All Files, and Artist Detail views.
-* **🧰 Decluttered Toolbar (`🧰 Tools ▾`) & 1-Click `🛡️ SFW Lock` (`main.py`, `style_sheet.py`)**:
+### Added (Comprehensive UI/UX Overhaul, O(1) 201 FPS VirtualGridView, Lightbox, 4-Tab Dashboard & Account-Safe Downloader)
+* **⚡ True `O(1)` 201 FPS `VirtualGridView` & Custom `ThumbnailItemDelegate` (`components.py`, `main.py`)**:
+  * Replaced Qt's `QListView(IconMode)` (which stuttered at `~325ms/frame` on 277k items during zoom) with a pure math-based `VirtualGridView(QAbstractScrollArea)` running at **`4.98ms/frame` (201 FPS)** with anchor-preserving smooth continuous zoom (`120px–320px`) via the status-bar slider or `Ctrl + Mouse Wheel`.
+  * Implemented `ThumbnailItemDelegate` with crisp 2-line separator-aware filename wrapping and `setClipRect` so unbroken UUID filenames never overflow card boundaries even at `120px`.
+* **🎨 Smart Adaptive Folder Covers (`1/2/3/4+`) & Live Viewport Auto-Upgrader (`workers.py`, `main.py`)**:
+  * Upgraded `ThumbnailGeneratorWorker.composite()` to adaptively lay out `240×240` artist folder covers without empty dark quadrants: **1 image** = full-bleed `240×240`, **2 images** = side-by-side 2-column split, **3 images** = hero left + 2 stacked right, and **4+ images** = 2×2 mosaic with crisp 2px dark dividers.
+  * Added fast `_is_legacy_empty_quadrant_cover()` viewport detection in `main.py` so legacy dark-quadrant covers seamlessly upgrade as you scroll.
+* **🧰 Decluttered Toolbar (`🧰 Tools ▾`) & Mutually Exclusive `🛡️ SFW` / `🔞 NSFW` 1-Click Toggles (`main.py`, `style_sheet.py`)**:
   * Grouped maintenance utilities (`Rescan`, `Update Artist Names`, `Randomize Folder Covers`, `Find Duplicates`, `Export LoRA Dataset`, `Optimize Database (VACUUM)`, and `Relocate Library Path...`) into a sleek `🧰 Tools ▾` dropdown menu.
-  * Added a checkable 1-click **`🛡️ SFW Lock`** button on the control bar that locks `rating_filter` to `SFW`, hides 18+ works immediately, highlights in emerald green, and remains locked even when pressing `Clear`.
-* **🏷️ Removable Active Filter Chips (`main.py`, `components.py`)**:
-  * Built a lightweight wrapping `FlowLayout` and added an auto-hiding Active Filter Chips bar beneath Search showing color-coded removable pills for every search token, rating/SFW lock, character, file size, and date filter, plus `Clear All`.
-* **ℹ️ Collapsible Right-Side Quick Inspector Drawer (`components.py`, `main.py`)**:
-  * Added `QuickInspectorPanel` inside a horizontal `QSplitter` (toggle via `ℹ️ Info` or `Ctrl+I`) showing artwork/folder preview, resolution & file size, rating badge, 1-click `⭐ Fav` / `🔍 Lightbox` / `📂 Folder` actions, and **clickable Character / Series / Custom / General tag chips** that trigger instant search.
+  * Added mutually exclusive 1-click **`🛡️ SFW`** (emerald pill) and **`🔞 NSFW`** (crimson pill) toggles on the control bar that lock `rating_filter` cleanly and update Active Filter Chips immediately.
+* **🏷️ Removable Active Filter Chips & Collapsible Quick Inspector Drawer (`components.py`, `main.py`)**:
+  * Built a wrapping `FlowLayout` (checking `w.isHidden()` to prevent hidden-parent sizing glitches) and an auto-hiding Active Filter Chips bar beneath Search.
+  * Added collapsible right-side `QuickInspectorPanel` (`ℹ️ Info` or `Ctrl+I`) showing preview, dimensions/size, safety badge, 1-click `⭐ Fav` / `🔍 Lightbox` / `📂 Folder` actions, and clickable Character / Series / Custom / General tag chips.
+* **🖼️ Lightbox Viewer Major UI/UX & Zoom Overhaul (`lightbox_viewer.py`, `main.py`)**:
+  * Upgraded `ZoomableImageLabel` with real-pixel zoom percentages (`5%–1600%`, `100% == 1:1 Actual`), cursor-pinned wheel zoom, smart double-click (`Fit ↔ 1:1`), edge-clamped panning, `90°` rotation (`Ctrl+R`), and a corner Minimap navigator when zoomed in.
+  * Added a dedicated bottom Zoom/Fit/Fill/1:1 bar, floating `⟨ / ⟩` arrows, collapsible bottom Filmstrip with crisp **`▶` Video / `GIF` / `UGO` Ugoira media badges**, LRU-5 background Next/Prev preloader, clickable FlowLayout tag chips + custom tag delete (`×`), `🌐 Pixiv` / `📋 Copy` / `▶ Slide` / `⛶ Fullscreen`, and focus-safe keyboard shortcuts.
+* **📊 4-Tab Library Visual Dashboard, Multi-Tag Query Builder & Animated Loading Overlay (`database.py`, `dashboard_dialog.py`, `components.py`)**:
+  * Expanded `get_dashboard_analytics()` with in-memory RAM caching, single-pass `file_index` storage & extension breakdowns, 4-level rating breakdown, OC count, Top 150 Characters, Top 100 Series, Top 100 Artists, Top 200 Tags, and Top 60 Custom Tags.
+  * Rebuilt `DashboardDialog` with 5 clickable KPI cards (including Total Storage GB), custom 3-color `SafetyRatioBar`, 4 live-searchable tabs (`🏆 Characters & Series`, `🎨 Top Artists`, `☁️ Tag Cloud`, `💾 Storage & Health`), a **Multi-Tag Query Builder** basket, and a frosted animated `LoadingOverlay` with elapsed-seconds counter.
+* **🛡️ Account-Safe 2-Tab Download Manager Hardening (`download_dialog.py`, `workers.py`)**:
+  * Added immediate **HTTP `429 / 403 / 401` & JSON Rate-Limit Circuit Breaker** (`_check_http_safety`, `_check_api_error_safety`, `MAX_CONSECUTIVE_ERRORS = 5`) across all modes (`ILLUST`, `ARTIST`, `BOOKMARK`, `/pages`, `/ugoira_meta`, CDN) — halting both single downloads and entire Batch Queues immediately to prevent account bans.
+  * Scoped `PHPSESSID` cookies strictly to `.pixiv.net` domain (never leaking to `i.pximg.net`), unified realistic Chrome `User-Agent`, eliminated wasted `/ajax/illust/` calls when an artist folder is already synced on disk, replaced fixed robotic sleeps with human-like randomized jitter + auto-breaks every 10 batch items / 15 bookmark pages, and added Windows-safe `_sanitize_title()`.
+  * Fixed Batch Queue `Cancel` deadlock during cooldown timers, added double-start guard, added independent `Max/Target` limit inside Tab 2 (`Batch Queue`), added large-queue (`> 20`) amber Safe Mode caution, and fixed Bookmark URL auto-detection on Tab 1.
 * **📂 One-Click Library Path Relocation (`database.py`, `components.py`, `main.py`)**:
-  * Added `relocate_library_paths(db_file, old_prefix, new_prefix)` (atomic SQLite transaction across `file_index`, `file_tags`, and `file_thumbnails` handling both `/` and `\` separators with strict boundary checks so sibling folders are never touched) and `RelocateLibraryDialog` inside `🧰 Tools ▾`.
-* **📋 Modernized 2-Tab `PixivDownloadDialog` + Batch Queue Mode (`download_dialog.py`)**:
-  * Redesigned the Download Manager to match the dark gradient header-card aesthetic of `AiTagDialog` & `DashboardDialog`, added a `👁️` Show/Hide toggle for the DPAPI-encrypted `PHPSESSID` cookie, and added a **`📋 Batch Queue (หลายลิงก์)`** tab with `parse_batch_download_targets()` auto-detecting multi-line Artwork / Artist / Bookmark URLs & IDs and downloading them sequentially with 2.0s Safe Mode cooldowns.
-* **Automated Unit Test Expansion (`tests/test_ui_dialogs.py`)**:
-  * Expanded the full test suite from `67` to **71 passing unit tests** covering adaptive 1/2/3/4 folder covers, atomic path relocation, Tools menu, SFW Lock, zoom slider, removable filter chips, Quick Inspector tag clicks, and Batch Queue URL parsing.
+  * Added `relocate_library_paths(db_file, old_prefix, new_prefix)` (atomic SQLite transaction across `file_index`, `file_tags`, and `file_thumbnails` handling both `/` and `\` separators with strict boundary checks) and `RelocateLibraryDialog` inside `🧰 Tools ▾`.
+
+### Fixed & Verified
+* **Zero-Warning Full-Project Audit (`workers.py`, `query_parser.py`, `requirements.txt`)**:
+  * Replaced deprecated Pillow `Image.getdata()` with `get_flattened_data()` fallback in `ThumbnailGeneratorWorker` (zero Pillow 14 deprecation warnings).
+  * Suppressed noisy `"Cannot operate on a closed database"` / `"interrupted"` errors in `query_parser.py` (`resolve_matching_paths`) and `StreamScanner` during shutdown and DB `VACUUM`.
+  * Updated all 11 SFW documentation screenshots in `docs/screenshots/` and expanded the automated unit test suite from `67` to **74 passing unit tests (`100% OK`)**.
 
 ---
 

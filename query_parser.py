@@ -352,7 +352,16 @@ def resolve_matching_paths(conn, query, active_rating='ALL', active_char=None):
     if not has_tag_filters:
         return None
 
-    cursor = conn.cursor()
+    def _is_db_closed_or_interrupted(err):
+        msg = str(err).lower()
+        return "closed database" in msg or "interrupted" in msg
+
+    try:
+        cursor = conn.cursor()
+    except Exception as e:
+        if not _is_db_closed_or_interrupted(e):
+            logging.error(f"Error creating cursor in resolve_matching_paths: {e}")
+        return set()
     matched_paths = None
 
     # 0. Require Favorites (is:favorite / is:fav)
@@ -362,6 +371,8 @@ def resolve_matching_paths(conn, query, active_rating='ALL', active_char=None):
             fav_paths = {r[0] for r in cursor.fetchall()}
             matched_paths = fav_paths if matched_paths is None else (matched_paths & fav_paths)
         except Exception as e:
+            if _is_db_closed_or_interrupted(e):
+                return set()
             logging.error(f"Error querying favorites: {e}")
 
     # 1. Require Artists (AND)
@@ -370,6 +381,8 @@ def resolve_matching_paths(conn, query, active_rating='ALL', active_char=None):
             art_paths = _resolve_artist_paths(cursor, art)
             matched_paths = art_paths if matched_paths is None else (matched_paths & art_paths)
         except Exception as e:
+            if _is_db_closed_or_interrupted(e):
+                return set()
             logging.error(f"Error querying artist '{art}': {e}")
 
     # 2. Require Characters (AND)
@@ -382,6 +395,8 @@ def resolve_matching_paths(conn, query, active_rating='ALL', active_char=None):
             paths = {r[0] for r in cursor.fetchall()}
             matched_paths = paths if matched_paths is None else (matched_paths & paths)
         except Exception as e:
+            if _is_db_closed_or_interrupted(e):
+                return set()
             logging.error(f"Error querying character '{ch}': {e}")
 
     # 3. Require Series (AND)
@@ -394,6 +409,8 @@ def resolve_matching_paths(conn, query, active_rating='ALL', active_char=None):
             paths = {r[0] for r in cursor.fetchall()}
             matched_paths = paths if matched_paths is None else (matched_paths & paths)
         except Exception as e:
+            if _is_db_closed_or_interrupted(e):
+                return set()
             logging.error(f"Error querying series '{sr}': {e}")
 
     # 4. Require General Tags (AND) - Uses fast index seek first
@@ -402,6 +419,8 @@ def resolve_matching_paths(conn, query, active_rating='ALL', active_char=None):
             paths = _query_tag_paths_smart(cursor, tg)
             matched_paths = paths if matched_paths is None else (matched_paths & paths)
         except Exception as e:
+            if _is_db_closed_or_interrupted(e):
+                return set()
             logging.error(f"Error querying tag '{tg}': {e}")
 
     # 5. OR Tag Groups
@@ -412,6 +431,8 @@ def resolve_matching_paths(conn, query, active_rating='ALL', active_char=None):
                 group_paths.update(_query_tag_paths_smart(cursor, t))
             matched_paths = group_paths if matched_paths is None else (matched_paths & group_paths)
         except Exception as e:
+            if _is_db_closed_or_interrupted(e):
+                return set()
             logging.error(f"Error querying OR group {or_group}: {e}")
 
     # 6. Rating / Safety Filter
@@ -464,6 +485,8 @@ def resolve_matching_paths(conn, query, active_rating='ALL', active_char=None):
                 matched_paths = r_paths if matched_paths is None else (matched_paths & r_paths)
 
         except Exception as e:
+            if _is_db_closed_or_interrupted(e):
+                return set()
             logging.error(f"Error applying rating filter '{effective_rating}': {e}")
 
     # 7. Exclude Tags & Characters (NOT / Negation / NOR)
@@ -483,6 +506,8 @@ def resolve_matching_paths(conn, query, active_rating='ALL', active_char=None):
                     all_scanned = {r[0] for r in cursor.fetchall()}
                 matched_paths = all_scanned - excluded_paths
         except Exception as e:
+            if _is_db_closed_or_interrupted(e):
+                return set()
             logging.error(f"Error excluding tags: {e}")
 
     # 8. Exclude Artists
@@ -498,6 +523,8 @@ def resolve_matching_paths(conn, query, active_rating='ALL', active_char=None):
                 all_indexed = {r[0] for r in cursor.fetchall()}
                 matched_paths = all_indexed - excluded_art_paths
         except Exception as e:
+            if _is_db_closed_or_interrupted(e):
+                return set()
             logging.error(f"Error excluding artists: {e}")
 
     return matched_paths if matched_paths is not None else set()

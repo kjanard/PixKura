@@ -92,21 +92,50 @@ class LoadingOverlay(QWidget):
         super().__init__(parent)
         self.parent = parent
         self.parent.installEventFilter(self)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         
         layout = QVBoxLayout(self)
         layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        card = QFrame(self)
+        card.setStyleSheet(
+            "QFrame { background-color: rgba(20, 22, 34, 238); border: 1px solid #334155; border-radius: 14px; }"
+            "QLabel { background: transparent; border: none; }"
+        )
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(32, 24, 32, 24)
+        card_layout.setSpacing(10)
+        card_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
         
-        self.spinner = LoadingSpinner(self, center_on_parent=False)
-        layout.addWidget(self.spinner, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.spinner = LoadingSpinner(card, center_on_parent=False)
+        card_layout.addWidget(self.spinner, alignment=Qt.AlignmentFlag.AlignCenter)
         
-        self.label = QLabel("Loading...", self)
-        self.label.setStyleSheet("color: #3b82f6; font-size: 15px; font-weight: bold; margin-top: 12px;")
-        layout.addWidget(self.label, alignment=Qt.AlignmentFlag.AlignCenter)
-        
+        self.label = QLabel("Loading...", card)
+        self.label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.label.setStyleSheet("color: #93c5fd; font-size: 14px; font-weight: bold;")
+        card_layout.addWidget(self.label, alignment=Qt.AlignmentFlag.AlignCenter)
+
+        self.sub_label = QLabel("กำลังประมวลผลในพื้นหลัง หน้าต่างยังไม่ค้างครับ", card)
+        self.sub_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.sub_label.setStyleSheet("color: #9ca3af; font-size: 11px;")
+        self.sub_label.setVisible(False)
+        card_layout.addWidget(self.sub_label, alignment=Qt.AlignmentFlag.AlignCenter)
+
+        layout.addWidget(card, alignment=Qt.AlignmentFlag.AlignCenter)
         self.setVisible(False)
 
-    def start(self, text="Loading..."):
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor(10, 11, 16, 195))
+        painter.end()
+
+    def start(self, text="Loading...", sub_text=""):
         self.label.setText(text)
+        if sub_text:
+            self.sub_label.setText(sub_text)
+            self.sub_label.setVisible(True)
+        else:
+            self.sub_label.setVisible(False)
         self.spinner.start()
         self.resize(self.parent.size())
         self.raise_()
@@ -976,7 +1005,7 @@ class FlowLayout(QLayout):
         line_h = 0
         for item in self._items:
             w = item.widget()
-            if w is not None and not w.isVisible() and not test_only:
+            if w is not None and w.isHidden() and not test_only:
                 continue
             hint = item.sizeHint()
             next_x = x + hint.width() + self._h_space
@@ -1488,24 +1517,49 @@ class ThumbnailItemDelegate(QStyledItemDelegate):
                 painter.drawPixmap(target_rect, pm)
                 painter.restore()
 
-        # Title area (always visible directly beneath thumbnail, up to 2 wrapped lines)
+        # Title area (always visible directly beneath thumbnail, clean 2-line wrapping with zero overflow)
         text = index.data(Qt.ItemDataRole.DisplayRole) or ""
         text_top = img_rect.bottom() + 4
         text_h = max(18, card.bottom() - text_top - 3)
-        text_rect = QRect(card.left() + 5, text_top, card.width() - 10, text_h)
+        text_rect = QRect(card.left() + 6, text_top, max(10, card.width() - 12), text_h)
 
+        painter.save()
+        painter.setClipRect(text_rect)
         painter.setPen(QColor("#ffffff" if is_selected else "#e5e7eb"))
         fm = option.fontMetrics
-        # Build clean 2-line elided text if longer than 2 lines
-        elided = text
-        if fm.horizontalAdvance(text) > text_rect.width() * 1.9:
-            elided = fm.elidedText(text, Qt.TextElideMode.ElideRight, int(text_rect.width() * 1.85))
-        painter.drawText(
-            text_rect,
-            int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap),
-            elided,
-        )
+        max_w = text_rect.width()
+        line_h = fm.height()
 
+        if fm.horizontalAdvance(text) <= max_w or text_h < line_h * 2 - 2:
+            line1 = fm.elidedText(text, Qt.TextElideMode.ElideRight, max_w)
+            painter.drawText(text_rect, int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop), line1)
+        else:
+            # Find clean split point for line 1 (prefer space/underscore/hyphen near end, else wrap anywhere)
+            split_idx = len(text)
+            for i in range(1, len(text) + 1):
+                if fm.horizontalAdvance(text[:i]) > max_w:
+                    split_idx = max(1, i - 1)
+                    break
+            # Prefer breaking at a separator in the back half of line 1
+            best_sep = -1
+            for sep in (" ", "_", "-"):
+                pos = text.rfind(sep, max(1, split_idx // 2), split_idx)
+                if pos > best_sep:
+                    best_sep = pos
+            if best_sep > 0:
+                line1 = text[:best_sep + (0 if text[best_sep] == " " else 1)].rstrip()
+                rem = text[best_sep + 1:].lstrip()
+            else:
+                line1 = text[:split_idx]
+                rem = text[split_idx:].lstrip()
+
+            line2 = fm.elidedText(rem, Qt.TextElideMode.ElideRight, max_w)
+            r1 = QRect(text_rect.left(), text_rect.top(), max_w, line_h)
+            r2 = QRect(text_rect.left(), text_rect.top() + line_h, max_w, max(line_h, text_h - line_h))
+            painter.drawText(r1, int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter), line1)
+            painter.drawText(r2, int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter), line2)
+
+        painter.restore()
         painter.restore()
 
 

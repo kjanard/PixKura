@@ -604,7 +604,11 @@ class ThumbnailGeneratorWorker(QRunnable):
             for box in pos_boxes:
                 quad = img.crop(box)
                 quad_small = quad.resize((10, 10))
-                pixels = list(quad_small.getdata())
+                pixels = list(
+                    quad_small.get_flattened_data()
+                    if hasattr(quad_small, "get_flattened_data")
+                    else quad_small.getdata()
+                )
                 is_empty = True
                 for p in pixels:
                     if isinstance(p, tuple) and len(p) >= 3:
@@ -930,7 +934,8 @@ class StreamScanner(QRunnable):
                         except Exception:
                             pass
             except Exception as e:
-                logging.error(f"Error resolving query parser in StreamScanner: {e}")
+                if not _shutting_down and self.running and "closed database" not in str(e).lower() and "interrupted" not in str(e).lower():
+                    logging.error(f"Error resolving query parser in StreamScanner: {e}")
         elif self.tag_filter:
             try:
                 cursor.execute("SELECT DISTINCT path FROM file_tags WHERE tag_name = ? OR tag_name LIKE ?", 
@@ -1412,11 +1417,57 @@ class PixivDownloaderWorker(QRunnable):
         self.signals = DownloadSignals()
         self.running = True
         self.session = None
+        self.safety_abort_reason = None
         self._cached_meta_by_id = {}
         self._local_vocab = None
 
     def stop(self):
         self.running = False
+
+    def _check_http_safety(self, status_code: int, context: str = "Pixiv API") -> bool:
+        """
+        Account-protection circuit breaker: immediately halts the download on
+        HTTP 429 (Rate Limit), 403 (Forbidden/Anti-bot), or 401 (Cookie Expired)
+        so we NEVER keep hammering Pixiv with the user's PHPSESSID cookie.
+        Returns True if safe to continue, False if circuit breaker tripped.
+        """
+        if status_code == 429:
+            self.safety_abort_reason = (
+                f"SAFETY_ABORT (HTTP 429 Rate Limited at {context}): "
+                "Pixiv จำกัดความถี่ชั่วคราว — ระบบหยุดทันทีเพื่อป้องกันบัญชีโดนแบน กรุณาพักอย่างน้อย 15–30 นาทีก่อนลองใหม่"
+            )
+            self.running = False
+            _safe_emit(self.signals.log, f"🛑 {self.safety_abort_reason}")
+            return False
+        if status_code == 403:
+            self.safety_abort_reason = (
+                f"SAFETY_ABORT (HTTP 403 Forbidden at {context}): "
+                "Pixiv ปฏิเสธคำขอ (อาจติด Anti-Bot / Cookie ไม่ถูกต้อง) — ระบบหยุดทันทีเพื่อความปลอดภัยของบัญชี"
+            )
+            self.running = False
+            _safe_emit(self.signals.log, f"🛑 {self.safety_abort_reason}")
+            return False
+        if status_code == 401:
+            self.safety_abort_reason = (
+                f"SAFETY_ABORT (HTTP 401 Unauthorized at {context}): "
+                "PHPSESSID Cookie หมดอายุหรือไม่ถูกต้อง — ระบบหยุดทันที กรุณาอัปเดต Cookie ใหม่"
+            )
+            self.running = False
+            _safe_emit(self.signals.log, f"🛑 {self.safety_abort_reason}")
+            return False
+        return True
+
+    @staticmethod
+    def _extract_existing_illust_id(fname: str):
+        if '_' in fname:
+            first = fname.split('_', 1)[0]
+            if first.isdigit():
+                return first
+        stem = os.path.splitext(fname)[0]
+        if stem.isdigit():
+            return stem
+        pinfo = parse_pixiv_filename_info(fname)
+        return pinfo.get("illust_id")
 
     def interruptible_sleep(self, seconds, step=0.2):
         elapsed = 0.0
@@ -1429,15 +1480,57 @@ class PixivDownloaderWorker(QRunnable):
             return self.session
         return requests
 
+    PIXIV_USER_AGENT = (
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+        'AppleWebKit/537.36 (KHTML, like Gecko) '
+        'Chrome/131.0.0.0 Safari/537.36'
+    )
+    MAX_CONSECUTIVE_ERRORS = 5
+
+    @staticmethod
+    def _sanitize_title(title: str) -> str:
+        if not title:
+            return ""
+        cleaned = "".join(
+            (" " if ord(c) < 32 else c)
+            for c in str(title)
+            if c not in r'\/:*?"<>|'
+        )
+        cleaned = " ".join(cleaned.split()).strip(" .")
+        return cleaned[:100].strip(" .")
+
+    def _check_api_error_safety(self, message: str, context: str = "Pixiv API") -> bool:
+        """Detect Pixiv HTTP-200 JSON rate-limit / auth errors and halt immediately."""
+        msg_low = str(message or "").lower()
+        if any(k in msg_low for k in ("rate limit", "too many requests", "429", "captcha", "access denied")):
+            self.safety_abort_reason = (
+                f"SAFETY_ABORT (Pixiv API Limit at {context}): {message} — "
+                "ระบบหยุดทันทีเพื่อป้องกันบัญชีโดนแบน กรุณาพักอย่างน้อย 15–30 นาทีก่อนลองใหม่"
+            )
+            self.running = False
+            _safe_emit(self.signals.log, f"🛑 {self.safety_abort_reason}")
+            return False
+        if any(k in msg_low for k in ("please login", "not logged in", "unauthorized", "invalid session")):
+            self.safety_abort_reason = (
+                f"SAFETY_ABORT (Auth Required at {context}): {message} — "
+                "PHPSESSID Cookie หมดอายุหรือไม่ถูกต้อง กรุณาอัปเดต Cookie ใหม่"
+            )
+            self.running = False
+            _safe_emit(self.signals.log, f"🛑 {self.safety_abort_reason}")
+            return False
+        return True
+
     def download_image(self, url, filepath):
         headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+            'User-Agent': self.PIXIV_USER_AGENT,
             'Referer': 'https://www.pixiv.net/'
         }
         r = None
         try:
             req = self._get_requester()
             r = req.get(url, headers=headers, stream=True, timeout=15)
+            if not self._check_http_safety(r.status_code, f"CDN image {os.path.basename(filepath)}"):
+                return False
             if r.status_code == 200:
                 os.makedirs(os.path.dirname(filepath), exist_ok=True)
                 with open(filepath, 'wb') as f:
@@ -1700,10 +1793,15 @@ class PixivDownloaderWorker(QRunnable):
         durations = []
         r = None
         try:
+            self.interruptible_sleep(random.uniform(0.4, 0.9))
+            if not self.running:
+                return False
             req_headers = headers.copy()
             req_headers['Referer'] = f"https://www.pixiv.net/artworks/{ill_id}"
             req = self._get_requester()
             r = req.get(meta_url, headers=req_headers, timeout=15)
+            if not self._check_http_safety(r.status_code, f"ugoira_meta {ill_id}"):
+                return False
             if r.status_code != 200:
                 if r.status_code == 404:
                     if not self.cookie:
@@ -1715,7 +1813,9 @@ class PixivDownloaderWorker(QRunnable):
                 return False
             data = r.json()
             if data.get('error'):
-                _safe_emit(self.signals.log, f"   ❌ Ugoira API error: {data.get('message')}")
+                msg = data.get('message')
+                self._check_api_error_safety(msg, f"ugoira_meta {ill_id}")
+                _safe_emit(self.signals.log, f"   ❌ Ugoira API error: {msg}")
                 return False
         
             body = data.get('body', {})
@@ -1815,17 +1915,24 @@ class PixivDownloaderWorker(QRunnable):
     def get_illust_pages(self, ill_id, headers, ill_body):
         page_count = ill_body.get('pageCount', 1)
         if page_count > 1:
+            self.interruptible_sleep(random.uniform(0.4, 0.9))
+            if not self.running:
+                return []
             pages_url = f"https://www.pixiv.net/ajax/illust/{ill_id}/pages"
             r = None
             try:
                 req = self._get_requester()
                 r = req.get(pages_url, headers=headers, timeout=15)
+                if not self._check_http_safety(r.status_code, f"illust pages {ill_id}"):
+                    return []
                 if r.status_code == 200:
                     data = r.json()
-                    if not data.get('error'):
-                        pages = data.get('body', [])
-                        if pages:
-                            return pages
+                    if data.get('error'):
+                        self._check_api_error_safety(data.get('message'), f"illust pages {ill_id}")
+                        return []
+                    pages = data.get('body', [])
+                    if pages:
+                        return pages
             except Exception as e:
                 _safe_emit(self.signals.log, f"   ⚠️ Failed to fetch pages details for Illust {ill_id}: {e}")
             finally:
@@ -1859,8 +1966,10 @@ class PixivDownloaderWorker(QRunnable):
     def _do_download(self):
         req = self._get_requester()
         headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-            'Referer': 'https://www.pixiv.net/'
+            'User-Agent': self.PIXIV_USER_AGENT,
+            'Referer': 'https://www.pixiv.net/',
+            'Accept': 'application/json, text/plain, */*',
+            'Accept-Language': 'en-US,en;q=0.9',
         }
         if self.cookie:
             clean_cookie = self.cookie.strip()
@@ -1868,8 +1977,12 @@ class PixivDownloaderWorker(QRunnable):
                 clean_cookie = clean_cookie.split("=", 1)[1].strip()
             clean_cookie = clean_cookie.strip("; \"'")
             if clean_cookie:
-                headers['Cookie'] = f"PHPSESSID={clean_cookie}"
-                _safe_emit(self.signals.log, "🔑 Using PHPSESSID cookie for authenticated metadata query.")
+                if self.session is not None:
+                    # Scope cookie strictly to .pixiv.net so it NEVER leaks to i.pximg.net or external redirects
+                    self.session.cookies.set('PHPSESSID', clean_cookie, domain='.pixiv.net', path='/')
+                else:
+                    headers['Cookie'] = f"PHPSESSID={clean_cookie}"
+                _safe_emit(self.signals.log, "🔑 Using PHPSESSID cookie (scoped strictly to .pixiv.net).")
     
         if self.mode == 'ILLUST':
             _safe_emit(self.signals.log, f"🔍 Fetching illust metadata for ID: {self.target_id}...")
@@ -1877,12 +1990,19 @@ class PixivDownloaderWorker(QRunnable):
             r = None
             try:
                 r = req.get(url, headers=headers, timeout=10)
+                if not self._check_http_safety(r.status_code, f"illust {self.target_id}"):
+                    _safe_emit(self.signals.finished, False, self.safety_abort_reason)
+                    return
                 if r.status_code != 200:
                     _safe_emit(self.signals.finished, False, f"HTTP Error {r.status_code} when fetching illust data.")
                     return
                 data = r.json()
                 if data.get('error'):
-                    _safe_emit(self.signals.finished, False, f"Pixiv API Error: {data.get('message', 'Unknown error')}")
+                    msg = data.get('message', 'Unknown error')
+                    if not self._check_api_error_safety(msg, f"illust {self.target_id}"):
+                        _safe_emit(self.signals.finished, False, self.safety_abort_reason)
+                        return
+                    _safe_emit(self.signals.finished, False, f"Pixiv API Error: {msg}")
                     return
             except Exception as e:
                 _safe_emit(self.signals.finished, False, str(e))
@@ -1903,7 +2023,7 @@ class PixivDownloaderWorker(QRunnable):
                 artist_folder = artist_id
             
                 title = body.get('illustTitle', '')
-                clean_title = "".join([c for c in title if c not in r'\/:*?"<>|']).strip()[:100]
+                clean_title = self._sanitize_title(title)
             
                 illust_type = body.get('illustType')
                 dest_dir = os.path.join(self.output_dir, artist_folder)
@@ -1916,11 +2036,23 @@ class PixivDownloaderWorker(QRunnable):
                     _safe_emit(self.signals.log, f"🎬 Illust ID {self.target_id} is a Ugoira (Animation). Processing...")
                     filename_prefix = f"{self.target_id}_ugoira - {clean_title}" if clean_title else f"{self.target_id}_ugoira"
                     success = self.process_ugoira(self.target_id, headers, dest_dir, filename_prefix, artist_id=artist_id, artist_name=artist_name)
+                    if self.safety_abort_reason:
+                        _safe_emit(self.signals.finished, False, self.safety_abort_reason)
+                        return
+                    if not self.running:
+                        _safe_emit(self.signals.finished, False, "Download cancelled by user.")
+                        return
                     fail_msg = "Ugoira download failed (R-18 works require PHPSESSID cookie)" if (x_restrict > 0 and not self.cookie) else "Ugoira download failed"
                     _safe_emit(self.signals.finished, success, f"Finished downloading Ugoira {self.target_id}" if success else fail_msg)
                     return
 
                 pages = self.get_illust_pages(self.target_id, headers, body)
+                if self.safety_abort_reason:
+                    _safe_emit(self.signals.finished, False, self.safety_abort_reason)
+                    return
+                if not self.running:
+                    _safe_emit(self.signals.finished, False, "Download cancelled by user.")
+                    return
                 if not pages and x_restrict > 0 and not self.cookie:
                     _safe_emit(self.signals.log, "   ❌ Cannot download R-18 image files without authentication. Please enter your PHPSESSID cookie in the download dialog.")
                     _safe_emit(self.signals.finished, False, "R-18 work requires PHPSESSID cookie to download.")
@@ -1953,11 +2085,14 @@ class PixivDownloaderWorker(QRunnable):
                         self.register_file_in_db(dest_file, artist_id, artist_name)
                     _safe_emit(self.signals.progress, downloaded, total_pages)
                 
-                    if idx < total_pages - 1:
+                    if idx < total_pages - 1 and self.running:
                         delay = random.uniform(2.0, 4.0)
                         _safe_emit(self.signals.log, f"💤 Sleeping for {delay:.1f}s (Safe Mode)...")
                         self.interruptible_sleep(delay)
             
+                if self.safety_abort_reason:
+                    _safe_emit(self.signals.finished, False, self.safety_abort_reason)
+                    return
                 if not self.running:
                     _safe_emit(self.signals.finished, False, "Download cancelled by user.")
                     return
@@ -1972,12 +2107,19 @@ class PixivDownloaderWorker(QRunnable):
             r = None
             try:
                 r = req.get(url, headers=headers, timeout=15)
+                if not self._check_http_safety(r.status_code, f"artist profile {self.target_id}"):
+                    _safe_emit(self.signals.finished, False, self.safety_abort_reason)
+                    return
                 if r.status_code != 200:
                     _safe_emit(self.signals.finished, False, f"HTTP Error {r.status_code} when fetching artist profile.")
                     return
                 data = r.json()
                 if data.get('error'):
-                    _safe_emit(self.signals.finished, False, f"Pixiv API Error: {data.get('message', 'Unknown error')}")
+                    msg = data.get('message', 'Unknown error')
+                    if not self._check_api_error_safety(msg, f"artist profile {self.target_id}"):
+                        _safe_emit(self.signals.finished, False, self.safety_abort_reason)
+                        return
+                    _safe_emit(self.signals.finished, False, f"Pixiv API Error: {msg}")
                     return
             except Exception as e:
                 _safe_emit(self.signals.finished, False, str(e))
@@ -2000,40 +2142,19 @@ class PixivDownloaderWorker(QRunnable):
                     _safe_emit(self.signals.finished, True, "Artist has no illustrations or manga.")
                     return
             
-                _safe_emit(self.signals.log, f"🎨 Found {total_illusts} works for Artist ID: {self.target_id}")
-            
                 artist_name = "Artist " + self.target_id
-                first_url = f"https://www.pixiv.net/ajax/illust/{illust_ids[0]}?lang=en"
-                r_first = None
-                try:
-                    r_first = req.get(first_url, headers=headers, timeout=15)
-                    if r_first.status_code == 200:
-                        first_data = r_first.json()
-                        if not first_data.get('error'):
-                            first_body = first_data.get('body', {})
-                            artist_name = first_body.get('userName', artist_name)
-                            self._cache_pixiv_illust_meta(illust_ids[0], first_body)
-                except Exception:
-                    pass
-                finally:
-                    if r_first is not None:
-                        try: r_first.close()
-                        except Exception: pass
-            
                 artist_folder = self.target_id
                 dest_dir = os.path.join(self.output_dir, artist_folder)
                 _safe_emit(self.signals.log, f"📁 Destination Folder: {dest_dir}")
             
-                # Scan destination folder first to get already downloaded IDs
+                # Scan destination folder FIRST before making any per-illust API call (0 wasted calls if already synced!)
                 downloaded_ids = set()
                 if os.path.exists(dest_dir):
                     for fname in os.listdir(dest_dir):
-                        if '_' in fname:
-                            parts = fname.split('_')
-                            if parts[0].isdigit():
-                                downloaded_ids.add(parts[0])
+                        ex_id = self._extract_existing_illust_id(fname)
+                        if ex_id:
+                            downloaded_ids.add(ex_id)
             
-                # Filter out already downloaded ones BEFORE starting
                 new_illust_ids = [i for i in illust_ids if i not in downloaded_ids]
                 total_new = len(new_illust_ids)
             
@@ -2042,8 +2163,12 @@ class PixivDownloaderWorker(QRunnable):
                 if total_new == 0:
                     _safe_emit(self.signals.finished, True, "All illustrations of this artist are already downloaded.")
                     return
+
+                # Polite jitter after /profile/all before fetching first artwork metadata
+                self.interruptible_sleep(random.uniform(1.5, 2.8))
             
                 downloaded_works = 0
+                consecutive_errors = 0
             
                 for idx, ill_id in enumerate(new_illust_ids):
                     if not self.running: break
@@ -2054,14 +2179,25 @@ class PixivDownloaderWorker(QRunnable):
                     r_ill = None
                     try:
                         r_ill = req.get(illust_url, headers=headers, timeout=15)
+                        if not self._check_http_safety(r_ill.status_code, f"illust {ill_id}"):
+                            break
                         if r_ill.status_code == 200:
                             ill_data = r_ill.json()
-                            if not ill_data.get('error'):
+                            if ill_data.get('error'):
+                                consecutive_errors += 1
+                                msg = ill_data.get('message', 'Unknown error')
+                                if not self._check_api_error_safety(msg, f"illust {ill_id}"):
+                                    break
+                                _safe_emit(self.signals.log, f"   ⚠️ Pixiv API error on Illust {ill_id}: {msg}")
+                            else:
+                                consecutive_errors = 0
                                 ill_body = ill_data.get('body', {})
+                                if ill_body.get('userName'):
+                                    artist_name = ill_body.get('userName')
                                 self._cache_pixiv_illust_meta(ill_id, ill_body)
                                 illust_type = ill_body.get('illustType')
                                 title = ill_body.get('illustTitle', '')
-                                clean_title = "".join([c for c in title if c not in r'\/:*?"<>|']).strip()[:100]
+                                clean_title = self._sanitize_title(title)
                                 x_restrict = ill_body.get('xRestrict', 0)
                             
                                 if illust_type == 2:
@@ -2074,6 +2210,8 @@ class PixivDownloaderWorker(QRunnable):
                                         _safe_emit(self.signals.log, f"   🎬 Illust ID {ill_id} is a Ugoira (Animation). Processing...")
                                         if self.process_ugoira(ill_id, headers, dest_dir, filename_prefix, artist_id=self.target_id, artist_name=artist_name):
                                              downloaded_works += 1
+                                        if not self.running:
+                                            break
                                 
                                     if self.max_limit and downloaded_works >= self.max_limit:
                                         _safe_emit(self.signals.log, f"🛑 Reached download limit of {self.max_limit} works. Stopping.")
@@ -2081,6 +2219,8 @@ class PixivDownloaderWorker(QRunnable):
                                         return
                                 else:
                                     pages = self.get_illust_pages(ill_id, headers, ill_body)
+                                    if not self.running:
+                                        break
                                     if not pages and x_restrict > 0 and not self.cookie:
                                         _safe_emit(self.signals.log, f"   ⚠️ Skipping R-18 Illust ID {ill_id} (Requires PHPSESSID cookie)")
                                         continue
@@ -2105,10 +2245,14 @@ class PixivDownloaderWorker(QRunnable):
                                             _safe_emit(self.signals.log, f"   ✅ Success: {filename}")
                                             has_downloaded_any_page = True
                                             self.register_file_in_db(dest_file, self.target_id, artist_name)
+                                        if not self.running:
+                                            break
                                     
-                                        delay = random.uniform(2.0, 4.0)
-                                        self.interruptible_sleep(delay)
+                                        if p_idx < len(pages) - 1:
+                                            self.interruptible_sleep(random.uniform(1.8, 3.5))
                                 
+                                    if not self.running:
+                                        break
                                     if has_downloaded_any_page:
                                         downloaded_works += 1
                                     
@@ -2116,16 +2260,31 @@ class PixivDownloaderWorker(QRunnable):
                                         _safe_emit(self.signals.log, f"🛑 Reached download limit of {self.max_limit} works. Stopping.")
                                         _safe_emit(self.signals.finished, True, f"Reached download limit of {self.max_limit} works.")
                                         return
+                        else:
+                            consecutive_errors += 1
+                            _safe_emit(self.signals.log, f"   ⚠️ HTTP {r_ill.status_code} on Illust {ill_id}")
                     except Exception as e:
+                        consecutive_errors += 1
                         _safe_emit(self.signals.log, f"   ❌ Error fetching details for Illust {ill_id}: {e}")
                     finally:
                         if r_ill is not None:
                             try: r_ill.close()
                             except Exception: pass
+
+                    if not self.running:
+                        break
+                    if consecutive_errors >= self.MAX_CONSECUTIVE_ERRORS:
+                        self.safety_abort_reason = (
+                            f"SAFETY_ABORT (Consecutive Errors ×{consecutive_errors}): "
+                            "พบข้อผิดพลาดติดต่อกันหลายครั้ง — ระบบหยุดอัตโนมัติเพื่อป้องกันการยิงคำขอซ้ำใส่เซิร์ฟเวอร์ Pixiv"
+                        )
+                        self.running = False
+                        _safe_emit(self.signals.log, f"🛑 {self.safety_abort_reason}")
+                        break
                 
                     _safe_emit(self.signals.progress, idx + 1, total_new)
                 
-                    if idx < total_new - 1:
+                    if idx < total_new - 1 and self.running:
                         if (idx + 1) % 10 == 0:
                             session_delay = random.uniform(15.0, 30.0)
                             _safe_emit(self.signals.log, f"☕ [SESSION BREAK] Sleeping {session_delay:.1f}s to mimic human breaks...")
@@ -2135,6 +2294,9 @@ class PixivDownloaderWorker(QRunnable):
                             _safe_emit(self.signals.log, f"💤 Sleeping for {delay:.1f}s...")
                             self.interruptible_sleep(delay)
             
+                if self.safety_abort_reason:
+                    _safe_emit(self.signals.finished, False, self.safety_abort_reason)
+                    return
                 if not self.running:
                     _safe_emit(self.signals.finished, False, "Download cancelled by user.")
                     return
@@ -2148,6 +2310,7 @@ class PixivDownloaderWorker(QRunnable):
             start_p = self.start_page if self.start_page is not None else 1
             offset = (start_p - 1) * limit
             illust_ids = []
+            pages_fetched = 0
         
             page_str = f"Page {start_p}"
             if self.end_page is not None:
@@ -2166,13 +2329,20 @@ class PixivDownloaderWorker(QRunnable):
                     r = None
                     try:
                         r = req.get(url, headers=headers, timeout=15)
+                        if not self._check_http_safety(r.status_code, f"bookmarks page {current_page}"):
+                            _safe_emit(self.signals.finished, False, self.safety_abort_reason)
+                            return
                         if r.status_code != 200:
                             _safe_emit(self.signals.finished, False, f"HTTP Error {r.status_code} while fetching bookmark offset {offset}")
                             return
                 
                         data = r.json()
                         if data.get('error'):
-                            _safe_emit(self.signals.finished, False, f"Pixiv API Error: {data.get('message', 'Unknown error')}")
+                            msg = data.get('message', 'Unknown error')
+                            if not self._check_api_error_safety(msg, f"bookmarks page {current_page}"):
+                                _safe_emit(self.signals.finished, False, self.safety_abort_reason)
+                                return
+                            _safe_emit(self.signals.finished, False, f"Pixiv API Error: {msg}")
                             return
                 
                         body = data.get('body', {})
@@ -2190,9 +2360,18 @@ class PixivDownloaderWorker(QRunnable):
                             except Exception: pass
                 
                     offset += limit
+                    pages_fetched += 1
                     _safe_emit(self.signals.log, f"📋 Found {len(illust_ids)} bookmarks so far (Current: Page {current_page})...")
-                    self.interruptible_sleep(1.0)  # Small metadata fetch safety delay
+                    if pages_fetched % 15 == 0:
+                        b_delay = random.uniform(10.0, 16.0)
+                        _safe_emit(self.signals.log, f"☕ [PAGE BREAK] Sleeping {b_delay:.1f}s...")
+                        self.interruptible_sleep(b_delay)
+                    else:
+                        self.interruptible_sleep(random.uniform(2.0, 3.8))
             
+                if self.safety_abort_reason:
+                    _safe_emit(self.signals.finished, False, self.safety_abort_reason)
+                    return
                 if not self.running:
                     _safe_emit(self.signals.finished, False, "Download cancelled by user.")
                     return
@@ -2211,10 +2390,9 @@ class PixivDownloaderWorker(QRunnable):
                         sub_path = os.path.join(self.output_dir, entry)
                         if os.path.isdir(sub_path) and entry.isdigit():
                             for fname in os.listdir(sub_path):
-                                if '_' in fname:
-                                    parts = fname.split('_')
-                                    if parts[0].isdigit():
-                                        downloaded_ids.add(parts[0])
+                                ex_id = self._extract_existing_illust_id(fname)
+                                if ex_id:
+                                    downloaded_ids.add(ex_id)
             
                 # Filter out already downloaded ones BEFORE starting
                 new_illust_ids = [i for i in illust_ids if i not in downloaded_ids]
@@ -2227,6 +2405,7 @@ class PixivDownloaderWorker(QRunnable):
                     return
             
                 downloaded_works = 0
+                consecutive_errors = 0
             
                 for idx, ill_id in enumerate(new_illust_ids):
                     if not self.running: break
@@ -2237,9 +2416,18 @@ class PixivDownloaderWorker(QRunnable):
                     r_ill = None
                     try:
                         r_ill = req.get(illust_url, headers=headers, timeout=15)
+                        if not self._check_http_safety(r_ill.status_code, f"bookmarked illust {ill_id}"):
+                            break
                         if r_ill.status_code == 200:
                             ill_data = r_ill.json()
-                            if not ill_data.get('error'):
+                            if ill_data.get('error'):
+                                consecutive_errors += 1
+                                msg = ill_data.get('message', 'Unknown error')
+                                if not self._check_api_error_safety(msg, f"bookmarked illust {ill_id}"):
+                                    break
+                                _safe_emit(self.signals.log, f"   ⚠️ Pixiv API error on Bookmarked Illust {ill_id}: {msg}")
+                            else:
+                                consecutive_errors = 0
                                 ill_body = ill_data.get('body', {})
                                 self._cache_pixiv_illust_meta(ill_id, ill_body)
                                 illust_type = ill_body.get('illustType')
@@ -2248,7 +2436,7 @@ class PixivDownloaderWorker(QRunnable):
                                 artist_dir = os.path.join(self.output_dir, artist_id)
                             
                                 title = ill_body.get('illustTitle', '')
-                                clean_title = "".join([c for c in title if c not in r'\/:*?"<>|']).strip()[:100]
+                                clean_title = self._sanitize_title(title)
                                 x_restrict = ill_body.get('xRestrict', 0)
                             
                                 if illust_type == 2:
@@ -2261,6 +2449,8 @@ class PixivDownloaderWorker(QRunnable):
                                         _safe_emit(self.signals.log, f"   🎬 Bookmarked Illust ID {ill_id} is a Ugoira (Animation). Processing...")
                                         if self.process_ugoira(ill_id, headers, artist_dir, filename_prefix, artist_id=artist_id, artist_name=artist_name):
                                             downloaded_works += 1
+                                        if not self.running:
+                                            break
                                 
                                     if self.max_limit and downloaded_works >= self.max_limit:
                                         _safe_emit(self.signals.log, f"🛑 Reached download limit of {self.max_limit} works. Stopping.")
@@ -2268,6 +2458,8 @@ class PixivDownloaderWorker(QRunnable):
                                         return
                                 else:
                                     pages = self.get_illust_pages(ill_id, headers, ill_body)
+                                    if not self.running:
+                                        break
                                     if not pages and x_restrict > 0 and not self.cookie:
                                         _safe_emit(self.signals.log, f"   ⚠️ Skipping R-18 Bookmarked Illust ID {ill_id} (Requires PHPSESSID cookie)")
                                         continue
@@ -2292,10 +2484,14 @@ class PixivDownloaderWorker(QRunnable):
                                             _safe_emit(self.signals.log, f"   ✅ Success: {filename}")
                                             has_downloaded_any_page = True
                                             self.register_file_in_db(dest_file, artist_id, artist_name)
+                                        if not self.running:
+                                            break
                                     
-                                        delay = random.uniform(2.0, 4.0)
-                                        self.interruptible_sleep(delay)
+                                        if p_idx < len(pages) - 1:
+                                            self.interruptible_sleep(random.uniform(1.8, 3.5))
                                 
+                                    if not self.running:
+                                        break
                                     if has_downloaded_any_page:
                                         downloaded_works += 1
                                     
@@ -2303,16 +2499,31 @@ class PixivDownloaderWorker(QRunnable):
                                         _safe_emit(self.signals.log, f"🛑 Reached download limit of {self.max_limit} works. Stopping.")
                                         _safe_emit(self.signals.finished, True, f"Reached download limit of {self.max_limit} works.")
                                         return
+                        else:
+                            consecutive_errors += 1
+                            _safe_emit(self.signals.log, f"   ⚠️ HTTP {r_ill.status_code} on Bookmarked Illust {ill_id}")
                     except Exception as e:
+                        consecutive_errors += 1
                         _safe_emit(self.signals.log, f"   ❌ Error fetching details for Illust {ill_id}: {e}")
                     finally:
                         if r_ill is not None:
                             try: r_ill.close()
                             except Exception: pass
+
+                    if not self.running:
+                        break
+                    if consecutive_errors >= self.MAX_CONSECUTIVE_ERRORS:
+                        self.safety_abort_reason = (
+                            f"SAFETY_ABORT (Consecutive Errors ×{consecutive_errors}): "
+                            "พบข้อผิดพลาดติดต่อกันหลายครั้ง — ระบบหยุดอัตโนมัติเพื่อป้องกันการยิงคำขอซ้ำใส่เซิร์ฟเวอร์ Pixiv"
+                        )
+                        self.running = False
+                        _safe_emit(self.signals.log, f"🛑 {self.safety_abort_reason}")
+                        break
                 
                     _safe_emit(self.signals.progress, idx + 1, total_new)
                 
-                    if idx < total_new - 1:
+                    if idx < total_new - 1 and self.running:
                         if (idx + 1) % 10 == 0:
                             session_delay = random.uniform(15.0, 30.0)
                             _safe_emit(self.signals.log, f"☕ [SESSION BREAK] Sleeping {session_delay:.1f}s to mimic human breaks...")
@@ -2322,6 +2533,9 @@ class PixivDownloaderWorker(QRunnable):
                             _safe_emit(self.signals.log, f"💤 Sleeping for {delay:.1f}s...")
                             self.interruptible_sleep(delay)
             
+                if self.safety_abort_reason:
+                    _safe_emit(self.signals.finished, False, self.safety_abort_reason)
+                    return
                 if not self.running:
                     _safe_emit(self.signals.finished, False, "Download cancelled by user.")
                     return

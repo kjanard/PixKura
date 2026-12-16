@@ -225,12 +225,19 @@ class PixivManagerApp(QMainWindow):
         self.btn_favorites.clicked.connect(lambda: self.apply_search_query_from_help("is:fav"))
         control_bar.addWidget(self.btn_favorites)
 
-        self.btn_sfw_lock = QPushButton("🛡️ SFW Lock")
+        self.btn_sfw_lock = QPushButton("🛡️ SFW")
         self.btn_sfw_lock.setObjectName("btn_sfw_lock")
         self.btn_sfw_lock.setCheckable(True)
-        self.btn_sfw_lock.setToolTip("1-Click Safe-For-Work Mode — ซ่อนภาพ 18+ ทั้งหมดทันที")
+        self.btn_sfw_lock.setToolTip("1-Click SFW Mode — แสดงเฉพาะภาพปลอดภัย (ซ่อนภาพ 18+ ทั้งหมด)")
         self.btn_sfw_lock.toggled.connect(self.toggle_sfw_lock)
         control_bar.addWidget(self.btn_sfw_lock)
+
+        self.btn_nsfw_lock = QPushButton("🔞 NSFW")
+        self.btn_nsfw_lock.setObjectName("btn_nsfw_lock")
+        self.btn_nsfw_lock.setCheckable(True)
+        self.btn_nsfw_lock.setToolTip("1-Click NSFW Mode — แสดงเฉพาะภาพ 18+ (NSFW Only)")
+        self.btn_nsfw_lock.toggled.connect(self.toggle_nsfw_lock)
+        control_bar.addWidget(self.btn_nsfw_lock)
 
         control_bar.addStretch()
 
@@ -593,22 +600,57 @@ class PixivManagerApp(QMainWindow):
 
     def toggle_sfw_lock(self, checked):
         if checked:
-            self.btn_sfw_lock.setText("🛡️ SFW Locked")
+            if hasattr(self, 'btn_nsfw_lock') and self.btn_nsfw_lock.isChecked():
+                self.btn_nsfw_lock.blockSignals(True)
+                self.btn_nsfw_lock.setChecked(False)
+                self.btn_nsfw_lock.setText("🔞 NSFW")
+                self.btn_nsfw_lock.blockSignals(False)
+            self.btn_sfw_lock.setText("🛡️ SFW Only")
             idx = self.rating_filter.findData("SFW")
             self.rating_filter.blockSignals(True)
             if idx >= 0:
                 self.rating_filter.setCurrentIndex(idx)
             self.rating_filter.setEnabled(False)
             self.rating_filter.blockSignals(False)
-            self.status_bar.showMessage("🛡️ SFW Lock ON — ซ่อนภาพ 18+ ทั้งหมดแล้ว", 3500)
+            self.status_bar.showMessage("🛡️ SFW Mode ON — ซ่อนภาพ 18+ ทั้งหมดแล้ว", 3500)
         else:
-            self.btn_sfw_lock.setText("🛡️ SFW Lock")
+            self.btn_sfw_lock.setText("🛡️ SFW")
             self.rating_filter.blockSignals(True)
             self.rating_filter.setEnabled(True)
             if self.rating_filter.currentData() == "SFW":
                 self.rating_filter.setCurrentIndex(0)
             self.rating_filter.blockSignals(False)
-            self.status_bar.showMessage("🔓 SFW Lock OFF", 2500)
+            self.status_bar.showMessage("🔓 SFW Mode OFF", 2500)
+
+        self.update_active_filter_chips()
+        if checked and self.rb_folders.isChecked() and self.current_folder:
+            self.rb_all.setChecked(True)
+        elif self.current_folder:
+            self.perform_search()
+
+    def toggle_nsfw_lock(self, checked):
+        if checked:
+            if hasattr(self, 'btn_sfw_lock') and self.btn_sfw_lock.isChecked():
+                self.btn_sfw_lock.blockSignals(True)
+                self.btn_sfw_lock.setChecked(False)
+                self.btn_sfw_lock.setText("🛡️ SFW")
+                self.btn_sfw_lock.blockSignals(False)
+            self.btn_nsfw_lock.setText("🔞 NSFW Only")
+            idx = self.rating_filter.findData("NSFW")
+            self.rating_filter.blockSignals(True)
+            if idx >= 0:
+                self.rating_filter.setCurrentIndex(idx)
+            self.rating_filter.setEnabled(False)
+            self.rating_filter.blockSignals(False)
+            self.status_bar.showMessage("🔞 NSFW Mode ON — แสดงเฉพาะภาพ 18+", 3500)
+        else:
+            self.btn_nsfw_lock.setText("🔞 NSFW")
+            self.rating_filter.blockSignals(True)
+            self.rating_filter.setEnabled(True)
+            if self.rating_filter.currentData() == "NSFW":
+                self.rating_filter.setCurrentIndex(0)
+            self.rating_filter.blockSignals(False)
+            self.status_bar.showMessage("🔓 NSFW Mode OFF", 2500)
 
         self.update_active_filter_chips()
         if checked and self.rb_folders.isChecked() and self.current_folder:
@@ -675,6 +717,7 @@ class PixivManagerApp(QMainWindow):
         if os.path.exists(file_path):
             from lightbox_viewer import LightboxViewerDialog
             dlg = LightboxViewerDialog([file_path], current_index=0, parent=self)
+            dlg.tag_search_requested.connect(self.apply_search_query_from_help)
             dlg.exec()
             if self.inspector_panel.isVisible() and self.inspector_panel.current_path == file_path:
                 self.inspector_panel.inspect_file(file_path, db_file=DB_FILE)
@@ -718,6 +761,9 @@ class PixivManagerApp(QMainWindow):
         if hasattr(self, 'btn_sfw_lock') and self.btn_sfw_lock.isChecked():
             self.btn_sfw_lock.setChecked(False)
             return
+        if hasattr(self, 'btn_nsfw_lock') and self.btn_nsfw_lock.isChecked():
+            self.btn_nsfw_lock.setChecked(False)
+            return
         self.rating_filter.setCurrentIndex(0)
 
     def update_active_filter_chips(self):
@@ -728,7 +774,7 @@ class PixivManagerApp(QMainWindow):
 
         def _make_chip(label, callback, chip_style="true"):
             nonlocal chips_added
-            btn = QPushButton(f"{label}  ×")
+            btn = QPushButton(f"{label}  ×", self.filter_chips_bar)
             btn.setProperty("filterChip", chip_style)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             if chip_style == "sfw":
@@ -737,12 +783,19 @@ class PixivManagerApp(QMainWindow):
                     "padding: 3px 10px; color: #d1fae5; font-size: 12px; font-weight: 600; }"
                     "QPushButton:hover { background-color: #7f1d1d; border: 1px solid #f87171; color: #ffffff; }"
                 )
+            elif chip_style == "nsfw":
+                btn.setStyleSheet(
+                    "QPushButton { background-color: #7f1d1d; border: 1px solid #ef4444; border-radius: 11px; "
+                    "padding: 3px 10px; color: #fee2e2; font-size: 12px; font-weight: 600; }"
+                    "QPushButton:hover { background-color: #991b1b; border: 1px solid #fca5a5; color: #ffffff; }"
+                )
             else:
                 btn.setStyleSheet(
                     "QPushButton { background-color: #1e293b; border: 1px solid #3b82f6; border-radius: 11px; "
                     "padding: 3px 10px; color: #dbeafe; font-size: 12px; font-weight: 600; }"
                     "QPushButton:hover { background-color: #7f1d1d; border: 1px solid #f87171; color: #ffffff; }"
                 )
+            btn.adjustSize()
             btn.clicked.connect(callback)
             self.filter_chips_layout.addWidget(btn)
             chips_added += 1
@@ -765,12 +818,19 @@ class PixivManagerApp(QMainWindow):
                 disp = f"🔎 {tok}"
             _make_chip(disp, lambda _c=False, i=idx: self._remove_search_token(i))
 
-        # 2. Rating / SFW Lock
+        # 2. Rating / SFW / NSFW Lock
         active_rating = self.rating_filter.currentData() if hasattr(self, 'rating_filter') else 'ALL'
         if active_rating and active_rating != 'ALL':
             is_sfw = active_rating == 'SFW'
-            r_label = "🛡️ SFW Locked" if (is_sfw and self.btn_sfw_lock.isChecked()) else self.rating_filter.currentText()
-            _make_chip(r_label, self._clear_rating_chip, chip_style="sfw" if is_sfw else "true")
+            is_nsfw = active_rating in ('NSFW', 'QUESTIONABLE', 'EXPLICIT')
+            if is_sfw and self.btn_sfw_lock.isChecked():
+                r_label = "🛡️ SFW Only"
+            elif active_rating == 'NSFW' and hasattr(self, 'btn_nsfw_lock') and self.btn_nsfw_lock.isChecked():
+                r_label = "🔞 NSFW Only"
+            else:
+                r_label = self.rating_filter.currentText()
+            style_key = "sfw" if is_sfw else ("nsfw" if is_nsfw else "true")
+            _make_chip(r_label, self._clear_rating_chip, chip_style=style_key)
 
         # 3. Character dropdown
         if hasattr(self, 'char_filter') and self.char_filter.currentIndex() > 0:
@@ -785,7 +845,7 @@ class PixivManagerApp(QMainWindow):
             _make_chip(f"📅 {self.date_filter.currentText()}", lambda _c=False: self.date_filter.setCurrentIndex(0))
 
         if chips_added >= 2:
-            btn_all = QPushButton("Clear All")
+            btn_all = QPushButton("Clear All", self.filter_chips_bar)
             btn_all.setProperty("filterChip", "clear")
             btn_all.setStyleSheet(
                 "QPushButton { background-color: transparent; border: 1px solid #4b5563; border-radius: 11px; "
@@ -793,10 +853,14 @@ class PixivManagerApp(QMainWindow):
                 "QPushButton:hover { background-color: #374151; border: 1px solid #9ca3af; color: #ffffff; }"
             )
             btn_all.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_all.adjustSize()
             btn_all.clicked.connect(self.clear_search)
             self.filter_chips_layout.addWidget(btn_all)
 
         self.filter_chips_bar.setVisible(chips_added > 0)
+        if chips_added > 0:
+            self.filter_chips_layout.activate()
+            self.filter_chips_bar.updateGeometry()
     
     def get_current_queue(self): return self.folder_queue if self.rb_folders.isChecked() else self.file_queue
 
@@ -1378,6 +1442,7 @@ class PixivManagerApp(QMainWindow):
             return
             
         dlg = LightboxViewerDialog(file_paths, current_index=target_idx, parent=self)
+        dlg.tag_search_requested.connect(self.apply_search_query_from_help)
         dlg.exec()
 
     def show_folder_context_menu(self, pos):
@@ -1652,6 +1717,8 @@ class PixivManagerApp(QMainWindow):
             active_rating = self.rating_filter.currentData() or 'ALL'
         if hasattr(self, 'btn_sfw_lock') and self.btn_sfw_lock.isChecked():
             active_rating = 'SFW'
+        elif hasattr(self, 'btn_nsfw_lock') and self.btn_nsfw_lock.isChecked():
+            active_rating = 'NSFW'
         elif parsed_q.rating and parsed_q.rating != 'ALL':
             active_rating = parsed_q.rating
 
@@ -1746,6 +1813,10 @@ class PixivManagerApp(QMainWindow):
                     idx_sfw = self.rating_filter.findData("SFW")
                     if idx_sfw >= 0:
                         self.rating_filter.setCurrentIndex(idx_sfw)
+                elif hasattr(self, 'btn_nsfw_lock') and self.btn_nsfw_lock.isChecked():
+                    idx_nsfw = self.rating_filter.findData("NSFW")
+                    if idx_nsfw >= 0:
+                        self.rating_filter.setCurrentIndex(idx_nsfw)
                 else:
                     self.rating_filter.setCurrentIndex(0)
         finally:

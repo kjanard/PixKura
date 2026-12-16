@@ -440,12 +440,16 @@ _TAG_STATS_CACHE = {}
 _TAG_STATS_CACHE_TIME = {}
 
 
+_DASHBOARD_ANALYTICS_CACHE = {}
+
+
 def invalidate_tag_stats_cache(db_file=None):
-    """Clears the cached tag statistics, characters, series, and search suggestions."""
-    global _TAG_STATS_CACHE, _TAG_STATS_CACHE_TIME, _CHAR_CACHE, _SERIES_CACHE, _SUGGESTIONS_CACHE
+    """Clears the cached tag statistics, characters, series, search suggestions, and dashboard analytics."""
+    global _TAG_STATS_CACHE, _TAG_STATS_CACHE_TIME, _CHAR_CACHE, _SERIES_CACHE, _SUGGESTIONS_CACHE, _DASHBOARD_ANALYTICS_CACHE
     if db_file:
         _TAG_STATS_CACHE.pop(db_file, None)
         _TAG_STATS_CACHE_TIME.pop(db_file, None)
+        _DASHBOARD_ANALYTICS_CACHE.pop(db_file, None)
         for k in [k for k in _CHAR_CACHE if k[0] == db_file]:
             _CHAR_CACHE.pop(k, None)
         for k in [k for k in _SERIES_CACHE if k[0] == db_file]:
@@ -455,6 +459,7 @@ def invalidate_tag_stats_cache(db_file=None):
     else:
         _TAG_STATS_CACHE.clear()
         _TAG_STATS_CACHE_TIME.clear()
+        _DASHBOARD_ANALYTICS_CACHE.clear()
         _CHAR_CACHE.clear()
         _SERIES_CACHE.clear()
         _SUGGESTIONS_CACHE.clear()
@@ -559,30 +564,94 @@ def get_all_search_suggestions(db_file, min_count=1, limit=2000, max_age_seconds
     return suggestions
 
 
-def get_dashboard_analytics(db_file):
+def get_dashboard_analytics(db_file, force_refresh: bool = False):
     """
     Computes aggregated library statistics for the Visual Dashboard:
-    total files, folders, tagged files, SFW/NSFW breakdown, favorites, top characters, top series, and top general tags.
+    total files, folders, storage size, media/extension breakdown, tagged files,
+    4-level rating breakdown (General/Sensitive/Questionable/Explicit), favorites,
+    OC/Original count, top 150 characters, top 100 series, top 100 artists,
+    top 200 general tags, and custom tags.
+    Caches result in memory per db_file until invalidated or force_refresh=True.
     """
+    if not force_refresh and db_file in _DASHBOARD_ANALYTICS_CACHE:
+        return dict(_DASHBOARD_ANALYTICS_CACHE[db_file])
     data = {
         "total_files": 0,
         "total_folders": 0,
+        "total_size_bytes": 0,
         "tagged_files": 0,
         "favorite_count": 0,
+        "original_count": 0,
         "sfw_count": 0,
         "nsfw_count": 0,
         "sensitive_count": 0,
+        "rating_breakdown": {"general": 0, "sensitive": 0, "questionable": 0, "explicit": 0},
+        "ext_breakdown": [],
+        "media_breakdown": {
+            "images": (0, 0),
+            "gifs": (0, 0),
+            "videos": (0, 0),
+            "ugoira": (0, 0),
+        },
         "top_characters": [],
         "top_series": [],
-        "top_tags": []
+        "top_artists": [],
+        "top_tags": [],
+        "custom_tags": [],
     }
     conn = None
     try:
         conn = sqlite3.connect(db_file, timeout=15.0)
         cursor = conn.cursor()
 
-        cursor.execute("SELECT COUNT(*) FROM file_index")
-        data["total_files"] = cursor.fetchone()[0] or 0
+        # 1. Single-pass file count, total storage bytes, and extension/media breakdown
+        cursor.execute("""
+            SELECT
+                CASE
+                    WHEN lower(filename) LIKE '%.jpg' OR lower(filename) LIKE '%.jpeg' THEN '.jpg'
+                    WHEN lower(filename) LIKE '%.png' THEN '.png'
+                    WHEN lower(filename) LIKE '%.webp' THEN '.webp'
+                    WHEN lower(filename) LIKE '%.bmp' THEN '.bmp'
+                    WHEN lower(filename) LIKE '%.gif' THEN '.gif'
+                    WHEN lower(filename) LIKE '%.mp4' THEN '.mp4'
+                    WHEN lower(filename) LIKE '%.webm' THEN '.webm'
+                    WHEN lower(filename) LIKE '%.mov' OR lower(filename) LIKE '%.mkv' OR lower(filename) LIKE '%.avi' THEN '.video'
+                    WHEN lower(filename) LIKE '%.zip' OR lower(filename) LIKE '%.ugoira' THEN '.zip'
+                    ELSE 'other'
+                END AS ext,
+                COUNT(*) AS cnt,
+                COALESCE(SUM(size), 0) AS total_bytes
+            FROM file_index
+            GROUP BY ext
+            ORDER BY total_bytes DESC
+        """)
+        ext_rows = cursor.fetchall()
+        data["ext_breakdown"] = ext_rows
+        tot_files = 0
+        tot_bytes = 0
+        img_c, img_b = 0, 0
+        gif_c, gif_b = 0, 0
+        vid_c, vid_b = 0, 0
+        ugo_c, ugo_b = 0, 0
+        for ext, cnt, bsz in ext_rows:
+            tot_files += cnt
+            tot_bytes += bsz
+            if ext in ('.jpg', '.png', '.webp', '.bmp'):
+                img_c += cnt; img_b += bsz
+            elif ext == '.gif':
+                gif_c += cnt; gif_b += bsz
+            elif ext in ('.mp4', '.webm', '.video'):
+                vid_c += cnt; vid_b += bsz
+            elif ext == '.zip':
+                ugo_c += cnt; ugo_b += bsz
+        data["total_files"] = tot_files
+        data["total_size_bytes"] = tot_bytes
+        data["media_breakdown"] = {
+            "images": (img_c, img_b),
+            "gifs": (gif_c, gif_b),
+            "videos": (vid_c, vid_b),
+            "ugoira": (ugo_c, ugo_b),
+        }
 
         cursor.execute("SELECT COUNT(*) FROM thumbnails")
         data["total_folders"] = cursor.fetchone()[0] or 0
@@ -590,7 +659,6 @@ def get_dashboard_analytics(db_file):
         cursor.execute("SELECT COUNT(DISTINCT path) FROM file_tags WHERE category != 10")
         raw_tagged = cursor.fetchone()[0] or 0
         if data["total_files"] > 0 and raw_tagged > data["total_files"]:
-            # Exclude orphaned tag records not in file_index
             cursor.execute("""
                 SELECT COUNT(DISTINCT ft.path)
                 FROM file_tags ft
@@ -604,7 +672,21 @@ def get_dashboard_analytics(db_file):
         cursor.execute("SELECT COUNT(DISTINCT path) FROM file_tags WHERE category = 10 AND tag_name = 'favorite'")
         data["favorite_count"] = cursor.fetchone()[0] or 0
 
-        # SFW / NSFW Counts
+        cursor.execute("SELECT COUNT(DISTINCT path) FROM file_tags WHERE category = 3 AND tag_name = 'original'")
+        data["original_count"] = cursor.fetchone()[0] or 0
+
+        # 4-Level Rating Breakdown (indexed by category IN (5, 9))
+        cursor.execute("""
+            SELECT tag_name, COUNT(DISTINCT path)
+            FROM file_tags
+            WHERE category IN (5, 9) AND tag_name IN ('general', 'sensitive', 'questionable', 'explicit')
+            GROUP BY tag_name
+        """)
+        for rname, rcnt in cursor.fetchall():
+            if rname in data["rating_breakdown"]:
+                data["rating_breakdown"][rname] = rcnt or 0
+
+        # SFW / NSFW Counts (exact parity with query_parser safety definitions)
         from query_parser import NSFW_EXPLICIT_TAGS, SENSITIVE_ECCHI_TAGS
         nsfw_placeholders = ','.join(['?'] * len(NSFW_EXPLICIT_TAGS))
         cursor.execute(f"""
@@ -616,7 +698,6 @@ def get_dashboard_analytics(db_file):
         data["nsfw_count"] = nsfw
         data["sfw_count"] = max(0, data["tagged_files"] - nsfw)
 
-        # Sensitive Count
         sens_placeholders = ','.join(['?'] * len(SENSITIVE_ECCHI_TAGS))
         cursor.execute(f"""
             SELECT COUNT(DISTINCT path) FROM file_tags 
@@ -625,38 +706,61 @@ def get_dashboard_analytics(db_file):
         """, SENSITIVE_ECCHI_TAGS)
         data["sensitive_count"] = cursor.fetchone()[0] or 0
 
-        # Top Characters (Category 4)
+        # Top 150 Characters (Category 4)
         cursor.execute("""
             SELECT tag_name, COUNT(*) as cnt 
             FROM file_tags 
             WHERE category = 4 AND tag_name != '__none__' 
             GROUP BY tag_name 
             ORDER BY cnt DESC, tag_name ASC 
-            LIMIT 25
+            LIMIT 150
         """)
         data["top_characters"] = cursor.fetchall()
 
-        # Top Series (Category 3)
+        # Top 100 Series (Category 3)
         cursor.execute("""
             SELECT tag_name, COUNT(*) as cnt 
             FROM file_tags 
             WHERE category = 3 AND tag_name != '__none__' 
             GROUP BY tag_name 
             ORDER BY cnt DESC, tag_name ASC 
-            LIMIT 15
+            LIMIT 100
         """)
         data["top_series"] = cursor.fetchall()
 
-        # Top General Tags (Category 0 & 11)
+        # Top 100 Artists (from thumbnails + artists)
+        cursor.execute("""
+            SELECT t.artist_id, COALESCE(NULLIF(a.name, ''), t.artist_id) AS artist_name, COALESCE(t.file_count, 0) AS cnt
+            FROM thumbnails t
+            LEFT JOIN artists a ON t.artist_id = a.artist_id
+            WHERE COALESCE(t.file_count, 0) > 0
+            ORDER BY cnt DESC, artist_name ASC
+            LIMIT 100
+        """)
+        data["top_artists"] = cursor.fetchall()
+
+        # Top 200 General Tags (Category 0 & 11)
         cursor.execute("""
             SELECT tag_name, COUNT(*) as cnt 
             FROM file_tags 
             WHERE category IN (0, 11) AND tag_name != '__none__' 
             GROUP BY tag_name 
             ORDER BY cnt DESC, tag_name ASC 
-            LIMIT 60
+            LIMIT 200
         """)
         data["top_tags"] = cursor.fetchall()
+
+        # Top 60 Custom User Tags (Category 11)
+        cursor.execute("""
+            SELECT tag_name, COUNT(*) as cnt 
+            FROM file_tags 
+            WHERE category = 11 AND tag_name != '__none__' 
+            GROUP BY tag_name 
+            ORDER BY cnt DESC, tag_name ASC 
+            LIMIT 60
+        """)
+        data["custom_tags"] = cursor.fetchall()
+        _DASHBOARD_ANALYTICS_CACHE[db_file] = dict(data)
     except Exception as e:
         logging.error(f"Error computing dashboard analytics: {e}")
     finally:

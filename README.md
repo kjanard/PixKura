@@ -22,43 +22,54 @@
 
 ## Screenshots
 
-### Main Library Vault
+### Main Library Vault (Smart Adaptive Folder Covers & Virtual Grid)
 <p align="center">
   <img src="docs/screenshots/main_gallery.png" alt="PixKura Main Library Vault" width="880">
 </p>
 
-### All Files View & All Animate View
-| All Files View (`Safety` / `Size` / `Date` / `Character`) | All Animate View (`GIF` & `▶` MP4 Ugoira Badges) |
+### All Files View (SFW Lock, Filter Chips & Quick Inspector) & All Animate View
+| All Files View (`🛡️ SFW Only` • Filter Chips • Quick Inspector) | All Animate View (`▶` MP4 Ugoira • `GIF` • `ZIP` Badges) |
 | :---: | :---: |
-| <img src="docs/screenshots/all_files_view.png" alt="PixKura All Files View" width="430"> | <img src="docs/screenshots/animate_view.png" alt="PixKura All Animate View" width="430"> |
+| <img src="docs/screenshots/all_files_view.png" alt="PixKura All Files View with Quick Inspector" width="430"> | <img src="docs/screenshots/animate_view.png" alt="PixKura All Animate View" width="430"> |
 
-### AI & Booru Tag Scanner
+### Lightbox Viewer (Real-Pixel Zoom, Filmstrip Media Badges & Clickable Tag Chips)
 <p align="center">
-  <img src="docs/screenshots/ai_tag_scanner.png" alt="PixKura AI & Booru Tag Scanner" width="820">
+  <img src="docs/screenshots/lightbox_viewer.png" alt="PixKura Lightbox Viewer" width="880">
 </p>
 
-### Library Visual Dashboard & Analytics
+### 4-Tab Library Visual Dashboard & Multi-Tag Query Builder
 <p align="center">
-  <img src="docs/screenshots/dashboard_analytics.png" alt="PixKura Library Visual Dashboard" width="820">
+  <img src="docs/screenshots/dashboard_analytics.png" alt="PixKura Library Visual Dashboard" width="840">
 </p>
 
-### Account-Safe Pixiv Download Manager (Batch Queue + Instant 0ms Auto-Tag)
+### 3-Tab AI & Booru Tag Scanner (4-Lane Parallel Cascade + Speed Duo 2-in-1)
 <p align="center">
-  <img src="docs/screenshots/download_manager.png" alt="PixKura Pixiv Download Manager" width="680">
+  <img src="docs/screenshots/ai_tag_scanner.png" alt="PixKura AI & Booru Tag Scanner" width="800">
 </p>
+
+### Account-Safe Pixiv Download Manager (Single Download & Batch Queue)
+| Single Download (`Auto-Abort 429/403/401` + `0ms` Auto-Tag) | Batch Queue (`หลายลิงก์` • `Max/Target` • Safe Breaks) |
+| :---: | :---: |
+| <img src="docs/screenshots/download_manager.png" alt="PixKura Pixiv Download Manager" width="430"> | <img src="docs/screenshots/download_batch_queue.png" alt="PixKura Batch Queue Mode" width="430"> |
+
+### Built-in Tools & Library Utilities (`🧰 Tools ▾`)
+| 🔍 Duplicate Finder (`64-bit dHash`) | 📦 LoRA Dataset Exporter (SFW Guard) | 📂 Relocate Library Path (Atomic DB) |
+| :---: | :---: | :---: |
+| <img src="docs/screenshots/duplicate_finder.png" alt="Duplicate Finder" width="280"> | <img src="docs/screenshots/dataset_exporter.png" alt="LoRA Dataset Exporter" width="280"> | <img src="docs/screenshots/relocate_library.png" alt="Relocate Library Path" width="280"> |
 
 ---
 
 ## Key Features
 
-### 0. Modern Gallery UI & UX Overhaul (V.34)
-* **🎨 Smart Adaptive Folder Covers (`1 / 2 / 3 / 4+` Layout)**: Eliminates empty dark quadrants on artist folders with fewer than 4 artworks — renders full-bleed `240×240` for 1 image, 2-column split for 2 images, hero + 2 stacked right for 3 images, and a crisp 2×2 mosaic with 2px dividers for 4+ images.
-* **🔍 Thumbnail Zoom Slider (`120px – 320px`) + `Ctrl + Scroll`**: Dynamically resize gallery thumbnails across Folders, All Files, and Artist Detail views from the status bar or via `Ctrl + Mouse Wheel` (persisted automatically in `config.json`).
-* **🧰 Decluttered Toolbar + 1-Click `🛡️ SFW Lock` Toggle**: Consolidates maintenance actions (`Rescan`, `Update Artist Names`, `Randomize Covers`, `Find Duplicates`, `Export LoRA Dataset`, `Optimize Database (VACUUM)`, and `Relocate Library Path...`) into a sleek `🧰 Tools ▾` dropdown, paired with an instant emerald-green `🛡️ SFW Lock` toggle that hides all 18+ works in 1 click.
-* **🏷️ Removable Active Filter Chips**: Automatically displays color-coded pills (`[👤 char:...]`, `[⭐ Favorites]`, `[🛡️ SFW Locked]`, `[🚫 -tag]`) directly beneath the Search bar so individual criteria can be inspected or removed in 1 click.
-* **ℹ️ Collapsible Quick Inspector Drawer (`Ctrl+I`)**: Click any artwork or folder once to inspect a larger preview, dimensions/size, safety rating badge, and **clickable Character / Series / General tag chips** (click any tag to search immediately!) plus 1-click `⭐ Fav`, `🔍 Lightbox`, and `📂 Folder` actions.
+### 0. Modern Gallery UI, Lightbox, Dashboard & Account-Safe Downloader Overhaul (V.34)
+* **⚡ `O(1)` 201 FPS `VirtualGridView` + Smooth Thumbnail Zoom (`120px – 320px`)**: Replaced `QListView(IconMode)` with a custom math-based virtualized gallery grid (`VirtualGridView` + `ThumbnailItemDelegate`), delivering buttery-smooth continuous zooming (`Ctrl + Scroll` or status-bar slider) and instant scrolling even across **277,000+ artworks** with clean 2-line wrapped filenames.
+* **🎨 Smart Adaptive Folder Covers (`1 / 2 / 3 / 4+` Layout) + Live Viewport Upgrade**: Eliminates empty dark quadrants on artist folders with fewer than 4 artworks — renders full-bleed `240×240` for 1 image, 2-column split for 2 images, hero + 2 stacked right for 3 images, and a crisp 2×2 mosaic with 2px dividers for 4+ images, with seamless live viewport auto-upgrading for legacy covers as you scroll.
+* **🧰 Decluttered Toolbar + Mutually Exclusive `🛡️ SFW` & `🔞 NSFW` 1-Click Toggles**: Consolidates maintenance actions (`Rescan`, `Update Artist Names`, `Randomize Covers`, `Find Duplicates`, `Export LoRA Dataset`, `Optimize Database (VACUUM)`, and `Relocate Library Path...`) into a sleek `🧰 Tools ▾` dropdown, paired with instant emerald `🛡️ SFW Only` and crimson `🔞 NSFW Only` toggles.
+* **🏷️ Removable Active Filter Chips & Collapsible Quick Inspector Drawer (`Ctrl+I`)**: Displays color-coded removable filter pills directly beneath the Search bar, plus a collapsible right-side `QuickInspectorPanel` with artwork preview, dimensions/size, safety badge, clickable tag chips, and 1-click `⭐ Fav` / `🔍 Lightbox` / `📂 Folder` actions.
+* **🖼️ Modernized Lightbox Viewer (Real-Pixel Zoom, Filmstrip & Media Badges)**: True-pixel zoom (`5%–1600%`, `100% == 1:1 Actual`), cursor-pinned wheel zoom & smart double-click (`Fit ↔ 1:1`), edge-clamped panning, `90°` rotation (`Ctrl+R`), corner Minimap navigator, collapsible bottom Filmstrip with crisp **`▶` Video / `GIF` / `UGO` Ugoira badges**, background Next/Prev preloader, clickable Character/Series/General tag chips, custom tag deletion (`×`), `🌐 Pixiv` / `📋 Copy` / `▶ Slide` / `⛶ Fullscreen`, and focus-safe keyboard shortcuts.
+* **📊 4-Tab Library Visual Dashboard + Multi-Tag Query Builder + Animated Loading Overlay**: Displays 5 clickable KPI cards (including Total Storage GB), a 3-color `SafetyRatioBar` (`General / Sensitive / NSFW`), 4 searchable tabs (`🏆 Characters & Series`, `🎨 Top Artists`, `☁️ Tag Cloud`, `💾 Storage & Health`), a **Multi-Tag Query Builder** basket (`Ctrl+Click` to combine tags), in-memory analytics caching, and a frosted animated loading overlay.
+* **🛡️ Account-Safe Download Manager (`Auto-Abort 429/403/401` + Batch Queue)**: Dark gradient 2-tab UI (`📥 Single Download` + `📋 Batch Queue`) with an immediate HTTP `429 / 403 / 401` & JSON rate-limit **Circuit Breaker** that halts both single downloads and entire batch queues to protect your Pixiv account, strict `.pixiv.net`-only `PHPSESSID` cookie scoping, zero-waste disk skip before API calls, human-like randomized cooldown jitter + auto-breaks every 10 items, independent `Max/Target` limit per tab, and instant `0ms` offline auto-tagging.
 * **📂 One-Click Library Path Relocation (`Relocate Library Path...`)**: Move your Pixiv archive to a new drive or PC and update `file_index`, `file_tags`, and `file_thumbnails` atomically in 1 click without losing any AI tags, favorites, or thumbnails.
-* **📋 Modernized Download Manager + Batch Queue Mode**: Dark gradient header-card UI with a dedicated **Batch Queue (`หลายลิงก์`)** tab supporting multi-line Pixiv artwork/artist/bookmark URLs or IDs downloaded sequentially under Safe Mode delays, plus a `👁️` Show/Hide toggle for the DPAPI-encrypted cookie.
 
 ### 1. 3-Tier Parallel Master Tagging Cascade & Local GPU/NPU AI Engine (V.33)
 * **True 3-Lane Parallel 3-Tier Cascade (`Danbooru || Pixiv || Local AI + Smart Filename`)**:
@@ -131,7 +142,8 @@ PixKura is designed specifically to solve the performance bottlenecks of managin
 ┌─────────────────────────────────────────────────────────────────────────┐
 │                           Main Thread (PyQt6 UI)                        │
 │   ┌─────────────────────┐   ┌─────────────────┐   ┌─────────────────┐   │
-│   │ QListView (Folders) │   │ QListView(Files)│   │  Search / Filter│   │
+│   │ VirtualGridView     │   │ VirtualGridView │   │ Search / Chips /│   │
+│   │ (Folders - O(1))    │   │ (Files - O(1))  │   │ Quick Inspector │   │
 │   └──────────┬──────────┘   └────────┬────────┘   └────────┬────────┘   │
 │              │                       │                     │            │
 │   ┌──────────┴───────────────────────┴─────────────────────┴────────┐   │
@@ -217,15 +229,15 @@ PixKura is designed specifically to solve the performance bottlenecks of managin
 pixkura/
 ├── main.py                 # Application entry point, main window layout, and UI event orchestration
 ├── query_parser.py         # Advanced Danbooru boolean parser, artist/favorite resolvers, and hybrid SFW/NSFW engine
-├── dashboard_dialog.py     # Visual Dashboard & Interactive Tag Cloud for library analytics, safety ratios, and characters
-├── lightbox_viewer.py      # Fast In-App Image/Video Viewer with zoom/pan, favorites, custom tags, and AI metadata sidebar
-├── danbooru_api.py         # Danbooru REST client, anonymous Pixiv 48-ID batch/404 fetcher, and multilingual EN/JP/CN/KO filename/series parser
+├── dashboard_dialog.py     # 4-Tab Visual Dashboard (Characters/Series, Top Artists, Tag Cloud, Storage & Health, Multi-Tag Query Builder)
+├── lightbox_viewer.py      # Modern Lightbox Viewer with 5%-1600% cursor-pinned zoom, Fit/Fill/1:1, Minimap, Filmstrip media badges & Tag Chips
+├── danbooru_api.py         # Danbooru REST & Gelbooru MD5 clients, anonymous Pixiv 48-ID batch/404 fetcher, and multilingual EN/JP/CN/KO parser
 ├── tagger.py               # Local AI Tagger engine (WD14/WD v3/PixAI v0.9/Camie v2, Speed Duo 2-in-1, All Best 3-in-1) with calibrated presets
-├── ai_tag_dialog.py        # 2-tab dialog for 3-Tier Parallel Scan, Speed Duo/All Best selection, Auto Thresholds, and DB Backup/Reset
-├── download_dialog.py      # Standalone dialog for Account-Safe Pixiv Download Manager (URL parser, R-18, MP4 Ugoira)
-├── models.py               # MVC components including ThumbnailListModel for high-performance QListView rendering
-├── workers.py              # Multithreaded workers for 3-Lane Cascade, Offline 63k Vocab, Danbooru Resolver, MP4 Ugoira, dHash, and Dataset Export
-├── components.py           # Custom UI classes (MinimizableDialog, SearchHelpDialog, DatasetExporterDialog, DuplicateFinderDialog)
+├── ai_tag_dialog.py        # 3-Tab dialog for 4-Lane Parallel Scan, Danbooru/Gelbooru DPAPI API keys, Speed Duo/All Best, and DB Backup/Reset
+├── download_dialog.py      # 2-Tab Account-Safe Pixiv Download Manager (Single + Batch Queue, 429/403/401 Auto-Abort, MP4 Ugoira, 0ms Auto-Tag)
+├── models.py               # MVC components including ThumbnailListModel for high-performance VirtualGridView rendering
+├── workers.py              # Multithreaded workers for 4-Lane Cascade, Offline 63k Vocab, Account-Safe Downloader, MP4 Ugoira, dHash & Export
+├── components.py           # Custom UI classes (VirtualGridView, ThumbnailItemDelegate, QuickInspectorPanel, RelocateLibraryDialog, etc.)
 ├── style_sheet.py          # QSS styling rules defining the dark theme aesthetics
 ├── utils.py                # Helpers for media decoding, dHash calculation, NPU detection, and drive media type detection (HDD/SSD)
 ├── database.py             # SQLite table schemas, migration scripts, favorites/custom tags, and orphan cleanup helpers

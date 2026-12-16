@@ -147,6 +147,28 @@ QPushButton#btn_sfw_lock:checked:hover {
     background-color: #047857;
 }
 
+QPushButton#btn_nsfw_lock {
+    background-color: #1e1e24;
+    border: 1px solid #2d2d34;
+    color: #d1d5db;
+    padding: 5px 12px;
+}
+
+QPushButton#btn_nsfw_lock:hover {
+    border: 1px solid #ef4444;
+    color: #ffffff;
+}
+
+QPushButton#btn_nsfw_lock:checked {
+    background-color: #7f1d1d;
+    border: 1px solid #ef4444;
+    color: #fee2e2;
+}
+
+QPushButton#btn_nsfw_lock:checked:hover {
+    background-color: #991b1b;
+}
+
 QPushButton#btn_inspector {
     background-color: #1e1e24;
     border: 1px solid #2d2d34;

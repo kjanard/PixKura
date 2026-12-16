@@ -1,487 +1,961 @@
 import os
-import sys
+import time
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QProgressBar,
-    QTabWidget, QWidget, QScrollArea, QFrame, QGridLayout, QApplication
+    QTabWidget, QWidget, QScrollArea, QFrame, QGridLayout, QLineEdit, QApplication
 )
-from PyQt6.QtCore import Qt, pyqtSignal, QThread
-from PyQt6.QtGui import QFont, QColor
+from PyQt6.QtCore import Qt, pyqtSignal, QThread, QRectF, QTimer
+from PyQt6.QtGui import QColor, QPainter, QPainterPath, QBrush
 
 from config import DB_FILE
 from database import get_dashboard_analytics
+from utils import format_size
+from components import MinimizableDialog, DuplicateFinderDialog, DatasetExporterDialog, FlowLayout, LoadingOverlay
+
 
 class AnalyticsWorker(QThread):
     finished = pyqtSignal(dict)
 
-    def __init__(self, db_file):
+    def __init__(self, db_file, force_refresh=False):
         super().__init__()
         self.db_file = db_file
+        self.force_refresh = force_refresh
 
     def run(self):
-        data = get_dashboard_analytics(self.db_file)
+        data = get_dashboard_analytics(self.db_file, force_refresh=self.force_refresh)
         self.finished.emit(data)
 
 
-from components import MinimizableDialog, DuplicateFinderDialog, DatasetExporterDialog
+class SafetyRatioBar(QWidget):
+    """Crisp custom-painted 3-segment safety distribution bar (General / Sensitive / NSFW)."""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(16)
+        self._general = 1
+        self._sensitive = 0
+        self._nsfw = 0
+
+    def set_counts(self, general: int, sensitive: int, nsfw: int):
+        self._general = max(0, int(general))
+        self._sensitive = max(0, int(sensitive))
+        self._nsfw = max(0, int(nsfw))
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        clip = QPainterPath()
+        clip.addRoundedRect(rect, 6.0, 6.0)
+        painter.setClipPath(clip)
+        painter.fillRect(rect, QColor("#1e1e28"))
+
+        total = self._general + self._sensitive + self._nsfw
+        if total > 0:
+            w = rect.width()
+            x = rect.left()
+            for count, color in (
+                (self._general, "#059669"),
+                (self._sensitive, "#d97706"),
+                (self._nsfw, "#dc2626"),
+            ):
+                if count <= 0:
+                    continue
+                seg_w = (count / total) * w
+                painter.fillRect(QRectF(x, rect.top(), seg_w + 0.5, rect.height()), QColor(color))
+                x += seg_w
+
+        painter.setClipping(False)
+        painter.setPen(QColor("#2d2d3c"))
+        painter.drawRoundedRect(rect, 6.0, 6.0)
+        painter.end()
+
+
+class ClickableKpiCard(QFrame):
+    """Interactive KPI card that emits clicked() so users can jump straight to a filter or tab."""
+    clicked = pyqtSignal()
+
+    def __init__(self, title: str, val: str, sub: str, val_color: str = "#f9fafb", parent=None):
+        super().__init__(parent)
+        self.setProperty("class", "kpi-card")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        l = QVBoxLayout(self)
+        l.setContentsMargins(12, 9, 12, 9)
+        l.setSpacing(2)
+
+        self.lbl_title = QLabel(title)
+        self.lbl_title.setProperty("class", "kpi-title")
+        l.addWidget(self.lbl_title)
+
+        self.lbl_val = QLabel(val)
+        self.lbl_val.setProperty("class", "kpi-value")
+        self.lbl_val.setStyleSheet(f"color: {val_color}; font-size: 20px; font-weight: bold; background: transparent;")
+        l.addWidget(self.lbl_val)
+
+        self.lbl_sub = QLabel(sub)
+        self.lbl_sub.setProperty("class", "kpi-sub")
+        l.addWidget(self.lbl_sub)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+        super().mousePressEvent(event)
 
 
 class DashboardDialog(MinimizableDialog):
     """
-    Visual Dashboard & Interactive Tag Cloud for PixKura.
-    Displays KPI statistics, SFW/NSFW safety ratio, character leaderboards,
-    and a clickable tag cloud.
+    Visual Dashboard, Interactive Analytics & Multi-Tag Query Builder for PixKura (V.34).
+    Displays clickable KPI cards, 3-color safety ratio, Top 150 Characters, Top 100 Series,
+    Top 100 Artists, live-searchable 200-tag FlowLayout Cloud, Storage & Media Breakdown,
+    and a Multi-Tag Query Builder basket.
     """
     query_selected = pyqtSignal(str)
 
-    def __init__(self, parent=None, on_apply_query=None):
+    def __init__(self, parent=None, on_apply_query=None, db_file=DB_FILE):
         super().__init__(parent)
         self.on_apply_query = on_apply_query
-        self.setWindowTitle("📊 Library Visual Dashboard & Tag Cloud (สถิติคลังภาพและกลุ่มแท็ก)")
-        self.resize(940, 720)
+        self.db_file = db_file or DB_FILE
+        self.worker = None
+        self._data = {}
+        self._builder_tokens = []
+        self._tag_cloud_mode = "ALL"  # 'ALL' | 'CUSTOM'
+
+        self.setWindowTitle("📊 Library Visual Dashboard & Analytics (สถิติคลังภาพ)")
+        self.resize(1060, 790)
         self.setStyleSheet("""
             QDialog {
-                background-color: #121216;
+                background-color: #111218;
                 color: #e5e7eb;
             }
             QFrame.kpi-card {
-                background-color: #1a1a24;
-                border: 1px solid #2d2d38;
+                background-color: #171923;
+                border: 1px solid #292d3e;
                 border-radius: 10px;
-                padding: 12px;
             }
             QFrame.kpi-card:hover {
                 border-color: #3b82f6;
+                background-color: #1c2030;
             }
             QLabel.kpi-title {
                 color: #9ca3af;
-                font-size: 12px;
+                font-size: 11px;
                 font-weight: 600;
-                text-transform: uppercase;
-            }
-            QLabel.kpi-value {
-                color: #f9fafb;
-                font-size: 24px;
-                font-weight: bold;
-                margin-top: 4px;
+                background: transparent;
             }
             QLabel.kpi-sub {
-                color: #6b7280;
+                color: #7c8598;
                 font-size: 11px;
-                margin-top: 2px;
+                background: transparent;
             }
             QTabWidget::pane {
-                border: 1px solid #2d2d38;
-                background-color: #16161f;
+                border: 1px solid #282c3d;
+                background-color: #151720;
                 border-radius: 8px;
             }
             QTabBar::tab {
-                background-color: #1a1a24;
+                background-color: #181a25;
                 color: #9ca3af;
-                padding: 8px 20px;
-                border-top-left-radius: 6px;
-                border-top-right-radius: 6px;
+                padding: 8px 16px;
+                border: 1px solid #282c3d;
+                border-bottom: none;
+                border-top-left-radius: 7px;
+                border-top-right-radius: 7px;
                 margin-right: 4px;
                 font-weight: 600;
             }
             QTabBar::tab:selected {
-                background-color: #252538;
-                color: #60a5fa;
-                border-bottom: 2px solid #3b82f6;
-            }
-            QTabBar::tab:hover {
-                color: #ffffff;
-            }
-            QPushButton.tag-chip {
-                background-color: #222230;
+                background-color: #1e293b;
                 color: #93c5fd;
-                border: 1px solid #3b82f6;
-                border-radius: 12px;
-                padding: 4px 10px;
-                font-size: 12px;
+                border-color: #3b82f6;
             }
-            QPushButton.tag-chip:hover {
-                background-color: #3b82f6;
+            QTabBar::tab:hover:!selected {
                 color: #ffffff;
-            }
-            QPushButton.tag-chip-hot {
-                background-color: #3b2230;
-                color: #fca5a5;
-                border: 1px solid #ef4444;
-                border-radius: 14px;
-                padding: 6px 14px;
-                font-size: 13px;
-                font-weight: bold;
-            }
-            QPushButton.tag-chip-hot:hover {
-                background-color: #ef4444;
-                color: #ffffff;
-            }
-            QProgressBar {
-                border: 1px solid #2d2d38;
-                border-radius: 6px;
-                background-color: #1e1e28;
-                height: 14px;
-                text-align: center;
-                color: white;
-                font-size: 10px;
-                font-weight: bold;
-            }
-            QProgressBar::chunk {
-                background-color: #3b82f6;
-                border-radius: 5px;
+                background-color: #202436;
             }
             QScrollArea {
                 border: none;
                 background: transparent;
             }
+            QLineEdit.dash-search {
+                background-color: #10121a;
+                color: #f3f4f6;
+                border: 1px solid #2d3246;
+                border-radius: 6px;
+                padding: 5px 10px;
+                font-size: 12px;
+            }
+            QLineEdit.dash-search:focus {
+                border-color: #3b82f6;
+            }
         """)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 18, 18, 18)
-        layout.setSpacing(14)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
 
-        # Header with Title and Refresh
-        header = QHBoxLayout()
+        # --- Modern Gradient Header Banner ---
+        header_card = QFrame()
+        header_card.setStyleSheet("""
+            QFrame {
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #182038, stop:1 #131522);
+                border: 1px solid #2b3554;
+                border-radius: 10px;
+            }
+            QLabel { background: transparent; border: none; }
+        """)
+        h_layout = QHBoxLayout(header_card)
+        h_layout.setContentsMargins(14, 10, 14, 10)
+        h_layout.setSpacing(10)
+
         title_box = QVBoxLayout()
+        title_box.setSpacing(2)
         lbl_title = QLabel("📊 Library Visual Dashboard & Analytics")
-        lbl_title.setStyleSheet("font-size: 18px; font-weight: bold; color: #60a5fa;")
-        lbl_sub = QLabel("วิเคราะห์สถิติคลังภาพ Pixiv, สัดส่วนความปลอดภัย (SFW/NSFW), อันดับตัวละครยอดนิยม และ Tag Cloud")
+        lbl_title.setStyleSheet("font-size: 17px; font-weight: bold; color: #93c5fd;")
+        lbl_sub = QLabel(
+            "วิเคราะห์สถิติคลังภาพ Pixiv ครบทุกมิติ — ตัวละคร ซีรีส์ ศิลปิน พื้นที่จัดเก็บ และตัวช่วยผสมแท็กค้นหา"
+        )
         lbl_sub.setStyleSheet("font-size: 12px; color: #9ca3af;")
         title_box.addWidget(lbl_title)
         title_box.addWidget(lbl_sub)
-        header.addLayout(title_box)
-        header.addStretch()
+        h_layout.addLayout(title_box, 1)
 
-        self.btn_duplicates = QPushButton("🔍 Find Duplicates")
+        self.btn_duplicates = QPushButton("🔍 Duplicates")
+        self.btn_duplicates.setToolTip("Find Duplicate or Similar Artworks (dHash)")
         self.btn_duplicates.clicked.connect(self.open_duplicate_finder)
-        header.addWidget(self.btn_duplicates)
+        h_layout.addWidget(self.btn_duplicates)
 
         self.btn_export_ds = QPushButton("📦 Export Dataset")
+        self.btn_export_ds.setToolTip("Export Artworks + .txt Captions for LoRA / Colab")
         self.btn_export_ds.clicked.connect(self.open_dataset_exporter)
-        header.addWidget(self.btn_export_ds)
+        h_layout.addWidget(self.btn_export_ds)
 
-        self.btn_refresh = QPushButton("🔄 Refresh Data")
-        self.btn_refresh.clicked.connect(self.load_data)
-        header.addWidget(self.btn_refresh)
-        layout.addLayout(header)
+        self.btn_refresh = QPushButton("🔄 Refresh")
+        self.btn_refresh.setToolTip("Recompute fresh analytics from SQLite")
+        self.btn_refresh.clicked.connect(lambda: self.load_data(force_refresh=True))
+        h_layout.addWidget(self.btn_refresh)
+        layout.addWidget(header_card)
 
-        # KPI Cards Row
+        # --- 5 Clickable KPI Cards ---
         kpi_row = QHBoxLayout()
-        kpi_row.setSpacing(12)
+        kpi_row.setSpacing(10)
 
-        self.card_files = self.create_kpi_card("📁 Total Artworks", "0", "0 Folders")
-        self.card_tagged = self.create_kpi_card("🤖 AI Tagged", "0", "0% Coverage")
-        self.card_sfw = self.create_kpi_card("🟢 SFW Safe Art", "0", "Safe for Colab", "#34d399")
-        self.card_nsfw = self.create_kpi_card("🔞 NSFW (18+)", "0", "Adult Content", "#f87171")
+        self.card_files = self.create_kpi_card("📁 Total Artworks", "0", "0 Folders", "#f9fafb", lambda: self.tabs.setCurrentIndex(1))
+        self.card_storage = self.create_kpi_card("💾 Total Storage", "0 B", "⭐ 0 Favs | 🎨 0 OC", "#38bdf8", lambda: self.tabs.setCurrentIndex(3))
+        self.card_tagged = self.create_kpi_card("🤖 AI Tagged", "0", "0% Coverage", "#a78bfa", lambda: self.tabs.setCurrentIndex(3))
+        self.card_sfw = self.create_kpi_card("🟢 SFW Safe Art", "0", "0% Safe", "#34d399", lambda: self.handle_item_click("rating:sfw"))
+        self.card_nsfw = self.create_kpi_card("🔞 NSFW (18+)", "0", "0% Adult", "#f87171", lambda: self.handle_item_click("rating:nsfw"))
 
-        kpi_row.addWidget(self.card_files['frame'])
-        kpi_row.addWidget(self.card_tagged['frame'])
-        kpi_row.addWidget(self.card_sfw['frame'])
-        kpi_row.addWidget(self.card_nsfw['frame'])
+        for c in (self.card_files, self.card_storage, self.card_tagged, self.card_sfw, self.card_nsfw):
+            kpi_row.addWidget(c['frame'], 1)
         layout.addLayout(kpi_row)
 
-        # Safety Segmented Progress Bar
+        # --- 3-Color Safety Distribution Bar ---
         safety_box = QVBoxLayout()
+        safety_box.setSpacing(4)
         safety_header = QHBoxLayout()
-        safety_title = QLabel("🛡️ Content Safety Ratio (สัดส่วนความปลอดภัย)")
+        safety_title = QLabel("🛡️ Content Safety Ratio (🟢 General / ⚠️ Sensitive / 🔞 NSFW)")
         safety_title.setStyleSheet("font-size: 12px; font-weight: bold; color: #d1d5db;")
-        self.lbl_safety_ratio = QLabel("SFW: 0% | NSFW: 0%")
-        self.lbl_safety_ratio.setStyleSheet("font-size: 12px; color: #9ca3af;")
+        self.lbl_safety_ratio = QLabel("Loading...")
+        self.lbl_safety_ratio.setStyleSheet("font-size: 11px; color: #9ca3af;")
         safety_header.addWidget(safety_title)
         safety_header.addStretch()
         safety_header.addWidget(self.lbl_safety_ratio)
         safety_box.addLayout(safety_header)
 
-        self.safety_bar = QProgressBar()
-        self.safety_bar.setRange(0, 100)
-        self.safety_bar.setValue(100)
-        self.safety_bar.setStyleSheet("""
-            QProgressBar {
-                border: 1px solid #2d2d38;
-                border-radius: 6px;
-                background-color: #7f1d1d;
-                height: 16px;
-                text-align: center;
-                color: #ffffff;
-                font-weight: bold;
-                font-size: 10px;
-            }
-            QProgressBar::chunk {
-                background-color: #059669;
-                border-radius: 5px;
-            }
-        """)
+        self.safety_bar = SafetyRatioBar()
         safety_box.addWidget(self.safety_bar)
         layout.addLayout(safety_box)
 
-        # Tabs for Detailed Analytics
+        # --- 4 Detailed Analytics Tabs ---
         self.tabs = QTabWidget()
-        
-        # Tab 1: Characters & Series
+
         self.tab_chars = QWidget()
         self.setup_characters_tab()
-        self.tabs.addTab(self.tab_chars, "🏆 Top Characters & Series")
+        self.tabs.addTab(self.tab_chars, "🏆 Characters && Series")
 
-        # Tab 2: Interactive Tag Cloud
+        self.tab_artists = QWidget()
+        self.setup_artists_tab()
+        self.tabs.addTab(self.tab_artists, "🎨 Top Artists")
+
         self.tab_tags = QWidget()
         self.setup_tag_cloud_tab()
-        self.tabs.addTab(self.tab_tags, "☁️ Interactive Tag Cloud")
+        self.tabs.addTab(self.tab_tags, "☁️ Tag Cloud")
 
-        layout.addWidget(self.tabs)
+        self.tab_storage = QWidget()
+        self.setup_storage_tab()
+        self.tabs.addTab(self.tab_storage, "💾 Storage && Health")
 
-        # Footer Actions
+        layout.addWidget(self.tabs, 1)
+
+        # --- Multi-Tag Query Builder Bar ---
+        self.builder_card = QFrame()
+        self.builder_card.setStyleSheet(
+            "QFrame { background-color: #161824; border: 1px solid #2b334c; border-radius: 8px; }"
+            "QLabel { background: transparent; border: none; }"
+        )
+        b_outer = QVBoxLayout(self.builder_card)
+        b_outer.setContentsMargins(10, 7, 10, 7)
+        b_outer.setSpacing(6)
+
+        b_top = QHBoxLayout()
+        b_top.setSpacing(8)
+        self.btn_multi_mode = QPushButton("➕ ผสมหลายแท็ก (Multi-Tag)")
+        self.btn_multi_mode.setCheckable(True)
+        self.btn_multi_mode.setToolTip(
+            "เปิดโหมดนี้ (หรือกด Ctrl+คลิก) เพื่อจิ้มเลือกผสมหลายแท็ก/ตัวละคร/เรตติ้งก่อนกดค้นหาทีเดียว"
+        )
+        self.btn_multi_mode.setStyleSheet(
+            "QPushButton { background-color: #1f2232; border: 1px solid #374151; border-radius: 6px; padding: 4px 10px; font-size: 12px; font-weight: 600; color: #d1d5db; }"
+            "QPushButton:hover { border-color: #3b82f6; color: #ffffff; }"
+            "QPushButton:checked { background-color: #1e3a8a; border-color: #60a5fa; color: #eff6ff; }"
+        )
+        b_top.addWidget(self.btn_multi_mode)
+
+        self.lbl_builder_hint = QLabel("💡 คลิกปกติ = ค้นหาทันที • Ctrl+คลิก (หรือเปิดโหมดผสม) = เพิ่มลงตะกร้าค้นหา")
+        self.lbl_builder_hint.setStyleSheet("font-size: 11px; color: #9ca3af;")
+        b_top.addWidget(self.lbl_builder_hint, 1)
+
+        self.btn_clear_builder = QPushButton("🗑️ ล้าง")
+        self.btn_clear_builder.setStyleSheet("padding: 4px 10px; font-size: 12px;")
+        self.btn_clear_builder.setVisible(False)
+        self.btn_clear_builder.clicked.connect(self.clear_query_builder)
+        b_top.addWidget(self.btn_clear_builder)
+
+        self.btn_run_builder = QPushButton("🔎 ค้นหาชุดนี้ (0)")
+        self.btn_run_builder.setStyleSheet(
+            "QPushButton { background-color: #2563eb; border: 1px solid #60a5fa; border-radius: 6px; padding: 4px 12px; color: #ffffff; font-size: 12px; font-weight: bold; }"
+            "QPushButton:hover { background-color: #3b82f6; }"
+        )
+        self.btn_run_builder.setVisible(False)
+        self.btn_run_builder.clicked.connect(self.run_query_builder)
+        b_top.addWidget(self.btn_run_builder)
+        b_outer.addLayout(b_top)
+
+        self.builder_chips_widget = QWidget()
+        self.builder_chips_widget.setStyleSheet("background: transparent;")
+        self.builder_chips_layout = FlowLayout(self.builder_chips_widget, margin=0, h_spacing=6, v_spacing=4)
+        self.builder_chips_widget.setVisible(False)
+        b_outer.addWidget(self.builder_chips_widget)
+        layout.addWidget(self.builder_card)
+
+        # --- Footer Quick Filters ---
         footer = QHBoxLayout()
-        btn_view_fav = QPushButton("⭐ View Favorites (is:fav)")
-        btn_view_fav.clicked.connect(lambda: self.apply_query_and_close("is:fav"))
+        footer.setSpacing(8)
+        btn_view_fav = QPushButton("⭐ Favorites")
+        btn_view_fav.clicked.connect(lambda: self.handle_item_click("is:fav"))
         footer.addWidget(btn_view_fav)
 
-        btn_view_sfw = QPushButton("🟢 View All SFW (ดูภาพปลอดภัย)")
-        btn_view_sfw.clicked.connect(lambda: self.apply_query_and_close("rating:sfw"))
+        btn_view_oc = QPushButton("🎨 OC / Original")
+        btn_view_oc.clicked.connect(lambda: self.handle_item_click("series:original"))
+        footer.addWidget(btn_view_oc)
+
+        btn_view_sfw = QPushButton("🟢 SFW Only")
+        btn_view_sfw.clicked.connect(lambda: self.handle_item_click("rating:sfw"))
         footer.addWidget(btn_view_sfw)
 
-        btn_view_nsfw = QPushButton("🔞 View All NSFW (ดูภาพ 18+)")
-        btn_view_nsfw.clicked.connect(lambda: self.apply_query_and_close("rating:nsfw"))
+        btn_view_nsfw = QPushButton("🔞 NSFW Only")
+        btn_view_nsfw.clicked.connect(lambda: self.handle_item_click("rating:nsfw"))
         footer.addWidget(btn_view_nsfw)
 
         footer.addStretch()
-        btn_close = QPushButton("ปิดหน้าต่าง (Close)")
+        btn_close = QPushButton("ปิดหน้าต่าง")
         btn_close.clicked.connect(self.accept)
         footer.addWidget(btn_close)
         layout.addLayout(footer)
 
-        # Trigger data loading
-        self.load_data()
+        # Animated loading overlay + live elapsed timer
+        self.loading_overlay = LoadingOverlay(self)
+        self._load_started_at = 0.0
+        self._load_elapsed_timer = QTimer(self)
+        self._load_elapsed_timer.setInterval(500)
+        self._load_elapsed_timer.timeout.connect(self._update_loading_elapsed)
 
-    def open_duplicate_finder(self):
-        root = getattr(self.parent(), 'current_folder', None) if self.parent() else None
-        dlg = DuplicateFinderDialog(self, root_path=root, db_file=DB_FILE)
-        dlg.exec()
+        # Trigger initial data load (uses instant RAM cache if already computed!)
+        self.load_data(force_refresh=False)
 
-    def open_dataset_exporter(self):
-        dlg = DatasetExporterDialog(self, db_file=DB_FILE)
-        dlg.exec()
+    def create_kpi_card(self, title, val, sub, val_color="#f9fafb", on_click=None):
+        card = ClickableKpiCard(title, val, sub, val_color=val_color)
+        if on_click:
+            card.clicked.connect(on_click)
+        return {'frame': card, 'val': card.lbl_val, 'sub': card.lbl_sub}
 
-    def create_kpi_card(self, title, val, sub, val_color="#f9fafb"):
-        frame = QFrame()
-        frame.setProperty("class", "kpi-card")
-        l = QVBoxLayout(frame)
-        l.setContentsMargins(12, 10, 12, 10)
-        l.setSpacing(2)
-
-        lbl_t = QLabel(title)
-        lbl_t.setProperty("class", "kpi-title")
-        l.addWidget(lbl_t)
-
-        lbl_v = QLabel(val)
-        lbl_v.setProperty("class", "kpi-value")
-        lbl_v.setStyleSheet(f"color: {val_color}; font-size: 22px; font-weight: bold;")
-        l.addWidget(lbl_v)
-
-        lbl_s = QLabel(sub)
-        lbl_s.setProperty("class", "kpi-sub")
-        l.addWidget(lbl_s)
-
-        return {'frame': frame, 'val': lbl_v, 'sub': lbl_s}
-
+    # --- Tab 1: Characters & Series ---
     def setup_characters_tab(self):
-        tab_layout = QHBoxLayout(self.tab_chars)
-        tab_layout.setContentsMargins(12, 12, 12, 12)
-        tab_layout.setSpacing(16)
+        outer = QVBoxLayout(self.tab_chars)
+        outer.setContentsMargins(12, 10, 12, 10)
+        outer.setSpacing(8)
+
+        self.search_chars_input = QLineEdit()
+        self.search_chars_input.setProperty("class", "dash-search")
+        self.search_chars_input.setPlaceholderText("🔍 กรองชื่อตัวละครหรือซีรีส์ (Top 150 Characters / Top 100 Series)...")
+        self.search_chars_input.textChanged.connect(self._render_chars_and_series)
+        outer.addWidget(self.search_chars_input)
+
+        cols = QHBoxLayout()
+        cols.setSpacing(14)
 
         col_chars = QVBoxLayout()
-        lbl_c = QLabel("👤 Top Characters (25 อันดับตัวละครที่มีภาพเยอะที่สุด)")
-        lbl_c.setStyleSheet("font-size: 13px; font-weight: bold; color: #60a5fa; margin-bottom: 6px;")
-        col_chars.addWidget(lbl_c)
-
+        self.lbl_chars_hdr = QLabel("👤 Top Characters")
+        self.lbl_chars_hdr.setStyleSheet("font-size: 13px; font-weight: bold; color: #60a5fa;")
+        col_chars.addWidget(self.lbl_chars_hdr)
         scroll_c = QScrollArea()
         scroll_c.setWidgetResizable(True)
         self.widget_chars = QWidget()
+        self.widget_chars.setStyleSheet("background: transparent;")
         self.layout_chars = QVBoxLayout(self.widget_chars)
-        self.layout_chars.setSpacing(6)
+        self.layout_chars.setContentsMargins(0, 0, 4, 0)
+        self.layout_chars.setSpacing(5)
         self.layout_chars.addStretch()
         scroll_c.setWidget(self.widget_chars)
         col_chars.addWidget(scroll_c)
-        tab_layout.addLayout(col_chars, 3)
+        cols.addLayout(col_chars, 3)
 
         col_series = QVBoxLayout()
-        lbl_s = QLabel("📚 Top Series / Copyright (ซีรีส์ยอดนิยม)")
-        lbl_s.setStyleSheet("font-size: 13px; font-weight: bold; color: #a78bfa; margin-bottom: 6px;")
-        col_series.addWidget(lbl_s)
-
+        self.lbl_series_hdr = QLabel("📚 Top Series / Copyright")
+        self.lbl_series_hdr.setStyleSheet("font-size: 13px; font-weight: bold; color: #a78bfa;")
+        col_series.addWidget(self.lbl_series_hdr)
         scroll_s = QScrollArea()
         scroll_s.setWidgetResizable(True)
         self.widget_series = QWidget()
+        self.widget_series.setStyleSheet("background: transparent;")
         self.layout_series = QVBoxLayout(self.widget_series)
-        self.layout_series.setSpacing(6)
+        self.layout_series.setContentsMargins(0, 0, 4, 0)
+        self.layout_series.setSpacing(5)
         self.layout_series.addStretch()
         scroll_s.setWidget(self.widget_series)
         col_series.addWidget(scroll_s)
-        tab_layout.addLayout(col_series, 2)
+        cols.addLayout(col_series, 2)
 
+        outer.addLayout(cols, 1)
+
+    # --- Tab 2: Top Artists ---
+    def setup_artists_tab(self):
+        outer = QVBoxLayout(self.tab_artists)
+        outer.setContentsMargins(12, 10, 12, 10)
+        outer.setSpacing(8)
+
+        top = QHBoxLayout()
+        self.search_artists_input = QLineEdit()
+        self.search_artists_input.setProperty("class", "dash-search")
+        self.search_artists_input.setPlaceholderText("🔍 กรองชื่อศิลปินหรือ Artist ID (Top 100 ศิลปินที่มีภาพมากที่สุด)...")
+        self.search_artists_input.textChanged.connect(self._render_artists)
+        top.addWidget(self.search_artists_input, 1)
+        self.lbl_artists_count = QLabel("")
+        self.lbl_artists_count.setStyleSheet("font-size: 12px; color: #9ca3af;")
+        top.addWidget(self.lbl_artists_count)
+        outer.addLayout(top)
+
+        scroll_a = QScrollArea()
+        scroll_a.setWidgetResizable(True)
+        self.widget_artists = QWidget()
+        self.widget_artists.setStyleSheet("background: transparent;")
+        self.layout_artists = QGridLayout(self.widget_artists)
+        self.layout_artists.setContentsMargins(0, 0, 4, 0)
+        self.layout_artists.setSpacing(8)
+        scroll_a.setWidget(self.widget_artists)
+        outer.addWidget(scroll_a, 1)
+
+    # --- Tab 3: Interactive FlowLayout Tag Cloud ---
     def setup_tag_cloud_tab(self):
-        tab_layout = QVBoxLayout(self.tab_tags)
-        tab_layout.setContentsMargins(12, 12, 12, 12)
-        tab_layout.setSpacing(8)
+        outer = QVBoxLayout(self.tab_tags)
+        outer.setContentsMargins(12, 10, 12, 10)
+        outer.setSpacing(8)
 
-        lbl = QLabel("🏷️ Tag Cloud (คลิกที่แท็กเพื่อนำไปค้นหาทันที):")
-        lbl.setStyleSheet("font-size: 13px; font-weight: bold; color: #38bdf8;")
-        tab_layout.addWidget(lbl)
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        self.search_tags_input = QLineEdit()
+        self.search_tags_input.setProperty("class", "dash-search")
+        self.search_tags_input.setPlaceholderText("🔍 กรองแท็ก (Top 200 General Tags / Custom Tags)...")
+        self.search_tags_input.textChanged.connect(self._render_tag_cloud)
+        top.addWidget(self.search_tags_input, 1)
+
+        self.btn_cloud_all = QPushButton("☁️ All Tags")
+        self.btn_cloud_all.setCheckable(True)
+        self.btn_cloud_all.setChecked(True)
+        self.btn_cloud_all.clicked.connect(lambda: self._set_tag_cloud_mode("ALL"))
+        top.addWidget(self.btn_cloud_all)
+
+        self.btn_cloud_custom = QPushButton("⭐ Custom Tags")
+        self.btn_cloud_custom.setCheckable(True)
+        self.btn_cloud_custom.clicked.connect(lambda: self._set_tag_cloud_mode("CUSTOM"))
+        top.addWidget(self.btn_cloud_custom)
+        outer.addLayout(top)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         self.widget_cloud = QWidget()
-        self.layout_cloud = QGridLayout(self.widget_cloud)
-        self.layout_cloud.setSpacing(8)
+        self.widget_cloud.setStyleSheet("background: transparent;")
+        self.layout_cloud = FlowLayout(self.widget_cloud, margin=4, h_spacing=7, v_spacing=7)
         scroll.setWidget(self.widget_cloud)
-        tab_layout.addWidget(scroll)
+        outer.addWidget(scroll, 1)
 
-    def load_data(self):
+    def _set_tag_cloud_mode(self, mode: str):
+        self._tag_cloud_mode = mode
+        self.btn_cloud_all.setChecked(mode == "ALL")
+        self.btn_cloud_custom.setChecked(mode == "CUSTOM")
+        self._render_tag_cloud()
+
+    # --- Tab 4: Storage & Library Health ---
+    def setup_storage_tab(self):
+        outer = QHBoxLayout(self.tab_storage)
+        outer.setContentsMargins(14, 12, 14, 12)
+        outer.setSpacing(16)
+
+        # Left: Media Type Cards + File Extension Storage Breakdown
+        left_col = QVBoxLayout()
+        left_col.setSpacing(8)
+        lbl_m = QLabel("💾 พื้นที่จัดเก็บและประเภทไฟล์ (Media & Storage Breakdown)")
+        lbl_m.setStyleSheet("font-size: 13px; font-weight: bold; color: #38bdf8;")
+        left_col.addWidget(lbl_m)
+
+        media_grid = QGridLayout()
+        media_grid.setSpacing(8)
+        self.mcard_images = self.create_kpi_card("🖼️ Images", "0", "0 B", "#60a5fa", lambda: self.handle_item_click("type:image"))
+        self.mcard_gifs = self.create_kpi_card("🎞️ GIFs", "0", "0 B", "#34d399", lambda: self.handle_item_click("type:gif"))
+        self.mcard_videos = self.create_kpi_card("🎬 Videos", "0", "0 B", "#f87171", lambda: self.handle_item_click("type:video"))
+        self.mcard_ugoira = self.create_kpi_card("📦 Ugoira (.zip)", "0", "0 B", "#c084fc", lambda: self.handle_item_click("type:ugoira"))
+        media_grid.addWidget(self.mcard_images['frame'], 0, 0)
+        media_grid.addWidget(self.mcard_gifs['frame'], 0, 1)
+        media_grid.addWidget(self.mcard_videos['frame'], 1, 0)
+        media_grid.addWidget(self.mcard_ugoira['frame'], 1, 1)
+        left_col.addLayout(media_grid)
+
+        lbl_ext = QLabel("📂 แยกตามนามสกุลไฟล์ (เรียงตามขนาดพื้นที่):")
+        lbl_ext.setStyleSheet("font-size: 12px; font-weight: bold; color: #9ca3af; margin-top: 6px;")
+        left_col.addWidget(lbl_ext)
+
+        scroll_ext = QScrollArea()
+        scroll_ext.setWidgetResizable(True)
+        self.widget_ext = QWidget()
+        self.widget_ext.setStyleSheet("background: transparent;")
+        self.layout_ext = QVBoxLayout(self.widget_ext)
+        self.layout_ext.setContentsMargins(0, 0, 4, 0)
+        self.layout_ext.setSpacing(6)
+        self.layout_ext.addStretch()
+        scroll_ext.setWidget(self.widget_ext)
+        left_col.addWidget(scroll_ext, 1)
+        outer.addLayout(left_col, 1)
+
+        # Right: 4-Level Safety Breakdown & Tag Coverage Health
+        right_col = QVBoxLayout()
+        right_col.setSpacing(8)
+        lbl_r = QLabel("🛡️ สัดส่วนเรตติ้งละเอียด 4 ระดับ (คลิกเพื่อดูแต่ละระดับ)")
+        lbl_r.setStyleSheet("font-size: 13px; font-weight: bold; color: #fbbf24;")
+        right_col.addWidget(lbl_r)
+
+        self.widget_ratings = QWidget()
+        self.widget_ratings.setStyleSheet("background: transparent;")
+        self.layout_ratings = QVBoxLayout(self.widget_ratings)
+        self.layout_ratings.setContentsMargins(0, 0, 0, 0)
+        self.layout_ratings.setSpacing(8)
+        right_col.addWidget(self.widget_ratings)
+
+        lbl_h = QLabel("🩺 สุขภาพฐานข้อมูลแท็ก (Tag Library Health)")
+        lbl_h.setStyleSheet("font-size: 13px; font-weight: bold; color: #34d399; margin-top: 10px;")
+        right_col.addWidget(lbl_h)
+
+        self.lbl_health_summary = QLabel("Loading...")
+        self.lbl_health_summary.setWordWrap(True)
+        self.lbl_health_summary.setStyleSheet(
+            "background-color: #181b26; border: 1px solid #2b3248; border-radius: 8px; "
+            "padding: 12px; color: #d1d5db; font-size: 12px; line-height: 1.5;"
+        )
+        right_col.addWidget(self.lbl_health_summary)
+        right_col.addStretch()
+        outer.addLayout(right_col, 1)
+
+    def _update_loading_elapsed(self):
+        if self.loading_overlay.isVisible():
+            sec = int(max(0, time.monotonic() - self._load_started_at))
+            self.loading_overlay.label.setText(f"📊 กำลังวิเคราะห์สถิติคลังภาพจากฐานข้อมูล... ({sec} วิ)")
+
+    # --- Data Loading ---
+    def load_data(self, force_refresh: bool = False):
+        if self.worker is not None and self.worker.isRunning():
+            return
+        from database import _DASHBOARD_ANALYTICS_CACHE
+        if not force_refresh and self.db_file in _DASHBOARD_ANALYTICS_CACHE:
+            self.on_data_loaded(dict(_DASHBOARD_ANALYTICS_CACHE[self.db_file]))
+            return
         self.btn_refresh.setEnabled(False)
         self.btn_refresh.setText("⏳ Loading...")
-        self.worker = AnalyticsWorker(DB_FILE)
+        self._load_started_at = time.monotonic()
+        self.loading_overlay.start(
+            "📊 กำลังวิเคราะห์สถิติคลังภาพจากฐานข้อมูล...",
+            sub_text="ครั้งแรกอาจใช้เวลาสักครู่สำหรับคลังขนาดใหญ่ — รอบถัดไปเปิดทันที 0ms",
+        )
+        self._load_elapsed_timer.start()
+        self.worker = AnalyticsWorker(self.db_file, force_refresh=force_refresh)
         self.worker.finished.connect(self.on_data_loaded)
         self.worker.start()
 
     def on_data_loaded(self, data):
+        self._load_elapsed_timer.stop()
+        if hasattr(self, 'loading_overlay'):
+            self.loading_overlay.stop()
+        self._data = data or {}
         self.btn_refresh.setEnabled(True)
-        self.btn_refresh.setText("🔄 Refresh Data")
+        self.btn_refresh.setText("🔄 Refresh")
 
-        tot_files = data.get("total_files", 0)
-        tot_folders = data.get("total_folders", 0)
-        tagged = data.get("tagged_files", 0)
-        sfw = data.get("sfw_count", 0)
-        nsfw = data.get("nsfw_count", 0)
-        favs = data.get("favorite_count", 0)
+        tot_files = self._data.get("total_files", 0)
+        tot_folders = self._data.get("total_folders", 0)
+        tot_bytes = self._data.get("total_size_bytes", 0)
+        tagged = self._data.get("tagged_files", 0)
+        sfw = self._data.get("sfw_count", 0)
+        nsfw = self._data.get("nsfw_count", 0)
+        favs = self._data.get("favorite_count", 0)
+        oc_cnt = self._data.get("original_count", 0)
+        rb = self._data.get("rating_breakdown") or {}
 
         self.card_files['val'].setText(f"{tot_files:,}")
-        self.card_files['sub'].setText(f"{tot_folders:,} Folders | ⭐ {favs:,} Favs")
+        self.card_files['sub'].setText(f"{tot_folders:,} Artist Folders")
 
-        coverage = min(100.0, (tagged / tot_files * 100)) if tot_files > 0 else 0
+        self.card_storage['val'].setText(format_size(tot_bytes))
+        self.card_storage['sub'].setText(f"⭐ {favs:,} Favs | 🎨 {oc_cnt:,} OC")
+
+        coverage = min(100.0, (tagged / tot_files * 100.0)) if tot_files > 0 else 0.0
         self.card_tagged['val'].setText(f"{tagged:,}")
         self.card_tagged['sub'].setText(f"{coverage:.1f}% Coverage")
 
-        sfw_pct = (sfw / tagged * 100) if tagged > 0 else 0
-        nsfw_pct = (nsfw / tagged * 100) if tagged > 0 else 0
-
+        sfw_pct = (sfw / tagged * 100.0) if tagged > 0 else 0.0
+        nsfw_pct = (nsfw / tagged * 100.0) if tagged > 0 else 0.0
         self.card_sfw['val'].setText(f"{sfw:,}")
         self.card_sfw['sub'].setText(f"{sfw_pct:.1f}% Safe Art")
-
         self.card_nsfw['val'].setText(f"{nsfw:,}")
         self.card_nsfw['sub'].setText(f"{nsfw_pct:.1f}% Adult Art")
 
-        self.safety_bar.setValue(int(sfw_pct))
-        self.lbl_safety_ratio.setText(f"🟢 SFW: {sfw:,} ({sfw_pct:.1f}%)  |  🔞 NSFW: {nsfw:,} ({nsfw_pct:.1f}%)")
+        # 3-Color Safety Bar (General / Sensitive / NSFW)
+        gen_c = rb.get("general", 0)
+        sens_c = rb.get("sensitive", 0)
+        nsfw_r = rb.get("questionable", 0) + rb.get("explicit", 0)
+        if (gen_c + sens_c + nsfw_r) == 0:
+            gen_c, sens_c, nsfw_r = sfw, 0, nsfw
+        tot_r = max(1, gen_c + sens_c + nsfw_r)
+        self.safety_bar.set_counts(gen_c, sens_c, nsfw_r)
+        self.lbl_safety_ratio.setText(
+            f"🟢 General: {gen_c:,} ({gen_c/tot_r*100:.1f}%)  |  "
+            f"⚠️ Sensitive: {sens_c:,} ({sens_c/tot_r*100:.1f}%)  |  "
+            f"🔞 NSFW: {nsfw_r:,} ({nsfw_r/tot_r*100:.1f}%)"
+        )
+
+        self._render_chars_and_series()
+        self._render_artists()
+        self._render_tag_cloud()
+        self._render_storage_and_health()
+
+    def _make_rank_row(self, rank, label_text, query, count, max_cnt, accent_hex, bg_hex, text_hex, rank_prefix="#"):
+        row_w = QWidget()
+        row_l = QHBoxLayout(row_w)
+        row_l.setContentsMargins(2, 1, 2, 1)
+        row_l.setSpacing(8)
+
+        lbl_r = QLabel(f"{rank_prefix}{rank}")
+        lbl_r.setFixedWidth(36)
+        lbl_r.setStyleSheet("color: #6b7280; font-size: 11px; font-weight: bold;")
+        row_l.addWidget(lbl_r)
+
+        btn = QPushButton(f"{label_text}  ({count:,})")
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setStyleSheet(
+            f"QPushButton {{ background-color: {bg_hex}; color: {text_hex}; border: 1px solid {accent_hex}; "
+            f"border-radius: 6px; padding: 4px 8px; text-align: left; font-size: 12px; font-weight: 600; }}"
+            f"QPushButton:hover {{ background-color: {accent_hex}; color: #ffffff; }}"
+        )
+        btn.clicked.connect(lambda _c=False, q=query: self.handle_item_click(q))
+        row_l.addWidget(btn, 1)
+
+        bar = QProgressBar()
+        bar.setRange(0, max(1, max_cnt))
+        bar.setValue(count)
+        bar.setTextVisible(False)
+        bar.setFixedSize(72, 7)
+        bar.setStyleSheet(
+            f"QProgressBar {{ background-color: #1e202c; border-radius: 3px; border: none; }}"
+            f"QProgressBar::chunk {{ background-color: {accent_hex}; border-radius: 3px; }}"
+        )
+        row_l.addWidget(bar)
+        return row_w
+
+    def _render_chars_and_series(self):
+        kw = self.search_chars_input.text().strip().lower() if hasattr(self, 'search_chars_input') else ""
 
         self.clear_layout(self.layout_chars)
-        top_chars = data.get("top_characters", [])
-        max_char_cnt = top_chars[0][1] if top_chars else 1
-
-        for rank, (c_name, cnt) in enumerate(top_chars, 1):
-            row_w = QWidget()
-            row_l = QHBoxLayout(row_w)
-            row_l.setContentsMargins(4, 2, 4, 2)
-            row_l.setSpacing(8)
-
-            lbl_rank = QLabel(f"#{rank}")
-            lbl_rank.setStyleSheet("color: #9ca3af; font-size: 11px; font-weight: bold; width: 24px;")
-            row_l.addWidget(lbl_rank)
-
-            display_name = c_name.replace('_', ' ').title()
-            btn_char = QPushButton(f"{display_name} ({cnt:,})")
-            btn_char.setStyleSheet("""
-                QPushButton {
-                    background-color: #222230;
-                    color: #93c5fd;
-                    border: 1px solid #3b82f6;
-                    border-radius: 6px;
-                    padding: 4px 8px;
-                    text-align: left;
-                    font-weight: 600;
-                }
-                QPushButton:hover {
-                    background-color: #3b82f6;
-                    color: #ffffff;
-                }
-            """)
-            btn_char.clicked.connect(lambda checked, name=c_name: self.apply_query_and_close(f"char:{name}"))
-            row_l.addWidget(btn_char, 1)
-
-            bar = QProgressBar()
-            bar.setRange(0, max_char_cnt)
-            bar.setValue(cnt)
-            bar.setTextVisible(False)
-            bar.setFixedWidth(80)
-            bar.setFixedHeight(8)
-            bar.setStyleSheet("""
-                QProgressBar {
-                    background-color: #1e1e28;
-                    border-radius: 4px;
-                    border: none;
-                }
-                QProgressBar::chunk {
-                    background-color: #3b82f6;
-                    border-radius: 4px;
-                }
-            """)
-            row_l.addWidget(bar)
-            self.layout_chars.addWidget(row_w)
-
+        all_chars = self._data.get("top_characters", [])
+        filtered_chars = [
+            (r, n, c) for r, (n, c) in enumerate(all_chars, 1)
+            if not kw or kw in n.lower() or kw in n.replace("_", " ").lower()
+        ]
+        self.lbl_chars_hdr.setText(f"👤 Top Characters ({len(filtered_chars)}/{len(all_chars)})")
+        max_c = all_chars[0][1] if all_chars else 1
+        for rank, c_name, cnt in filtered_chars[:100]:
+            disp = c_name.replace("_", " ").title()
+            self.layout_chars.addWidget(
+                self._make_rank_row(rank, disp, f"char:{c_name}", cnt, max_c, "#3b82f6", "#1d2233", "#93c5fd")
+            )
+        if not filtered_chars:
+            lbl = QLabel("ไม่พบตัวละครที่ตรงกับคำค้นหา" if kw else "ยังไม่มีข้อมูลตัวละคร")
+            lbl.setStyleSheet("color: #6b7280; padding: 10px;")
+            self.layout_chars.addWidget(lbl)
         self.layout_chars.addStretch()
 
         self.clear_layout(self.layout_series)
-        top_series = data.get("top_series", [])
-        for rank, (s_name, cnt) in enumerate(top_series, 1):
-            btn_s = QPushButton(f"#{rank} {s_name.replace('_', ' ').title()} ({cnt:,})")
-            btn_s.setStyleSheet("""
-                QPushButton {
-                    background-color: #201e2c;
-                    color: #c4b5fd;
-                    border: 1px solid #8b5cf6;
-                    border-radius: 6px;
-                    padding: 5px 10px;
-                    text-align: left;
-                    font-weight: 500;
-                }
-                QPushButton:hover {
-                    background-color: #8b5cf6;
-                    color: #ffffff;
-                }
-            """)
-            btn_s.clicked.connect(lambda checked, name=s_name: self.apply_query_and_close(f"series:{name}"))
-            self.layout_series.addWidget(btn_s)
+        all_series = self._data.get("top_series", [])
+        filtered_series = [
+            (r, n, c) for r, (n, c) in enumerate(all_series, 1)
+            if not kw or kw in n.lower() or kw in n.replace("_", " ").lower()
+        ]
+        self.lbl_series_hdr.setText(f"📚 Top Series ({len(filtered_series)}/{len(all_series)})")
+        max_s = all_series[0][1] if all_series else 1
+        for rank, s_name, cnt in filtered_series[:80]:
+            disp = s_name.replace("_", " ").title()
+            self.layout_series.addWidget(
+                self._make_rank_row(rank, disp, f"series:{s_name}", cnt, max_s, "#8b5cf6", "#231d36", "#d8b4fe")
+            )
+        if not filtered_series:
+            lbl = QLabel("ไม่พบซีรีส์ที่ตรงกับคำค้นหา" if kw else "ยังไม่มีข้อมูลซีรีส์")
+            lbl.setStyleSheet("color: #6b7280; padding: 10px;")
+            self.layout_series.addWidget(lbl)
         self.layout_series.addStretch()
 
-        self.clear_layout(self.layout_cloud)
-        top_tags = data.get("top_tags", [])
-        
-        cols = 4
-        for idx, (t_name, cnt) in enumerate(top_tags):
-            is_hot = idx < 8
-            btn_tag = QPushButton(f"{t_name} ({cnt:,})")
-            btn_tag.setProperty("class", "tag-chip-hot" if is_hot else "tag-chip")
-            btn_tag.setStyleSheet(self.styleSheet())
-            btn_tag.clicked.connect(lambda checked, name=t_name: self.apply_query_and_close(f"tag:{name}"))
-            
-            row = idx // cols
-            col = idx % cols
-            self.layout_cloud.addWidget(btn_tag, row, col)
+    def _render_artists(self):
+        kw = self.search_artists_input.text().strip().lower() if hasattr(self, 'search_artists_input') else ""
+        self.clear_layout(self.layout_artists)
+
+        all_artists = self._data.get("top_artists", [])
+        filtered = [
+            (r, aid, name, cnt) for r, (aid, name, cnt) in enumerate(all_artists, 1)
+            if not kw or kw in str(aid).lower() or kw in str(name).lower()
+        ]
+        self.lbl_artists_count.setText(f"แสดง {len(filtered)} / {len(all_artists)} ศิลปิน")
+        max_a = all_artists[0][2] if all_artists else 1
+
+        for idx, (rank, aid, name, cnt) in enumerate(filtered):
+            label = f"{name} ({aid})" if str(name) != str(aid) else str(aid)
+            row_w = self._make_rank_row(rank, label, f"artist:{aid}", cnt, max_a, "#06b6d4", "#17252e", "#a5f3fc")
+            self.layout_artists.addWidget(row_w, idx // 2, idx % 2)
+
+        if not filtered:
+            lbl = QLabel("ไม่พบศิลปินที่ตรงกับคำค้นหา" if kw else "ยังไม่มีข้อมูลศิลปิน")
+            lbl.setStyleSheet("color: #6b7280; padding: 14px;")
+            self.layout_artists.addWidget(lbl, 0, 0)
+
+    def _render_tag_cloud(self):
+        kw = self.search_tags_input.text().strip().lower() if hasattr(self, 'search_tags_input') else ""
+        self.layout_cloud.clear_widgets()
+
+        source = self._data.get("custom_tags", []) if self._tag_cloud_mode == "CUSTOM" else self._data.get("top_tags", [])
+        filtered = [
+            (idx, t, c) for idx, (t, c) in enumerate(source)
+            if not kw or kw in t.lower() or kw in t.replace("_", " ").lower()
+        ]
+
+        for idx, t_name, cnt in filtered:
+            btn = QPushButton(f"{t_name.replace('_', ' ')} ({cnt:,})", self.widget_cloud)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            if self._tag_cloud_mode == "CUSTOM":
+                css = (
+                    "QPushButton { background-color: #451a03; color: #fde68a; border: 1px solid #f59e0b; "
+                    "border-radius: 12px; padding: 4px 10px; font-size: 12px; font-weight: 600; }"
+                    "QPushButton:hover { background-color: #d97706; color: #ffffff; }"
+                )
+            elif idx < 12:
+                css = (
+                    "QPushButton { background-color: #3f1522; color: #fda4af; border: 1px solid #f43f5e; "
+                    "border-radius: 13px; padding: 5px 12px; font-size: 13px; font-weight: bold; }"
+                    "QPushButton:hover { background-color: #e11d48; color: #ffffff; }"
+                )
+            elif idx < 50:
+                css = (
+                    "QPushButton { background-color: #172554; color: #93c5fd; border: 1px solid #3b82f6; "
+                    "border-radius: 12px; padding: 4px 10px; font-size: 12px; font-weight: 600; }"
+                    "QPushButton:hover { background-color: #2563eb; color: #ffffff; }"
+                )
+            else:
+                css = (
+                    "QPushButton { background-color: #1f2230; color: #d1d5db; border: 1px solid #374151; "
+                    "border-radius: 11px; padding: 3px 9px; font-size: 11px; font-weight: 500; }"
+                    "QPushButton:hover { background-color: #374151; border-color: #60a5fa; color: #ffffff; }"
+                )
+            btn.setStyleSheet(css)
+            btn.adjustSize()
+            btn.clicked.connect(lambda _c=False, t=t_name: self.handle_item_click(f"tag:{t}"))
+            self.layout_cloud.addWidget(btn)
+
+        if not filtered:
+            lbl = QLabel("ไม่พบแท็กที่ตรงกับคำค้นหา" if kw else "ยังไม่มีแท็กในหมวดนี้", self.widget_cloud)
+            lbl.setStyleSheet("color: #6b7280; padding: 12px;")
+            self.layout_cloud.addWidget(lbl)
+
+        self.layout_cloud.activate()
+        self.widget_cloud.updateGeometry()
+
+    def _render_storage_and_health(self):
+        mb = self._data.get("media_breakdown") or {}
+        for key, card in (
+            ("images", self.mcard_images),
+            ("gifs", self.mcard_gifs),
+            ("videos", self.mcard_videos),
+            ("ugoira", self.mcard_ugoira),
+        ):
+            cnt, bsz = mb.get(key, (0, 0))
+            card['val'].setText(f"{cnt:,}")
+            card['sub'].setText(format_size(bsz))
+
+        # File extensions storage breakdown
+        self.clear_layout(self.layout_ext)
+        exts = self._data.get("ext_breakdown", [])
+        tot_b = max(1, self._data.get("total_size_bytes", 1))
+        for ext, cnt, bsz in exts:
+            pct = (bsz / tot_b) * 100.0
+            row = QWidget()
+            rl = QHBoxLayout(row)
+            rl.setContentsMargins(2, 2, 2, 2)
+            rl.setSpacing(8)
+            lbl_e = QLabel(f"<b>{ext.upper()}</b>")
+            lbl_e.setFixedWidth(56)
+            lbl_e.setStyleSheet("color: #93c5fd; font-size: 12px;")
+            rl.addWidget(lbl_e)
+
+            bar = QProgressBar()
+            bar.setRange(0, 1000)
+            bar.setValue(int(pct * 10))
+            bar.setTextVisible(False)
+            bar.setFixedHeight(10)
+            bar.setStyleSheet(
+                "QProgressBar { background-color: #1e202c; border-radius: 5px; border: none; }"
+                "QProgressBar::chunk { background-color: #38bdf8; border-radius: 5px; }"
+            )
+            rl.addWidget(bar, 1)
+
+            lbl_stat = QLabel(f"{cnt:,} ไฟล์ • <b>{format_size(bsz)}</b> ({pct:.1f}%)")
+            lbl_stat.setFixedWidth(185)
+            lbl_stat.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            lbl_stat.setStyleSheet("color: #d1d5db; font-size: 11px;")
+            rl.addWidget(lbl_stat)
+            self.layout_ext.addWidget(row)
+        self.layout_ext.addStretch()
+
+        # 4-Level Safety Breakdown
+        self.clear_layout(self.layout_ratings)
+        rb = self._data.get("rating_breakdown") or {}
+        tot_r = max(1, sum(rb.values()))
+        levels = [
+            ("🟢 General (SFW)", "rating:sfw", rb.get("general", 0), "#10b981", "#064e3b", "#d1fae5"),
+            ("⚠️ Sensitive / Ecchi", "rating:sensitive", rb.get("sensitive", 0), "#f59e0b", "#451a03", "#fef3c7"),
+            ("🟠 Questionable", "rating:questionable", rb.get("questionable", 0), "#f97316", "#431407", "#ffedd5"),
+            ("🔴 Explicit (R-18)", "rating:explicit", rb.get("explicit", 0), "#ef4444", "#450a0a", "#fee2e2"),
+        ]
+        for label, q, cnt, accent, bg, txt in levels:
+            pct = (cnt / tot_r) * 100.0
+            self.layout_ratings.addWidget(
+                self._make_rank_row(f"{pct:.0f}%", label, q, cnt, tot_r, accent, bg, txt, rank_prefix="")
+            )
+
+        tot_files = self._data.get("total_files", 0)
+        tagged = self._data.get("tagged_files", 0)
+        untagged = max(0, tot_files - tagged)
+        oc_cnt = self._data.get("original_count", 0)
+        favs = self._data.get("favorite_count", 0)
+        tot_b = self._data.get("total_size_bytes", 0)
+        avg_sz = (tot_b // tot_files) if tot_files > 0 else 0
+
+        self.lbl_health_summary.setText(
+            f"• <b>ความครอบคลุมแท็ก AI:</b> {tagged:,} / {tot_files:,} ไฟล์ "
+            f"(ยังไม่ได้สแกน {untagged:,} ไฟล์)<br>"
+            f"• <b>ผลงานออริจินัล (OC / Original):</b> {oc_cnt:,} ไฟล์<br>"
+            f"• <b>รายการโปรด (Favorites):</b> ⭐ {favs:,} ไฟล์<br>"
+            f"• <b>ขนาดไฟล์เฉลี่ยต่อภาพ:</b> {format_size(avg_sz)} (รวม {format_size(tot_b)})"
+        )
+
+    # --- Multi-Tag Query Builder ---
+    def handle_item_click(self, query: str):
+        mods = QApplication.keyboardModifiers()
+        is_multi = self.btn_multi_mode.isChecked() or bool(mods & Qt.KeyboardModifier.ControlModifier)
+        if is_multi:
+            self.add_builder_token(query)
+        else:
+            self.apply_query_and_close(query)
+
+    def add_builder_token(self, token: str):
+        tok = (token or "").strip()
+        if not tok or tok in self._builder_tokens:
+            return
+        self._builder_tokens.append(tok)
+        self._refresh_builder_ui()
+
+    def remove_builder_token(self, token: str):
+        if token in self._builder_tokens:
+            self._builder_tokens.remove(token)
+            self._refresh_builder_ui()
+
+    def clear_query_builder(self):
+        self._builder_tokens.clear()
+        self._refresh_builder_ui()
+
+    def _refresh_builder_ui(self):
+        self.builder_chips_layout.clear_widgets()
+        has_tokens = len(self._builder_tokens) > 0
+        self.btn_clear_builder.setVisible(has_tokens)
+        self.btn_run_builder.setVisible(has_tokens)
+        self.btn_run_builder.setText(f"🔎 ค้นหาชุดนี้ ({len(self._builder_tokens)})")
+        self.builder_chips_widget.setVisible(has_tokens)
+
+        for tok in self._builder_tokens:
+            btn = QPushButton(f"{tok}  ×", self.builder_chips_widget)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setStyleSheet(
+                "QPushButton { background-color: #1e293b; border: 1px solid #3b82f6; border-radius: 11px; "
+                "padding: 2px 9px; color: #dbeafe; font-size: 11px; font-weight: 600; }"
+                "QPushButton:hover { background-color: #7f1d1d; border-color: #f87171; color: #ffffff; }"
+            )
+            btn.adjustSize()
+            btn.clicked.connect(lambda _c=False, t=tok: self.remove_builder_token(t))
+            self.builder_chips_layout.addWidget(btn)
+
+        if has_tokens:
+            self.builder_chips_layout.activate()
+            self.builder_chips_widget.updateGeometry()
+
+    def run_query_builder(self):
+        if not self._builder_tokens:
+            return
+        combined = " ".join(self._builder_tokens)
+        self.apply_query_and_close(combined)
+
+    def open_duplicate_finder(self):
+        root = getattr(self.parent(), 'current_folder', None) if self.parent() else None
+        dlg = DuplicateFinderDialog(self, root_path=root, db_file=self.db_file)
+        dlg.exec()
+
+    def open_dataset_exporter(self):
+        dlg = DatasetExporterDialog(self, db_file=self.db_file)
+        dlg.exec()
 
     def clear_layout(self, layout):
         while layout.count():
             item = layout.takeAt(0)
             widget = item.widget()
             if widget:
+                widget.setParent(None)
                 widget.deleteLater()
 
     def apply_query_and_close(self, query):
+        self.query_selected.emit(query)
         if self.on_apply_query:
             self.on_apply_query(query)
-            self.accept()
-        else:
-            self.query_selected.emit(query)
-            self.accept()
+        self.accept()
 
     def closeEvent(self, event):
-        if hasattr(self, 'worker') and self.worker.isRunning():
+        if hasattr(self, '_load_elapsed_timer'):
+            self._load_elapsed_timer.stop()
+        if hasattr(self, 'loading_overlay'):
+            self.loading_overlay.stop()
+        if self.worker is not None and self.worker.isRunning():
+            try:
+                self.worker.finished.disconnect(self.on_data_loaded)
+            except Exception:
+                pass
+            self.worker.quit()
             self.worker.wait(500)
         super().closeEvent(event)

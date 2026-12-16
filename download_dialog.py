@@ -1,5 +1,6 @@
 import os
 import re
+import random
 import logging
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QRadioButton, QLabel,
@@ -103,6 +104,8 @@ class PixivDownloadDialog(MinimizableDialog):
         self.batch_succeeded = 0
         self.batch_failed = 0
         self.batch_cancelled = False
+        self.batch_safety_aborted = False
+        self.batch_abort_message = ""
         self._batch_cookie = None
         self._batch_max_limit = None
         self._batch_timer = QTimer(self)
@@ -297,12 +300,22 @@ class PixivDownloadDialog(MinimizableDialog):
         b_layout.addWidget(self.queue_input)
 
         b_foot = QHBoxLayout()
+        b_foot.setSpacing(8)
         self.lbl_queue_count = QLabel("📋 คิวว่าง (0 รายการ)")
         self.lbl_queue_count.setStyleSheet("font-size: 11px; color: #93c5fd; font-weight: bold;")
-        b_foot.addWidget(self.lbl_queue_count)
-        b_foot.addStretch()
-        self.btn_clear_queue = QPushButton("🗑️ Clear Queue")
-        self.btn_clear_queue.setStyleSheet("padding: 3px 10px; font-size: 11px;")
+        b_foot.addWidget(self.lbl_queue_count, 1)
+
+        lbl_q_lim = QLabel("Max/Target:")
+        lbl_q_lim.setStyleSheet("font-size: 11px; color: #9ca3af;")
+        b_foot.addWidget(lbl_q_lim)
+        self.queue_limit_input = QLineEdit()
+        self.queue_limit_input.setPlaceholderText("All")
+        self.queue_limit_input.setFixedWidth(68)
+        self.queue_limit_input.setToolTip("จำกัดจำนวนผลงานสูงสุดต่อ 1 ศิลปิน/บุ๊กมาร์กในคิว (เว้นว่าง = ไม่จำกัด)")
+        b_foot.addWidget(self.queue_limit_input)
+
+        self.btn_clear_queue = QPushButton("🗑️ Clear")
+        self.btn_clear_queue.setStyleSheet("padding: 4px 10px; font-size: 11px;")
         self.btn_clear_queue.clicked.connect(self.queue_input.clear)
         b_foot.addWidget(self.btn_clear_queue)
         b_layout.addLayout(b_foot)
@@ -372,6 +385,9 @@ class PixivDownloadDialog(MinimizableDialog):
         self.status_label.setStyleSheet("font-size: 12px; font-weight: bold; color: #d1d5db;")
         prog_hdr.addWidget(self.status_label)
         prog_hdr.addStretch()
+        self.lbl_safe_note = QLabel("🛡️ Auto-Abort on 429 / 403 / 401")
+        self.lbl_safe_note.setStyleSheet("font-size: 11px; color: #64748b;")
+        prog_hdr.addWidget(self.lbl_safe_note)
         layout.addLayout(prog_hdr)
 
         self.progress_bar = QProgressBar()
@@ -435,6 +451,7 @@ class PixivDownloadDialog(MinimizableDialog):
         default_mode = self.queue_default_mode_combo.currentData() or "ILLUST"
         items = parse_batch_download_targets(self.queue_input.toPlainText(), default_mode=default_mode)
         if not items:
+            self.lbl_queue_count.setStyleSheet("font-size: 11px; color: #93c5fd; font-weight: bold;")
             self.lbl_queue_count.setText("📋 คิวว่าง (0 รายการ)")
         else:
             n_art = sum(1 for m, _ in items if m == "ARTIST")
@@ -447,7 +464,42 @@ class PixivDownloadDialog(MinimizableDialog):
                 parts.append(f"Artist {n_art}")
             if n_bm:
                 parts.append(f"Bookmark {n_bm}")
-            self.lbl_queue_count.setText(f"📋 พร้อมดาวน์โหลด {len(items)} รายการ ({' | '.join(parts)})")
+            if len(items) > 20:
+                short_parts = []
+                if n_ill:
+                    short_parts.append(f"Art {n_ill}")
+                if n_art:
+                    short_parts.append(f"User {n_art}")
+                if n_bm:
+                    short_parts.append(f"BM {n_bm}")
+                self.lbl_queue_count.setStyleSheet("font-size: 11px; color: #fbbf24; font-weight: bold;")
+                self.lbl_queue_count.setText(
+                    f"⚠️ {len(items)} รายการ ({' | '.join(short_parts)}) • พักอัตโนมัติทุก 10 คิว"
+                )
+                self.lbl_queue_count.setToolTip(
+                    f"ทั้งหมด {len(items)} รายการ ({' | '.join(parts)}) — Safe Mode จะพักอัตโนมัติ 15–25 วินาทีทุก 10 รายการ"
+                )
+            else:
+                self.lbl_queue_count.setStyleSheet("font-size: 11px; color: #93c5fd; font-weight: bold;")
+                self.lbl_queue_count.setText(f"📋 พร้อมดาวน์โหลด {len(items)} รายการ ({' | '.join(parts)})")
+                self.lbl_queue_count.setToolTip("")
+
+    @staticmethod
+    def _is_safety_abort_message(message: str) -> bool:
+        msg = (message or "").lower()
+        return any(
+            tok in msg
+            for tok in (
+                "safety_abort",
+                "http 429",
+                "http 403",
+                "http 401",
+                "rate limit",
+                "too many requests",
+                "forbidden",
+                "unauthorized",
+            )
+        )
 
     def load_saved_cookie(self):
         try:
@@ -475,6 +527,7 @@ class PixivDownloadDialog(MinimizableDialog):
         self.btn_browse_dir.setEnabled(enabled)
         self.queue_input.setEnabled(enabled)
         self.queue_default_mode_combo.setEnabled(enabled)
+        self.queue_limit_input.setEnabled(enabled)
         self.btn_clear_queue.setEnabled(enabled)
         if enabled:
             self.update_ui_state()
@@ -519,21 +572,24 @@ class PixivDownloadDialog(MinimizableDialog):
         return QThreadPool.globalInstance()
 
     def start_download(self):
+        if self.worker is not None or self._batch_timer.isActive():
+            return
         if not self.output_dir:
             QMessageBox.warning(self, "Validation Error", "Please select an output folder first.")
             return
 
-        limit_text = self.limit_input.text().strip()
+        is_batch_tab = (self.tabs.currentIndex() == 1)
+        limit_text = (self.queue_limit_input.text() if is_batch_tab else self.limit_input.text()).strip()
         max_limit = None
         if limit_text:
-            if limit_text.isdigit():
+            if limit_text.isdigit() and int(limit_text) > 0:
                 max_limit = int(limit_text)
             else:
-                QMessageBox.warning(self, "Validation Error", "Please enter a valid number for max download limit.")
+                QMessageBox.warning(self, "Validation Error", "Please enter a valid positive number (> 0) for max download limit.")
                 return
 
         # Batch Queue tab
-        if self.tabs.currentIndex() == 1:
+        if is_batch_tab:
             self._start_batch_queue(max_limit=max_limit)
             return
 
@@ -546,6 +602,11 @@ class PixivDownloadDialog(MinimizableDialog):
             if m:
                 target_id = m.group(1)
                 self.rb_illust.setChecked(True)
+        elif "users/" in raw_id and "bookmark" in raw_id.lower():
+            m = re.search(r'users/(\d+)', raw_id)
+            if m:
+                target_id = m.group(1)
+                self.rb_bookmark.setChecked(True)
         elif "users/" in raw_id:
             m = re.search(r'users/(\d+)', raw_id)
             if m:
@@ -603,11 +664,14 @@ class PixivDownloadDialog(MinimizableDialog):
 
         self.batch_queue = []
         self.batch_index = 0
+        self.batch_safety_aborted = False
+        self.batch_abort_message = ""
         self.log_area.clear()
         self.progress_bar.setValue(0)
         self.set_inputs_enabled(False)
         self.btn_start.setEnabled(False)
         self.btn_cancel.setEnabled(True)
+        self.status_label.setStyleSheet("font-size: 12px; font-weight: bold; color: #d1d5db;")
         self.status_label.setText("Status: Downloading...")
 
         self.worker = PixivDownloaderWorker(
@@ -634,13 +698,16 @@ class PixivDownloadDialog(MinimizableDialog):
         self.batch_succeeded = 0
         self.batch_failed = 0
         self.batch_cancelled = False
+        self.batch_safety_aborted = False
+        self.batch_abort_message = ""
 
         self.log_area.clear()
         self.progress_bar.setValue(0)
         self.set_inputs_enabled(False)
         self.btn_start.setEnabled(False)
         self.btn_cancel.setEnabled(True)
-        self.add_log(f"📋 เริ่ม Batch Queue ทั้งหมด {len(self.batch_queue)} รายการ (Safe Mode Sequential)")
+        self.status_label.setStyleSheet("font-size: 12px; font-weight: bold; color: #d1d5db;")
+        self.add_log(f"📋 เริ่ม Batch Queue ทั้งหมด {len(self.batch_queue)} รายการ (Safe Mode Sequential + Auto-Abort)")
         self._start_next_batch_item()
 
     def _start_next_batch_item(self):
@@ -687,13 +754,27 @@ class PixivDownloadDialog(MinimizableDialog):
 
     def _finish_batch_queue(self):
         total_q = len(self.batch_queue)
+        self._batch_timer.stop()
         self._disconnect_worker()
         self.batch_queue = []
         self.set_inputs_enabled(True)
         self.btn_start.setEnabled(True)
         self.btn_cancel.setEnabled(False)
 
-        if self.batch_cancelled:
+        if self.batch_safety_aborted:
+            self.status_label.setStyleSheet("font-size: 12px; font-weight: bold; color: #f87171;")
+            self.status_label.setText(
+                f"Status: 🛡️ Safety Stop ({self.batch_succeeded}/{total_q} completed — Account Protected)"
+            )
+            QMessageBox.critical(
+                self,
+                "🛡️ Safe Mode Emergency Stop",
+                f"หยุดคิวดาวน์โหลดทันทีเพื่อป้องกันบัญชี Pixiv ของคุณ!\n\n"
+                f"สาเหตุ: {self.batch_abort_message}\n\n"
+                f"สำเร็จก่อนหยุด: {self.batch_succeeded}/{total_q} รายการ\n"
+                f"คำแนะนำ: พักอย่างน้อย 15–30 นาที หรือตรวจสอบ PHPSESSID Cookie ก่อนลองใหม่"
+            )
+        elif self.batch_cancelled:
             self.status_label.setText(f"Status: Batch Cancelled ({self.batch_succeeded}/{total_q} completed)")
             QMessageBox.information(
                 self, "Batch Cancelled",
@@ -711,6 +792,7 @@ class PixivDownloadDialog(MinimizableDialog):
 
     def cancel_download(self):
         self.batch_cancelled = True
+        was_waiting_timer = self._batch_timer.isActive()
         self._batch_timer.stop()
         if self.worker:
             try:
@@ -720,6 +802,9 @@ class PixivDownloadDialog(MinimizableDialog):
             self.add_log("🛑 Cancel requested by user. Cleaning up and stopping...")
             self.btn_cancel.setEnabled(False)
             self.status_label.setText("Status: Stopping...")
+        elif was_waiting_timer or self.batch_queue:
+            self.add_log("🛑 Cancel requested during Safe Mode cooldown. Stopping batch queue...")
+            self._finish_batch_queue()
 
     def add_log(self, text):
         self.log_area.append(text)
@@ -744,14 +829,30 @@ class PixivDownloadDialog(MinimizableDialog):
                 self.batch_succeeded += 1
             else:
                 self.batch_failed += 1
-                if "cancelled" in (message or "").lower():
+                if self._is_safety_abort_message(message):
+                    self.batch_safety_aborted = True
+                    self.batch_abort_message = message or "Safety circuit breaker triggered"
+                    self.batch_cancelled = True
+                    self.add_log(
+                        "🚨 [SAFE MODE EMERGENCY STOP] หยุดคิวที่เหลือทั้งหมดทันทีเพื่อป้องกันบัญชี Pixiv โดนแบน!"
+                    )
+                elif "cancelled" in (message or "").lower():
                     self.batch_cancelled = True
             self.batch_index += 1
-            if self.batch_cancelled or self.batch_index >= len(self.batch_queue):
+            if self.batch_cancelled or self.batch_safety_aborted or self.batch_index >= len(self.batch_queue):
                 self._finish_batch_queue()
             else:
-                self.add_log("⏳ Safe Mode Cooldown (2.0s) ก่อนเริ่มรายการถัดไป...")
-                self._batch_timer.start(2000)
+                if self.batch_index % 10 == 0:
+                    cooldown_sec = random.uniform(15.0, 25.0)
+                    self.add_log(
+                        f"☕ [Batch Safe Break] พัก {cooldown_sec:.1f}s (ครบทุก 10 รายการ) ก่อนเริ่มรายการถัดไป..."
+                    )
+                else:
+                    cooldown_sec = random.uniform(3.5, 6.5)
+                    self.add_log(
+                        f"⏳ Safe Mode Cooldown ({cooldown_sec:.1f}s) ก่อนเริ่มรายการถัดไป..."
+                    )
+                self._batch_timer.start(int(cooldown_sec * 1000))
             return
 
         # Single Download finish
@@ -764,11 +865,23 @@ class PixivDownloadDialog(MinimizableDialog):
             QMessageBox.information(self, "Success", "Download completed successfully!")
             self._refresh_parent_library()
         else:
+            is_safety_abort = self._is_safety_abort_message(message)
             is_cancelled = "cancelled" in (message or "").lower()
-            self.status_label.setText("Status: Cancelled" if is_cancelled else "Status: Failed/Stopped")
-            if is_cancelled:
+            if is_safety_abort:
+                self.status_label.setStyleSheet("font-size: 12px; font-weight: bold; color: #f87171;")
+                self.status_label.setText("Status: 🛡️ Safety Stop (Account Protected)")
+                QMessageBox.critical(
+                    self,
+                    "🛡️ Safe Mode Emergency Stop",
+                    f"ระบบหยุดดาวน์โหลดทันทีเพื่อป้องกันบัญชี Pixiv ของคุณ!\n\n"
+                    f"สาเหตุ: {message}\n\n"
+                    f"คำแนะนำ: พักอย่างน้อย 15–30 นาที หรือตรวจสอบ PHPSESSID Cookie ก่อนลองใหม่"
+                )
+            elif is_cancelled:
+                self.status_label.setText("Status: Cancelled")
                 QMessageBox.information(self, "Download Cancelled", message)
             else:
+                self.status_label.setText("Status: Failed/Stopped")
                 QMessageBox.critical(self, "Error", f"Download failed: {message}")
 
     def closeEvent(self, event):
