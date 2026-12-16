@@ -703,6 +703,25 @@ class TestUIDialogs(unittest.TestCase):
             self.assertEqual(len(miku_btns), 1)
             miku_btns[0].click()
             self.assertEqual(clicked_queries, ["char:hatsune_miku"])
+
+            # 6. Verify O(1) VirtualGridView continuous zoom performance & scroll anchor on 50,000 items
+            import time as _time
+            from components import VirtualGridView
+            from models import ThumbnailListModel
+            from PyQt6.QtCore import QPoint
+
+            gv = VirtualGridView(thumb_size=180)
+            gv.resize(1000, 600)
+            big_model = ThumbnailListModel([{"id": str(i), "name": f"art_{i}.jpg", "type": "FILE"} for i in range(50000)])
+            gv.setModel(big_model)
+            gv.scrollTo(big_model.index(10000, 0))
+            t0 = _time.perf_counter()
+            for sz in range(120, 321, 10):
+                gv.set_zoom_size(sz)
+            elapsed_ms = (_time.perf_counter() - t0) * 1000.0
+            self.assertLess(elapsed_ms, 500.0, f"VirtualGridView 21 continuous zoom steps on 50k items took {elapsed_ms:.1f}ms")
+            self.assertEqual(gv.iconSize(), QSize(320, 320))
+            self.assertTrue(gv.indexAt(QPoint(40, 40)).isValid())
         finally:
             win.close()
             shutil.rmtree(temp_dir, ignore_errors=True)

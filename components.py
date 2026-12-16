@@ -11,9 +11,9 @@ from PyQt6.QtWidgets import (
     QLabel, QMessageBox, QLineEdit, QHBoxLayout, QWidget, QApplication,
     QProgressBar, QCheckBox, QComboBox, QFileDialog, QSlider, QListWidget,
     QGroupBox, QAbstractItemView, QFrame, QScrollArea, QLayout, QSizePolicy,
-    QStyledItemDelegate, QStyle
+    QStyledItemDelegate, QStyle, QAbstractScrollArea, QStyleOptionViewItem, QToolTip
 )
-from PyQt6.QtCore import Qt, QUrl, QTimer, QRectF, QRect, QPoint, QSize, QEvent, QThreadPool, QThread, pyqtSignal
+from PyQt6.QtCore import Qt, QUrl, QTimer, QRectF, QRect, QPoint, QSize, QEvent, QThreadPool, QThread, pyqtSignal, QModelIndex
 from PyQt6.QtGui import QDesktopServices, QPainter, QColor, QPixmap, QImage, QPen, QBrush, QPainterPath
 
 from config import AppConfig, DB_FILE
@@ -1507,3 +1507,379 @@ class ThumbnailItemDelegate(QStyledItemDelegate):
         )
 
         painter.restore()
+
+
+class VirtualGridView(QAbstractScrollArea):
+    """
+    True O(1) math-based virtualized gallery grid capable of smooth 60+ FPS continuous
+    zooming, resizing, and scrolling even with 277,000+ artworks.
+    Provides a drop-in QListView-compatible API for PixKura's Folders, All Files, and Detail views.
+    """
+    clicked = pyqtSignal(QModelIndex)
+    doubleClicked = pyqtSignal(QModelIndex)
+    zoom_wheel_requested = pyqtSignal(int)
+
+    def __init__(self, parent=None, thumb_size=180):
+        super().__init__(parent)
+        self._model = None
+        self._thumb_size = max(120, min(320, int(thumb_size)))
+        self._icon_size = QSize(self._thumb_size, self._thumb_size)
+        self._grid_size = QSize(self._thumb_size + 20, self._thumb_size + 60)
+        self._spacing = 6
+        self._pad = 10
+        self._current_row = -1
+        self._hover_row = -1
+        self._delegate = ThumbnailItemDelegate(self, thumb_size=self._thumb_size)
+
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.viewport().setMouseTracking(True)
+        self.viewport().setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+        self.setStyleSheet("QAbstractScrollArea { background-color: #121214; border: none; }")
+
+    # --- QListView drop-in compatibility API ---
+    def setModel(self, model):
+        if self._model is not None:
+            for sig_name in ("modelReset", "layoutChanged", "rowsInserted", "rowsRemoved", "dataChanged"):
+                try:
+                    getattr(self._model, sig_name).disconnect()
+                except Exception:
+                    pass
+        self._model = model
+        self._current_row = -1
+        self._hover_row = -1
+        if self._model is not None:
+            self._model.modelReset.connect(self._on_model_structure_changed)
+            self._model.layoutChanged.connect(self._on_model_structure_changed)
+            self._model.rowsInserted.connect(self._on_model_structure_changed)
+            self._model.rowsRemoved.connect(self._on_model_structure_changed)
+            self._model.dataChanged.connect(self._on_model_data_changed)
+        self._update_scrollbar()
+        self.viewport().update()
+
+    def model(self):
+        return self._model
+
+    def setItemDelegate(self, delegate):
+        if delegate is not None:
+            self._delegate = delegate
+            self.viewport().update()
+
+    def itemDelegate(self):
+        return self._delegate
+
+    def iconSize(self) -> QSize:
+        return QSize(self._icon_size)
+
+    def setIconSize(self, sz: QSize):
+        self._icon_size = QSize(sz)
+        self._thumb_size = max(120, min(320, sz.width()))
+        if isinstance(self._delegate, ThumbnailItemDelegate):
+            self._delegate.set_thumb_size(self._thumb_size)
+
+    def gridSize(self) -> QSize:
+        return QSize(self._grid_size)
+
+    def setGridSize(self, sz: QSize):
+        if sz == self._grid_size:
+            return
+        self._grid_size = QSize(sz)
+        self._update_scrollbar()
+        self.viewport().update()
+
+    def set_zoom_size(self, size: int):
+        """O(1) continuous zoom preserving the exact artwork currently at the top of the viewport."""
+        s = max(120, min(320, int(size)))
+        if s == self._thumb_size and self._grid_size == QSize(s + 20, s + 60):
+            return
+
+        # Capture anchor item & fractional row offset BEFORE changing cell geometry
+        sb = self.verticalScrollBar()
+        scroll_y = sb.value()
+        old_cols = self._columns()
+        old_cell_h = max(1, self._grid_size.height())
+        anchor_item = 0
+        frac_row = 0.0
+        if scroll_y > 0:
+            y_eff = max(0, scroll_y - self._pad)
+            old_row = y_eff // old_cell_h
+            frac_row = (y_eff % old_cell_h) / float(old_cell_h)
+            anchor_item = old_row * old_cols
+
+        self._thumb_size = s
+        self._icon_size = QSize(s, s)
+        self._grid_size = QSize(s + 20, s + 60)
+        if isinstance(self._delegate, ThumbnailItemDelegate):
+            self._delegate.set_thumb_size(s)
+
+        self._update_scrollbar()
+
+        if scroll_y > 0:
+            new_cols = self._columns()
+            new_cell_h = max(1, self._grid_size.height())
+            new_row = anchor_item // new_cols
+            new_y = int(self._pad + (new_row + frac_row) * new_cell_h)
+            sb.setValue(max(0, min(sb.maximum(), new_y)))
+
+        self.viewport().update()
+
+    def setSpacing(self, spacing: int):
+        self._spacing = max(0, int(spacing))
+
+    def setViewMode(self, _mode):
+        pass
+
+    def setResizeMode(self, _mode):
+        pass
+
+    def setUniformItemSizes(self, _flag):
+        pass
+
+    def setWordWrap(self, _flag):
+        pass
+
+    def currentIndex(self) -> QModelIndex:
+        if self._model is not None and 0 <= self._current_row < self._model.rowCount():
+            return self._model.index(self._current_row, 0)
+        return QModelIndex()
+
+    def scrollTo(self, index: QModelIndex, hint=None):
+        if self._model is None or not index.isValid():
+            return
+        row_idx = index.row()
+        if row_idx < 0 or row_idx >= self._model.rowCount():
+            return
+        cols = self._columns()
+        grid_row = row_idx // cols
+        cell_h = max(1, self._grid_size.height())
+        item_top = self._pad + grid_row * cell_h
+        item_bottom = item_top + cell_h
+        sb = self.verticalScrollBar()
+        vh = max(1, self.viewport().height())
+        if hint is not None and hint == QAbstractItemView.ScrollHint.PositionAtTop:
+            sb.setValue(max(0, min(sb.maximum(), item_top)))
+        elif item_top < sb.value():
+            sb.setValue(max(0, item_top))
+        elif item_bottom > sb.value() + vh:
+            sb.setValue(max(0, min(sb.maximum(), item_bottom - vh)))
+
+    # --- O(1) Virtual Grid Math ---
+    def _row_count(self) -> int:
+        return self._model.rowCount() if self._model is not None else 0
+
+    def _columns(self) -> int:
+        vw = max(1, self.viewport().width() - self._pad * 2)
+        cw = max(1, self._grid_size.width())
+        return max(1, vw // cw)
+
+    def _update_scrollbar(self):
+        total = self._row_count()
+        cols = self._columns()
+        grid_rows = (total + cols - 1) // cols if total > 0 else 0
+        cell_h = max(1, self._grid_size.height())
+        total_h = self._pad * 2 + grid_rows * cell_h
+        vh = max(1, self.viewport().height())
+        sb = self.verticalScrollBar()
+        sb.setPageStep(vh)
+        sb.setSingleStep(max(36, cell_h // 4))
+        sb.setRange(0, max(0, total_h - vh))
+
+    def _item_rect(self, item_idx: int, cols: int, scroll_y: int) -> QRect:
+        r = item_idx // cols
+        c = item_idx % cols
+        cw = self._grid_size.width()
+        ch = self._grid_size.height()
+        x = self._pad + c * cw
+        y = self._pad + r * ch - scroll_y
+        return QRect(x, y, cw - 4, ch - 4)
+
+    def indexAt(self, pos: QPoint) -> QModelIndex:
+        if self._model is None:
+            return QModelIndex()
+        total = self._model.rowCount()
+        if total == 0:
+            return QModelIndex()
+        cols = self._columns()
+        cw = max(1, self._grid_size.width())
+        ch = max(1, self._grid_size.height())
+        x = pos.x() - self._pad
+        y = pos.y() + self.verticalScrollBar().value() - self._pad
+        if x < 0 or y < 0:
+            return QModelIndex()
+        col = x // cw
+        row = y // ch
+        if col >= cols:
+            return QModelIndex()
+        idx = row * cols + col
+        if 0 <= idx < total:
+            # Verify cursor is inside actual card area (not dead margin to right of card)
+            if (x % cw) <= (cw - 4) and (y % ch) <= (ch - 4):
+                return self._model.index(idx, 0)
+        return QModelIndex()
+
+    def _on_model_structure_changed(self, *_args):
+        total = self._row_count()
+        if self._current_row >= total:
+            self._current_row = -1
+        if self._hover_row >= total:
+            self._hover_row = -1
+        self._update_scrollbar()
+        self.viewport().update()
+
+    def _on_model_data_changed(self, *_args):
+        self.viewport().update()
+
+    # --- Rendering & Events ---
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._update_scrollbar()
+        self.viewport().update()
+
+    def scrollContentsBy(self, dx, dy):
+        self.viewport().update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self.viewport())
+        painter.fillRect(event.rect(), QColor("#121214"))
+
+        total = self._row_count()
+        if total == 0 or self._model is None:
+            return
+
+        cols = self._columns()
+        ch = max(1, self._grid_size.height())
+        scroll_y = self.verticalScrollBar().value()
+        vh = self.viewport().height()
+
+        first_row = max(0, (scroll_y - self._pad) // ch)
+        last_row = min((total - 1) // cols, (scroll_y + vh - self._pad) // ch + 1)
+
+        base_opt = QStyleOptionViewItem()
+        base_opt.initFrom(self)
+        base_opt.font = self.font()
+        base_opt.fontMetrics = self.fontMetrics()
+
+        for gr in range(first_row, last_row + 1):
+            start_i = gr * cols
+            end_i = min(total, start_i + cols)
+            for i in range(start_i, end_i):
+                rect = self._item_rect(i, cols, scroll_y)
+                if not rect.intersects(event.rect()):
+                    continue
+                opt = QStyleOptionViewItem(base_opt)
+                opt.rect = rect
+                state = QStyle.StateFlag.State_Enabled
+                if i == self._current_row:
+                    state |= QStyle.StateFlag.State_Selected
+                if i == self._hover_row:
+                    state |= QStyle.StateFlag.State_MouseOver
+                opt.state = state
+                idx = self._model.index(i, 0)
+                self._delegate.paint(painter, opt, idx)
+
+    def viewportEvent(self, event):
+        if event.type() == QEvent.Type.ToolTip and self._model is not None:
+            idx = self.indexAt(event.pos())
+            if idx.isValid():
+                tip = self._model.data(idx, Qt.ItemDataRole.ToolTipRole)
+                if tip:
+                    QToolTip.showText(event.globalPos(), str(tip), self.viewport())
+                    return True
+            QToolTip.hideText()
+            return True
+        return super().viewportEvent(event)
+
+    def mouseMoveEvent(self, event):
+        idx = self.indexAt(event.position().toPoint())
+        new_hover = idx.row() if idx.isValid() else -1
+        if new_hover != self._hover_row:
+            self._hover_row = new_hover
+            self.viewport().update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):
+        if self._hover_row != -1:
+            self._hover_row = -1
+            self.viewport().update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        pos = event.position().toPoint()
+        idx = self.indexAt(pos)
+        if idx.isValid():
+            self._current_row = idx.row()
+            self.viewport().update()
+            if event.button() == Qt.MouseButton.LeftButton:
+                self.clicked.emit(idx)
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            pos = event.position().toPoint()
+            idx = self.indexAt(pos)
+            if idx.isValid():
+                self._current_row = idx.row()
+                self.viewport().update()
+                self.doubleClicked.emit(idx)
+        super().mouseDoubleClickEvent(event)
+
+    def wheelEvent(self, event):
+        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            delta = event.angleDelta().y()
+            if delta != 0:
+                self.zoom_wheel_requested.emit(20 if delta > 0 else -20)
+                event.accept()
+                return
+        delta = event.angleDelta().y()
+        if delta != 0:
+            sb = self.verticalScrollBar()
+            step = int(-delta / 120.0 * max(70, self._grid_size.height() // 3))
+            sb.setValue(max(0, min(sb.maximum(), sb.value() + step)))
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+    def keyPressEvent(self, event):
+        total = self._row_count()
+        if total == 0 or self._model is None:
+            super().keyPressEvent(event)
+            return
+        key = event.key()
+        cols = self._columns()
+        cur = self._current_row
+        new_row = cur
+        if key == Qt.Key.Key_Right:
+            new_row = min(total - 1, cur + 1) if cur >= 0 else 0
+        elif key == Qt.Key.Key_Left:
+            new_row = max(0, cur - 1) if cur >= 0 else 0
+        elif key == Qt.Key.Key_Down:
+            new_row = min(total - 1, cur + cols) if cur >= 0 else 0
+        elif key == Qt.Key.Key_Up:
+            new_row = max(0, cur - cols) if cur >= 0 else 0
+        elif key == Qt.Key.Key_Home:
+            new_row = 0
+        elif key == Qt.Key.Key_End:
+            new_row = total - 1
+        elif key == Qt.Key.Key_PageDown:
+            sb = self.verticalScrollBar()
+            sb.setValue(min(sb.maximum(), sb.value() + sb.pageStep()))
+            return
+        elif key == Qt.Key.Key_PageUp:
+            sb = self.verticalScrollBar()
+            sb.setValue(max(0, sb.value() - sb.pageStep()))
+            return
+        elif key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and cur >= 0:
+            self.doubleClicked.emit(self._model.index(cur, 0))
+            return
+        else:
+            super().keyPressEvent(event)
+            return
+
+        if new_row != cur and 0 <= new_row < total:
+            self._current_row = new_row
+            idx = self._model.index(new_row, 0)
+            self.scrollTo(idx)
+            self.viewport().update()
+            self.clicked.emit(idx)

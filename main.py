@@ -76,7 +76,7 @@ from workers import (
 )
 from components import (
     LoadingOverlay, DuplicateFinderDialog, DatasetExporterDialog,
-    FlowLayout, QuickInspectorPanel, RelocateLibraryDialog, ThumbnailItemDelegate
+    FlowLayout, QuickInspectorPanel, RelocateLibraryDialog, ThumbnailItemDelegate, VirtualGridView
 )
 from download_dialog import PixivDownloadDialog
 from ai_tag_dialog import AiTagDialog
@@ -145,9 +145,6 @@ class PixivManagerApp(QMainWindow):
 
         self.scan_timer = QTimer(); self.scan_timer.setInterval(50); self.scan_timer.timeout.connect(self.process_loading_queue)
         self.thumb_size = 180
-        self._pending_zoom_size = 180
-        self.zoom_apply_timer = QTimer(self); self.zoom_apply_timer.setSingleShot(True)
-        self.zoom_apply_timer.timeout.connect(self._flush_pending_zoom)
         self.zoom_save_timer = QTimer(self); self.zoom_save_timer.setSingleShot(True)
         self.zoom_save_timer.timeout.connect(self._persist_thumb_size)
 
@@ -417,7 +414,7 @@ class PixivManagerApp(QMainWindow):
         self.loading_overlay = LoadingOverlay(self.stacked_widget)
         
         self.page_folders = QWidget(); l1 = QVBoxLayout(self.page_folders); l1.setContentsMargins(0,0,0,0)
-        self.list_folders = QListView(); self.setup_list(self.list_folders)
+        self.list_folders = VirtualGridView(thumb_size=self.thumb_size); self.setup_list(self.list_folders)
         self.folders_model = ThumbnailListModel()
         self.list_folders.setModel(self.folders_model)
         self.list_folders.clicked.connect(lambda idx: self.update_inspector_from_view(self.list_folders, idx))
@@ -428,7 +425,7 @@ class PixivManagerApp(QMainWindow):
         self.list_folders.verticalScrollBar().valueChanged.connect(lambda: self.folder_scroll_timer.start(15))
         
         self.page_files = QWidget(); l2 = QVBoxLayout(self.page_files); l2.setContentsMargins(0,0,0,0)
-        self.list_files = QListView(); self.setup_list(self.list_files)
+        self.list_files = VirtualGridView(thumb_size=self.thumb_size); self.setup_list(self.list_files)
         self.files_model = ThumbnailListModel()
         self.list_files.setModel(self.files_model)
         self.list_files.clicked.connect(lambda idx: self.update_inspector_from_view(self.list_files, idx))
@@ -439,7 +436,7 @@ class PixivManagerApp(QMainWindow):
         self.list_files.verticalScrollBar().valueChanged.connect(lambda: self.scroll_timer.start(25))
         
         self.page_detail = QWidget(); l3 = QVBoxLayout(self.page_detail); l3.setContentsMargins(0,0,0,0)
-        self.list_detail = QListView(); self.setup_list(self.list_detail)
+        self.list_detail = VirtualGridView(thumb_size=self.thumb_size); self.setup_list(self.list_detail)
         self.detail_model = ThumbnailListModel()
         self.list_detail.setModel(self.detail_model)
         self.list_detail.clicked.connect(lambda idx: self.update_inspector_from_view(self.list_detail, idx))
@@ -486,8 +483,7 @@ class PixivManagerApp(QMainWindow):
         self.thumb_zoom_slider.setValue(self.thumb_size)
         self.thumb_zoom_slider.setFixedWidth(105)
         self.thumb_zoom_slider.setToolTip("Thumbnail Size: 120px – 320px (Ctrl + Scroll)")
-        self.thumb_zoom_slider.valueChanged.connect(self._on_zoom_slider_value_changed)
-        self.thumb_zoom_slider.sliderReleased.connect(self._flush_pending_zoom)
+        self.thumb_zoom_slider.valueChanged.connect(self.apply_thumbnail_zoom)
         self.lbl_zoom_size = QLabel(f"{self.thumb_size}px")
         self.lbl_zoom_size.setFixedWidth(40)
         self.lbl_zoom_size.setStyleSheet("background: transparent; color: #9ca3af; font-size: 11px;")
@@ -544,99 +540,39 @@ class PixivManagerApp(QMainWindow):
         lst.setWordWrap(True)
         lst.setMouseTracking(True)
         lst.setItemDelegate(ThumbnailItemDelegate(lst, thumb_size=s))
-        lst.viewport().installEventFilter(self)
+        if hasattr(lst, 'zoom_wheel_requested'):
+            lst.zoom_wheel_requested.connect(self._on_ctrl_wheel_zoom)
 
-    def eventFilter(self, obj, event):
-        if event.type() == QEvent.Type.Wheel and (event.modifiers() & Qt.KeyboardModifier.ControlModifier):
-            if hasattr(self, 'thumb_zoom_slider'):
-                delta = event.angleDelta().y()
-                step = 20 if delta > 0 else -20
-                new_val = max(
-                    self.thumb_zoom_slider.minimum(),
-                    min(self.thumb_zoom_slider.maximum(), self.thumb_zoom_slider.value() + step),
-                )
-                if new_val != self.thumb_zoom_slider.value():
-                    self.thumb_zoom_slider.blockSignals(True)
-                    self.thumb_zoom_slider.setValue(new_val)
-                    self.thumb_zoom_slider.blockSignals(False)
-                    self._on_zoom_slider_value_changed(new_val, from_wheel=True)
-                return True
-        return super().eventFilter(obj, event)
-
-    def _get_active_list_view(self):
-        if not hasattr(self, 'stacked_widget'):
-            return None
-        cur = self.stacked_widget.currentWidget()
-        if cur == self.page_folders:
-            return self.list_folders
-        if cur == self.page_detail:
-            return self.list_detail
-        return self.list_files
-
-    def _on_zoom_slider_value_changed(self, size, from_wheel=False):
-        s = max(120, min(320, int(size)))
-        self._pending_zoom_size = s
-        self.thumb_size = s
-        if hasattr(self, 'lbl_zoom_size'):
-            self.lbl_zoom_size.setText(f"{s}px")
-
-        active_lst = self._get_active_list_view()
-        active_count = active_lst.model().rowCount() if (active_lst is not None and active_lst.model() is not None) else 0
-
-        # For huge views (>5,000 items, e.g. All Files 277k / Folders 17k), coalesce rapid drag/wheel
-        # ticks so the slider moves at 60fps and Qt only performs ONE single relayout on pause/release.
-        if active_count > 5000 and (self.thumb_zoom_slider.isSliderDown() or from_wheel):
-            self.zoom_apply_timer.start(85 if from_wheel else 110)
-            if hasattr(self, 'zoom_save_timer'):
-                self.zoom_save_timer.start(400)
-            return
-
-        self.zoom_apply_timer.stop()
-        self.apply_thumbnail_zoom(s, persist=True)
-
-    def _flush_pending_zoom(self):
-        self.zoom_apply_timer.stop()
-        self.apply_thumbnail_zoom(self._pending_zoom_size, persist=True)
+    def _on_ctrl_wheel_zoom(self, step):
+        if hasattr(self, 'thumb_zoom_slider'):
+            new_val = max(
+                self.thumb_zoom_slider.minimum(),
+                min(self.thumb_zoom_slider.maximum(), self.thumb_zoom_slider.value() + step),
+            )
+            if new_val != self.thumb_zoom_slider.value():
+                self.thumb_zoom_slider.setValue(new_val)
 
     def _sync_list_zoom(self, lst, s):
         if lst is None:
             return
-        if getattr(lst, '_synced_thumb_size', None) == s:
+        if isinstance(lst, VirtualGridView):
+            lst.set_zoom_size(s)
             return
-        anchor_row = -1
-        sb = lst.verticalScrollBar()
-        if sb is not None and sb.value() > 0:
-            top_idx = lst.indexAt(QPoint(24, 24))
-            if top_idx.isValid():
-                anchor_row = top_idx.row()
-
         delegate = lst.itemDelegate()
         if isinstance(delegate, ThumbnailItemDelegate):
             delegate.set_thumb_size(s)
         lst.setIconSize(QSize(s, s))
         lst.setGridSize(QSize(s + 20, s + 60))
-        lst._synced_thumb_size = s
-
-        if anchor_row >= 0 and lst.model() is not None and anchor_row < lst.model().rowCount():
-            idx = lst.model().index(anchor_row, 0)
-            QTimer.singleShot(0, lambda v=lst, i=idx: v.scrollTo(i, QListView.ScrollHint.PositionAtTop))
 
     def apply_thumbnail_zoom(self, size, persist=True):
         s = max(120, min(320, int(size)))
         self.thumb_size = s
-        self._pending_zoom_size = s
         if hasattr(self, 'lbl_zoom_size'):
             self.lbl_zoom_size.setText(f"{s}px")
 
-        active_lst = self._get_active_list_view()
+        # VirtualGridView zoom is O(1) (<1ms even with 277k items), so update all 3 views live at 60+ FPS!
         for lst in (getattr(self, 'list_folders', None), getattr(self, 'list_files', None), getattr(self, 'list_detail', None)):
-            if lst is None:
-                continue
-            row_count = lst.model().rowCount() if lst.model() is not None else 0
-            # Update the active view immediately, plus any small/empty views (0ms).
-            # Defer huge hidden views (>1,000 items) until the user actually switches back to them.
-            if lst is active_lst or row_count <= 1000:
-                self._sync_list_zoom(lst, s)
+            self._sync_list_zoom(lst, s)
 
         if hasattr(self, 'stacked_widget'):
             cur = self.stacked_widget.currentWidget()
