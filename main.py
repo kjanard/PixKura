@@ -76,7 +76,7 @@ from workers import (
 )
 from components import (
     LoadingOverlay, DuplicateFinderDialog, DatasetExporterDialog,
-    FlowLayout, QuickInspectorPanel, RelocateLibraryDialog
+    FlowLayout, QuickInspectorPanel, RelocateLibraryDialog, ThumbnailItemDelegate
 )
 from download_dialog import PixivDownloadDialog
 from ai_tag_dialog import AiTagDialog
@@ -534,10 +534,12 @@ class PixivManagerApp(QMainWindow):
         s = getattr(self, 'thumb_size', 180)
         lst.setIconSize(QSize(s, s)); lst.setViewMode(QListView.ViewMode.IconMode)
         lst.setResizeMode(QListView.ResizeMode.Adjust)
-        lst.setSpacing(10)
+        lst.setSpacing(6)
         lst.setUniformItemSizes(True)
-        lst.setGridSize(QSize(s + 22, s + 44))
+        lst.setGridSize(QSize(s + 20, s + 60))
         lst.setWordWrap(True)
+        lst.setMouseTracking(True)
+        lst.setItemDelegate(ThumbnailItemDelegate(lst, thumb_size=s))
         lst.viewport().installEventFilter(self)
 
     def eventFilter(self, obj, event):
@@ -559,11 +561,16 @@ class PixivManagerApp(QMainWindow):
         if hasattr(self, 'lbl_zoom_size'):
             self.lbl_zoom_size.setText(f"{s}px")
         icon_sz = QSize(s, s)
-        grid_sz = QSize(s + 22, s + 44)
+        grid_sz = QSize(s + 20, s + 60)
         for lst in (getattr(self, 'list_folders', None), getattr(self, 'list_files', None), getattr(self, 'list_detail', None)):
             if lst is not None:
+                delegate = lst.itemDelegate()
+                if isinstance(delegate, ThumbnailItemDelegate):
+                    delegate.set_thumb_size(s)
                 lst.setIconSize(icon_sz)
                 lst.setGridSize(grid_sz)
+                lst.doItemsLayout()
+                lst.viewport().update()
         if hasattr(self, 'stacked_widget'):
             cur = self.stacked_widget.currentWidget()
             if cur == self.page_folders:

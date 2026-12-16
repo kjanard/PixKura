@@ -10,10 +10,11 @@ from PyQt6.QtWidgets import (
     QListWidgetItem, QDialog, QVBoxLayout, QPushButton, QTextEdit, 
     QLabel, QMessageBox, QLineEdit, QHBoxLayout, QWidget, QApplication,
     QProgressBar, QCheckBox, QComboBox, QFileDialog, QSlider, QListWidget,
-    QGroupBox, QAbstractItemView, QFrame, QScrollArea, QLayout, QSizePolicy
+    QGroupBox, QAbstractItemView, QFrame, QScrollArea, QLayout, QSizePolicy,
+    QStyledItemDelegate, QStyle
 )
 from PyQt6.QtCore import Qt, QUrl, QTimer, QRectF, QRect, QPoint, QSize, QEvent, QThreadPool, QThread, pyqtSignal
-from PyQt6.QtGui import QDesktopServices, QPainter, QColor, QPixmap, QImage
+from PyQt6.QtGui import QDesktopServices, QPainter, QColor, QPixmap, QImage, QPen, QBrush, QPainterPath
 
 from config import AppConfig, DB_FILE
 from utils import format_size, show_in_file_manager
@@ -1416,3 +1417,93 @@ class RelocateLibraryDialog(MinimizableDialog):
             self.accept()
         except Exception as e:
             QMessageBox.critical(self, "ผิดพลาด", f"ไม่สามารถอัปเดต Path ได้:\n{e}")
+
+
+class ThumbnailItemDelegate(QStyledItemDelegate):
+    """
+    Custom high-DPI gallery item delegate that smoothly scales thumbnails across
+    the entire 120px-320px zoom range (including upscaling 240px cached covers cleanly)
+    and guarantees a crisp, always-visible 2-line title below every thumbnail.
+    """
+    def __init__(self, parent=None, thumb_size=180):
+        super().__init__(parent)
+        self.thumb_size = int(thumb_size)
+
+    def set_thumb_size(self, size: int):
+        self.thumb_size = max(120, min(320, int(size)))
+
+    def sizeHint(self, option, index):
+        s = self.thumb_size
+        return QSize(s + 16, s + 56)
+
+    def paint(self, painter: QPainter, option, index):
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        s = self.thumb_size
+        cell = option.rect
+        card = cell.adjusted(3, 3, -3, -3)
+
+        is_selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        is_hover = bool(option.state & QStyle.StateFlag.State_MouseOver)
+
+        # Card background & hover/selection highlight
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(card), 8.0, 8.0)
+        if is_selected:
+            painter.fillPath(path, QBrush(QColor("#1e3a8a")))
+            painter.setPen(QPen(QColor("#60a5fa"), 1.5))
+            painter.drawPath(path)
+        elif is_hover:
+            painter.fillPath(path, QBrush(QColor("#20202a")))
+            painter.setPen(QPen(QColor("#3b82f6"), 1.2))
+            painter.drawPath(path)
+        else:
+            painter.fillPath(path, QBrush(QColor("#17171d")))
+            painter.setPen(QPen(QColor("#23232c"), 1.0))
+            painter.drawPath(path)
+
+        # Thumbnail square area
+        img_side = min(s, card.width() - 10)
+        img_x = card.left() + (card.width() - img_side) // 2
+        img_y = card.top() + 5
+        img_rect = QRect(img_x, img_y, img_side, img_side)
+
+        icon = index.data(Qt.ItemDataRole.DecorationRole)
+        if icon is not None and not icon.isNull():
+            avail = icon.availableSizes()
+            src_sz = max(avail, key=lambda sz: sz.width() * sz.height()) if avail else QSize(240, 240)
+            pm = icon.pixmap(src_sz)
+            if not pm.isNull():
+                # Preserve aspect ratio while scaling smoothly up OR down to fill img_rect
+                scaled_sz = pm.size().scaled(img_side, img_side, Qt.AspectRatioMode.KeepAspectRatio)
+                dx = img_rect.left() + (img_side - scaled_sz.width()) // 2
+                dy = img_rect.top() + (img_side - scaled_sz.height()) // 2
+                target_rect = QRect(dx, dy, scaled_sz.width(), scaled_sz.height())
+                clip_path = QPainterPath()
+                clip_path.addRoundedRect(QRectF(target_rect), 5.0, 5.0)
+                painter.save()
+                painter.setClipPath(clip_path)
+                painter.drawPixmap(target_rect, pm)
+                painter.restore()
+
+        # Title area (always visible directly beneath thumbnail, up to 2 wrapped lines)
+        text = index.data(Qt.ItemDataRole.DisplayRole) or ""
+        text_top = img_rect.bottom() + 4
+        text_h = max(18, card.bottom() - text_top - 3)
+        text_rect = QRect(card.left() + 5, text_top, card.width() - 10, text_h)
+
+        painter.setPen(QColor("#ffffff" if is_selected else "#e5e7eb"))
+        fm = option.fontMetrics
+        # Build clean 2-line elided text if longer than 2 lines
+        elided = text
+        if fm.horizontalAdvance(text) > text_rect.width() * 1.9:
+            elided = fm.elidedText(text, Qt.TextElideMode.ElideRight, int(text_rect.width() * 1.85))
+        painter.drawText(
+            text_rect,
+            int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap),
+            elided,
+        )
+
+        painter.restore()
