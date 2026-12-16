@@ -517,6 +517,229 @@ class TestUIDialogs(unittest.TestCase):
         tagger.unload()
         self.assertIsNone(tagger.session)
 
+    def test_v34_adaptive_folder_covers_1_2_3_4_images(self):
+        """Smart Adaptive Folder Covers must fill 240x240 without dark empty quadrants for 1, 2, 3, or 4 images."""
+        import io
+        import tempfile
+        import shutil
+        from PIL import Image
+        from workers import ThumbnailGeneratorWorker
+
+        temp_dir = tempfile.mkdtemp(prefix="pixkura_adaptive_cover_")
+        try:
+            colors = [(230, 80, 80), (80, 210, 120), (80, 140, 240), (240, 200, 70)]
+            filenames = []
+            for idx, col in enumerate(colors):
+                fn = f"img_{idx}.png"
+                Image.new("RGB", (300, 300), col).save(os.path.join(temp_dir, fn))
+                filenames.append(fn)
+
+            worker = ThumbnailGeneratorWorker("999", temp_dir, ":memory:", 1, force_update=False)
+
+            for count in (1, 2, 3, 4):
+                img = worker.composite(temp_dir, filenames[:count])
+                self.assertIsNotNone(img, f"composite failed for count={count}")
+                self.assertEqual(img.size, (240, 240))
+                # Verify all 4 quadrants are brightly filled (no empty dark ~(30,30,30) quadrant!)
+                for qx, qy in ((60, 60), (180, 60), (60, 180), (180, 180)):
+                    r, g, b = img.getpixel((qx, qy))
+                    self.assertGreater(r + g + b, 200, f"Unexpected dark quadrant at ({qx},{qy}) for count={count}: {(r,g,b)}")
+
+            # Legacy dark-empty-quadrant cover (30,30,30) should be flagged incomplete
+            legacy = Image.new("RGB", (240, 240), (30, 30, 30))
+            legacy.paste(Image.new("RGB", (120, 120), (220, 100, 100)), (0, 0))
+            bio = io.BytesIO()
+            legacy.save(bio, "JPEG", quality=85)
+            self.assertTrue(worker.check_if_cover_incomplete(bio.getvalue(), stored_file_count=4))
+
+            # Growth from 1 -> 4 files should trigger regeneration
+            img_1 = worker.composite(temp_dir, filenames[:1])
+            bio1 = io.BytesIO()
+            img_1.save(bio1, "JPEG", quality=85)
+            self.assertTrue(worker.check_if_cover_incomplete(bio1.getvalue(), stored_file_count=1))
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def test_v34_relocate_library_paths_atomic_and_boundary_safe(self):
+        """relocate_library_paths must rewrite matching '/' and '\\' prefixes without touching sibling folders."""
+        import tempfile
+        import shutil
+        import sqlite3
+        from database import DatabaseSetup, relocate_library_paths
+
+        temp_dir = tempfile.mkdtemp(prefix="pixkura_relocate_")
+        try:
+            db_path = os.path.join(temp_dir, "test_relocate.db")
+            DatabaseSetup(db_path)
+            conn = sqlite3.connect(db_path)
+            cur = conn.cursor()
+            cur.executemany(
+                "INSERT INTO file_index (path, filename, parent_folder, mtime, size, ctime) VALUES (?, ?, ?, 1.0, 100, 1.0)",
+                [
+                    ("F:/Resilio Sync/Pixiv/1001/a.jpg", "a.jpg", "F:/Resilio Sync/Pixiv/1001"),
+                    ("F:\\Resilio Sync\\Pixiv\\1002\\b.png", "b.png", "F:\\Resilio Sync\\Pixiv\\1002"),
+                    ("F:/Resilio Sync/Pixiv_Backup/1003/c.jpg", "c.jpg", "F:/Resilio Sync/Pixiv_Backup/1003"),
+                ],
+            )
+            cur.executemany(
+                "INSERT INTO file_tags (path, tag_name, category, confidence) VALUES (?, ?, ?, ?)",
+                [
+                    ("F:/Resilio Sync/Pixiv/1001/a.jpg", "hatsune_miku", 4, 0.99),
+                    ("F:\\Resilio Sync\\Pixiv\\1002\\b.png", "original", 3, 0.99),
+                    ("F:/Resilio Sync/Pixiv_Backup/1003/c.jpg", "keep_untouched", 0, 0.99),
+                ],
+            )
+            cur.execute("INSERT INTO file_thumbnails (path, image_data) VALUES (?, ?)", ("F:/Resilio Sync/Pixiv/1001/a.jpg", b"thumb"))
+            conn.commit()
+            conn.close()
+
+            res = relocate_library_paths(db_path, "F:/Resilio Sync/Pixiv", "G:/ArtArchive/Pixiv")
+            self.assertEqual(res["file_index"], 2)
+            self.assertEqual(res["file_tags"], 2)
+            self.assertEqual(res["file_thumbnails"], 1)
+
+            conn = sqlite3.connect(db_path)
+            cur = conn.cursor()
+            fi_paths = {r[0] for r in cur.execute("SELECT path FROM file_index").fetchall()}
+            tag_paths = {r[0] for r in cur.execute("SELECT path FROM file_tags").fetchall()}
+            conn.close()
+
+            self.assertIn("G:/ArtArchive/Pixiv/1001/a.jpg", fi_paths)
+            self.assertIn("G:\\ArtArchive\\Pixiv\\1002\\b.png", fi_paths)
+            self.assertIn("F:/Resilio Sync/Pixiv_Backup/1003/c.jpg", fi_paths)
+            self.assertIn("G:/ArtArchive/Pixiv/1001/a.jpg", tag_paths)
+            self.assertIn("G:\\ArtArchive\\Pixiv\\1002\\b.png", tag_paths)
+            self.assertIn("F:/Resilio Sync/Pixiv_Backup/1003/c.jpg", tag_paths)
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def test_v34_main_window_tools_sfw_zoom_chips_and_inspector(self):
+        """Verify V.34 Main Window UX upgrades: Tools menu, SFW Lock, Zoom Slider, Filter Chips, and Quick Inspector."""
+        import tempfile
+        import shutil
+        import sqlite3
+        from PIL import Image
+        from PyQt6.QtCore import QSize
+        from database import DatabaseSetup
+        from main import PixivManagerApp
+
+        win = PixivManagerApp()
+        temp_dir = tempfile.mkdtemp(prefix="pixkura_ui_v34_")
+        try:
+            # 1. Consolidated Tools dropdown menu
+            self.assertIsNotNone(win.btn_tools)
+            self.assertIsNotNone(win.tools_menu)
+            action_texts = [a.text() for a in win.tools_menu.actions() if not a.isSeparator()]
+            self.assertTrue(any("Optimize Database" in t for t in action_texts))
+            self.assertTrue(any("Relocate Library" in t for t in action_texts))
+
+            # 2. Thumbnail Zoom Slider (120..320)
+            win.thumb_zoom_slider.setValue(240)
+            self.assertEqual(win.thumb_size, 240)
+            self.assertEqual(win.lbl_zoom_size.text(), "240px")
+            self.assertEqual(win.list_files.iconSize(), QSize(240, 240))
+            self.assertEqual(win.list_folders.iconSize(), QSize(240, 240))
+            self.assertEqual(win.list_detail.iconSize(), QSize(240, 240))
+
+            # 3. 1-Click SFW Lock
+            win.current_folder = ""  # Avoid scanning disk during unit test
+            win.btn_sfw_lock.setChecked(True)
+            self.assertEqual(win.rating_filter.currentData(), "SFW")
+            self.assertFalse(win.rating_filter.isEnabled())
+            self.assertFalse(win.filter_chips_bar.isHidden())
+
+            win.btn_sfw_lock.setChecked(False)
+            self.assertTrue(win.rating_filter.isEnabled())
+            self.assertEqual(win.rating_filter.currentData(), "ALL")
+
+            # 4. Active Filter Chips & single-token removal
+            win.search_input.setText("char:hatsune_miku -glasses is:fav")
+            win.update_active_filter_chips()
+            self.assertFalse(win.filter_chips_bar.isHidden())
+            self.assertEqual(win.filter_chips_layout.count(), 4)  # 3 tokens + Clear All
+            win._remove_search_token(1)  # Remove "-glasses"
+            self.assertEqual(win.search_input.text(), "char:hatsune_miku is:fav")
+
+            # 5. Collapsible Quick Inspector Drawer
+            self.assertTrue(win.inspector_panel.isHidden())
+            win.btn_inspector.setChecked(True)
+            self.assertFalse(win.inspector_panel.isHidden())
+
+            temp_db = os.path.join(temp_dir, "inspector.db")
+            DatabaseSetup(temp_db)
+            sample_img = os.path.join(temp_dir, "12345_p0.png")
+            Image.new("RGB", (200, 150), (100, 160, 230)).save(sample_img)
+            conn = sqlite3.connect(temp_db)
+            conn.executemany(
+                "INSERT INTO file_tags (path, tag_name, category, confidence) VALUES (?, ?, ?, ?)",
+                [
+                    (sample_img, "hatsune_miku", 4, 0.99),
+                    (sample_img, "vocaloid", 3, 0.99),
+                    (sample_img, "general", 9, 0.99),
+                    (sample_img, "twintails", 0, 0.95),
+                ],
+            )
+            conn.commit()
+            conn.close()
+
+            clicked_queries = []
+            win.inspector_panel.tag_clicked.connect(clicked_queries.append)
+            win.inspector_panel.inspect_file(sample_img, db_file=temp_db)
+            self.assertEqual(win.inspector_panel.lbl_title.text(), "12345_p0.png")
+            self.assertIn("SFW", win.inspector_panel.lbl_rating.text())
+            self.assertIn("200×150", win.inspector_panel.lbl_meta.text())
+
+            # Click the character tag chip inside inspector
+            tag_buttons = win.inspector_panel.tags_container.findChildren(type(win.btn_favorites))
+            miku_btns = [b for b in tag_buttons if "hatsune miku" in b.text().lower()]
+            self.assertEqual(len(miku_btns), 1)
+            miku_btns[0].click()
+            self.assertEqual(clicked_queries, ["char:hatsune_miku"])
+        finally:
+            win.close()
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def test_v34_download_dialog_modern_tabs_and_batch_queue_parser(self):
+        """Verify modernized PixivDownloadDialog 2-tab layout and multi-URL Batch Queue parser."""
+        from download_dialog import PixivDownloadDialog, parse_batch_download_targets
+        from PyQt6.QtWidgets import QLineEdit
+
+        raw = """
+        # Demo comments are ignored
+        https://www.pixiv.net/artworks/110294850
+        https://www.pixiv.net/en/users/100502107
+        https://www.pixiv.net/users/888777/bookmarks/artworks
+        artist:555444
+        illust:110294850
+        999888777
+        """
+        parsed = parse_batch_download_targets(raw, default_mode="ILLUST")
+        self.assertEqual(
+            parsed,
+            [
+                ("ILLUST", "110294850"),
+                ("ARTIST", "100502107"),
+                ("BOOKMARK", "888777"),
+                ("ARTIST", "555444"),
+                ("ILLUST", "999888777"),
+            ],
+        )
+
+        dlg = PixivDownloadDialog(default_dir="")
+        try:
+            self.assertEqual(dlg.tabs.count(), 2)
+            self.assertEqual(dlg.cookie_input.echoMode(), QLineEdit.EchoMode.Password)
+            dlg.btn_toggle_cookie.setChecked(True)
+            self.assertEqual(dlg.cookie_input.echoMode(), QLineEdit.EchoMode.Normal)
+            dlg.btn_toggle_cookie.setChecked(False)
+            self.assertEqual(dlg.cookie_input.echoMode(), QLineEdit.EchoMode.Password)
+
+            dlg.tabs.setCurrentIndex(1)
+            dlg.queue_input.setPlainText(raw)
+            self.assertIn("5 รายการ", dlg.lbl_queue_count.text())
+        finally:
+            dlg.close()
+
 if __name__ == "__main__":
     unittest.main()
 

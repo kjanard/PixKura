@@ -409,5 +409,5 @@ HF_TAGS_URL = AVAILABLE_AI_MODELS[DEFAULT_MODEL_KEY]["tags_url"]
 class AppConfig:
     APP_NAME = "PixKura"
     AUTHOR = "Kurito"
-    VERSION = "2.5.0"
-    MILESTONE = "V.33"
+    VERSION = "2.6.0"
+    MILESTONE = "V.34"

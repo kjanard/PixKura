@@ -664,3 +664,101 @@ def get_dashboard_analytics(db_file):
             try: conn.close()
             except Exception: pass
     return data
+
+
+def relocate_library_paths(db_file, old_prefix, new_prefix):
+    """
+    Rewrites stored library path prefixes across file_index, file_tags, and file_thumbnails
+    in a single atomic SQLite transaction so users can move their Pixiv library to a new
+    folder/drive or PC without losing AI tags, favorites, or thumbnails.
+    Handles both '/' and '\\' path separators safely without LIKE wildcard bugs.
+    """
+    old_clean = (old_prefix or "").strip().rstrip("/\\")
+    new_clean = (new_prefix or "").strip().rstrip("/\\")
+    if not old_clean or not new_clean:
+        raise ValueError("Both old and new library paths are required.")
+
+    old_fwd = old_clean.replace("\\", "/")
+    new_fwd = new_clean.replace("\\", "/")
+    old_bwd = old_fwd.replace("/", "\\")
+    new_bwd = new_fwd.replace("/", "\\")
+
+    if old_fwd.lower() == new_fwd.lower() and os.name == "nt":
+        raise ValueError("Old and new paths are identical.")
+    if old_fwd == new_fwd:
+        raise ValueError("Old and new paths are identical.")
+
+    variants = [(old_fwd, new_fwd)]
+    if old_bwd != old_fwd:
+        variants.append((old_bwd, new_bwd))
+
+    counts = {"file_index": 0, "file_tags": 0, "file_thumbnails": 0}
+    conn = sqlite3.connect(db_file, timeout=30)
+    try:
+        conn.execute("PRAGMA busy_timeout = 10000")
+        cursor = conn.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
+
+        cmp_expr = "lower(substr({col}, 1, ?)) = ?" if os.name == "nt" else "substr({col}, 1, ?) = ?"
+
+        for old_v, new_v in variants:
+            n = len(old_v)
+            match_v = old_v.lower() if os.name == "nt" else old_v
+
+            # 1. file_index (path + parent_folder)
+            path_cond = f"({cmp_expr.format(col='path')} AND (length(path) = ? OR substr(path, ?, 1) IN ('/', '\\')))"
+            pf_cond = f"({cmp_expr.format(col='parent_folder')} AND (length(parent_folder) = ? OR substr(parent_folder, ?, 1) IN ('/', '\\')))"
+            cursor.execute(
+                f"""
+                UPDATE OR REPLACE file_index
+                SET path = CASE WHEN {path_cond} THEN ? || substr(path, ?) ELSE path END,
+                    parent_folder = CASE WHEN {pf_cond} THEN ? || substr(parent_folder, ?) ELSE parent_folder END
+                WHERE {path_cond} OR {pf_cond}
+                """,
+                (
+                    n, match_v, n, n + 1, new_v, n + 1,
+                    n, match_v, n, n + 1, new_v, n + 1,
+                    n, match_v, n, n + 1,
+                    n, match_v, n, n + 1,
+                ),
+            )
+            counts["file_index"] += max(0, cursor.rowcount)
+
+            # 2. file_tags (path)
+            cursor.execute(
+                f"""
+                UPDATE OR REPLACE file_tags
+                SET path = ? || substr(path, ?)
+                WHERE {path_cond}
+                """,
+                (new_v, n + 1, n, match_v, n, n + 1),
+            )
+            counts["file_tags"] += max(0, cursor.rowcount)
+
+            # 3. file_thumbnails (path)
+            cursor.execute(
+                f"""
+                UPDATE OR REPLACE file_thumbnails
+                SET path = ? || substr(path, ?)
+                WHERE {path_cond}
+                """,
+                (new_v, n + 1, n, match_v, n, n + 1),
+            )
+            counts["file_thumbnails"] += max(0, cursor.rowcount)
+
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    invalidate_tag_stats_cache()
+    counts["total"] = counts["file_index"] + counts["file_tags"] + counts["file_thumbnails"]
+    return counts

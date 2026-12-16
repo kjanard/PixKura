@@ -52,10 +52,11 @@ def _global_excepthook(exc_type, exc_value, exc_traceback):
 sys.excepthook = _global_excepthook
 
 import json
+import shlex
 import time
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QListView, QVBoxLayout, QWidget, QPushButton, QProgressBar, 
-                             QFileDialog, QHBoxLayout, QLineEdit, QStackedWidget, QComboBox, QMessageBox, QRadioButton, QButtonGroup, QFrame, QDialog, QLabel, QTextEdit, QMenu, QCompleter)
-from PyQt6.QtCore import QSize, Qt, pyqtSlot, QUrl, QTimer, QThreadPool, QPoint, QStringListModel
+                             QFileDialog, QHBoxLayout, QLineEdit, QStackedWidget, QComboBox, QMessageBox, QRadioButton, QButtonGroup, QFrame, QDialog, QLabel, QTextEdit, QMenu, QCompleter, QToolButton, QSplitter, QSlider)
+from PyQt6.QtCore import QSize, Qt, pyqtSlot, QUrl, QTimer, QThreadPool, QPoint, QStringListModel, QEvent
 from style_sheet import DARK_STYLESHEET
 from PyQt6.QtGui import QIcon, QPixmap, QImage, QDesktopServices, QColor, QAction, QShortcut, QKeySequence
 
@@ -73,7 +74,10 @@ from workers import (
     ApiFetcherWorker, PixivDownloaderWorker, BooruNameUpdateWorker, BackgroundThumbnailPreloader,
     DatabaseOptimizerWorker, close_all_thread_local_conns
 )
-from components import LoadingOverlay, DuplicateFinderDialog, DatasetExporterDialog
+from components import (
+    LoadingOverlay, DuplicateFinderDialog, DatasetExporterDialog,
+    FlowLayout, QuickInspectorPanel, RelocateLibraryDialog
+)
 from download_dialog import PixivDownloadDialog
 from ai_tag_dialog import AiTagDialog
 from models import ThumbnailListModel
@@ -140,31 +144,102 @@ class PixivManagerApp(QMainWindow):
         self.generated_count = 0
 
         self.scan_timer = QTimer(); self.scan_timer.setInterval(50); self.scan_timer.timeout.connect(self.process_loading_queue)
+        self.thumb_size = 180
+        self.zoom_save_timer = QTimer(self); self.zoom_save_timer.setSingleShot(True)
+        self.zoom_save_timer.timeout.connect(self._persist_thumb_size)
 
         # UI Setup
         central = QWidget(); self.setCentralWidget(central); main_layout = QVBoxLayout(central)
+        main_layout.setContentsMargins(10, 10, 10, 8)
+        main_layout.setSpacing(8)
+
+        # Row 1: Path + Core Workflows + Consolidated Tools Dropdown
         top_bar = QHBoxLayout()
-        self.btn_back = QPushButton("← Back"); self.btn_back.setObjectName("btn_back"); self.btn_back.setFixedWidth(80); self.btn_back.clicked.connect(self.go_back); self.btn_back.setVisible(False); top_bar.addWidget(self.btn_back)
-        self.path_input = QLineEdit(); self.path_input.setReadOnly(True); top_bar.addWidget(self.path_input)
-        self.btn_browse = QPushButton("Browse"); self.btn_browse.clicked.connect(self.browse_folder); top_bar.addWidget(self.btn_browse)
-        self.btn_update = QPushButton("Update Names"); self.btn_update.setObjectName("btn_update"); self.btn_update.clicked.connect(self.start_name_update); top_bar.addWidget(self.btn_update)
-        self.btn_download = QPushButton("Download Tool"); self.btn_download.setObjectName("btn_download"); self.btn_download.clicked.connect(self.open_download_tool); top_bar.addWidget(self.btn_download)
-        self.btn_ai_tag = QPushButton("🤖 AI Tagger"); self.btn_ai_tag.setObjectName("btn_ai_tag"); self.btn_ai_tag.clicked.connect(lambda: self.open_ai_tag_dialog()); top_bar.addWidget(self.btn_ai_tag)
-        self.btn_dashboard = QPushButton("📊 Dashboard"); self.btn_dashboard.setObjectName("btn_dashboard"); self.btn_dashboard.clicked.connect(self.open_dashboard_dialog); top_bar.addWidget(self.btn_dashboard)
+        top_bar.setSpacing(8)
+        self.btn_back = QPushButton("← Back"); self.btn_back.setObjectName("btn_back"); self.btn_back.setFixedWidth(82); self.btn_back.clicked.connect(self.go_back); self.btn_back.setVisible(False); top_bar.addWidget(self.btn_back)
+        self.path_input = QLineEdit(); self.path_input.setReadOnly(True); self.path_input.setPlaceholderText("Select your Pixiv library folder..."); top_bar.addWidget(self.path_input)
+        self.btn_browse = QPushButton("📂 Browse"); self.btn_browse.setToolTip("Select Library Folder"); self.btn_browse.clicked.connect(self.browse_folder); top_bar.addWidget(self.btn_browse)
+        self.btn_download = QPushButton("⬇️ Download"); self.btn_download.setObjectName("btn_download"); self.btn_download.setToolTip("Open Pixiv Download Manager & Batch Queue"); self.btn_download.clicked.connect(self.open_download_tool); top_bar.addWidget(self.btn_download)
+        self.btn_ai_tag = QPushButton("🤖 AI Tagger"); self.btn_ai_tag.setObjectName("btn_ai_tag"); self.btn_ai_tag.setToolTip("Open AI Character & Booru Tag Scanner"); self.btn_ai_tag.clicked.connect(lambda: self.open_ai_tag_dialog()); top_bar.addWidget(self.btn_ai_tag)
+        self.btn_dashboard = QPushButton("📊 Dashboard"); self.btn_dashboard.setObjectName("btn_dashboard"); self.btn_dashboard.setToolTip("Open Library Analytics Dashboard"); self.btn_dashboard.clicked.connect(self.open_dashboard_dialog); top_bar.addWidget(self.btn_dashboard)
+
+        # Tools Dropdown Menu (Consolidates maintenance & utility tools to keep toolbar uncluttered)
+        self.btn_tools = QToolButton()
+        self.btn_tools.setObjectName("btn_tools")
+        self.btn_tools.setText("🧰 Tools")
+        self.btn_tools.setToolTip("Maintenance & Library Tools (Rescan, Update Names, Duplicates, Export, Optimize DB, Relocate)")
+        self.btn_tools.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.tools_menu = QMenu(self)
+
+        self.btn_rescan = QAction("🔄 Rescan Folders (F5)", self)
+        self.btn_rescan.triggered.connect(self.force_rescan_files)
+        self.tools_menu.addAction(self.btn_rescan)
+
+        self.btn_update = QAction("✨ Update Artist Names", self)
+        self.btn_update.triggered.connect(self.start_name_update)
+        self.tools_menu.addAction(self.btn_update)
+
+        self.btn_randomize_covers = QAction("🎲 Randomize Folder Covers", self)
+        self.btn_randomize_covers.triggered.connect(self.randomize_folder_covers)
+        self.tools_menu.addAction(self.btn_randomize_covers)
+
+        self.tools_menu.addSeparator()
+
+        self.btn_duplicates = QAction("🔍 Find Duplicates (dHash)", self)
+        self.btn_duplicates.setToolTip("Find Duplicate or Similar Artworks (Perceptual dHash)")
+        self.btn_duplicates.triggered.connect(self.open_duplicate_finder_dialog)
+        self.tools_menu.addAction(self.btn_duplicates)
+
+        self.btn_export_dataset = QAction("📦 Export LoRA Dataset", self)
+        self.btn_export_dataset.setToolTip("Export Artworks + .txt Captions for LoRA / Colab")
+        self.btn_export_dataset.triggered.connect(self.open_dataset_exporter_dialog)
+        self.tools_menu.addAction(self.btn_export_dataset)
+
+        self.tools_menu.addSeparator()
+
+        self.act_optimize_db = QAction("🧹 Optimize Database (VACUUM)", self)
+        self.act_optimize_db.triggered.connect(self.optimize_database)
+        self.tools_menu.addAction(self.act_optimize_db)
+
+        self.act_relocate_library = QAction("📂 Relocate Library Path...", self)
+        self.act_relocate_library.triggered.connect(self.open_relocate_library_dialog)
+        self.tools_menu.addAction(self.act_relocate_library)
+
+        self.btn_tools.setMenu(self.tools_menu)
+        top_bar.addWidget(self.btn_tools)
         main_layout.addLayout(top_bar)
 
+        # Row 2: View Mode Radios + Quick Toggles (Favorites, SFW Lock, Quick Inspector)
         control_bar = QHBoxLayout()
+        control_bar.setSpacing(10)
         view_group = QButtonGroup(self)
         self.rb_folders = QRadioButton("Folders"); self.rb_all = QRadioButton("All Files"); self.rb_photos = QRadioButton("All Photos"); self.rb_anim = QRadioButton("All Animate")
         self.rb_folders.setChecked(True)
         for rb in [self.rb_folders, self.rb_all, self.rb_photos, self.rb_anim]:
             view_group.addButton(rb); rb.toggled.connect(self.refresh_view); control_bar.addWidget(rb)
+
         line = QFrame(); line.setFrameShape(QFrame.Shape.VLine); line.setFrameShadow(QFrame.Shadow.Sunken); control_bar.addWidget(line)
-        self.btn_rescan = QPushButton("Rescan"); self.btn_rescan.clicked.connect(self.force_rescan_files); control_bar.addWidget(self.btn_rescan)
-        self.btn_randomize_covers = QPushButton("Randomize Covers"); self.btn_randomize_covers.setObjectName("btn_randomize_covers"); self.btn_randomize_covers.clicked.connect(self.randomize_folder_covers); control_bar.addWidget(self.btn_randomize_covers)
-        self.btn_favorites = QPushButton("⭐ Favorites"); self.btn_favorites.setToolTip("Show Favorite Artworks (is:fav)"); self.btn_favorites.clicked.connect(lambda: self.apply_search_query_from_help("is:fav")); control_bar.addWidget(self.btn_favorites)
-        self.btn_duplicates = QPushButton("🔍 Duplicates"); self.btn_duplicates.setToolTip("Find Duplicate or Similar Artworks (Perceptual dHash)"); self.btn_duplicates.clicked.connect(self.open_duplicate_finder_dialog); control_bar.addWidget(self.btn_duplicates)
-        self.btn_export_dataset = QPushButton("📦 Export Dataset"); self.btn_export_dataset.setToolTip("Export Artworks + .txt Captions for LoRA / Colab"); self.btn_export_dataset.clicked.connect(self.open_dataset_exporter_dialog); control_bar.addWidget(self.btn_export_dataset)
+
+        self.btn_favorites = QPushButton("⭐ Favorites")
+        self.btn_favorites.setToolTip("Show Favorite Artworks (is:fav)")
+        self.btn_favorites.clicked.connect(lambda: self.apply_search_query_from_help("is:fav"))
+        control_bar.addWidget(self.btn_favorites)
+
+        self.btn_sfw_lock = QPushButton("🛡️ SFW Lock")
+        self.btn_sfw_lock.setObjectName("btn_sfw_lock")
+        self.btn_sfw_lock.setCheckable(True)
+        self.btn_sfw_lock.setToolTip("1-Click Safe-For-Work Mode — ซ่อนภาพ 18+ ทั้งหมดทันที")
+        self.btn_sfw_lock.toggled.connect(self.toggle_sfw_lock)
+        control_bar.addWidget(self.btn_sfw_lock)
+
+        control_bar.addStretch()
+
+        self.btn_inspector = QPushButton("ℹ️ Info")
+        self.btn_inspector.setObjectName("btn_inspector")
+        self.btn_inspector.setCheckable(True)
+        self.btn_inspector.setToolTip("Toggle Right-Side Quick Inspector Drawer (Ctrl+I)")
+        self.btn_inspector.toggled.connect(self.toggle_inspector_panel)
+        control_bar.addWidget(self.btn_inspector)
         main_layout.addLayout(control_bar)
         
         # Unified Search & Filter Card Panel
@@ -322,15 +397,27 @@ class PixivManagerApp(QMainWindow):
         row2.addStretch()
         panel_layout.addLayout(row2)
 
+        # Row 3: Active Filter Chips Bar (auto-hidden when 0 filters active)
+        self.filter_chips_bar = QWidget()
+        self.filter_chips_bar.setStyleSheet("background: transparent; border: none;")
+        self.filter_chips_layout = FlowLayout(self.filter_chips_bar, margin=0, h_spacing=6, v_spacing=4)
+        self.filter_chips_bar.setVisible(False)
+        panel_layout.addWidget(self.filter_chips_bar)
+
         main_layout.addWidget(self.filter_panel)
 
-        self.stacked_widget = QStackedWidget(); main_layout.addWidget(self.stacked_widget)
+        # Gallery + Collapsible Right-Side Quick Inspector Drawer
+        self.main_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.main_splitter.setChildrenCollapsible(False)
+
+        self.stacked_widget = QStackedWidget()
         self.loading_overlay = LoadingOverlay(self.stacked_widget)
         
         self.page_folders = QWidget(); l1 = QVBoxLayout(self.page_folders); l1.setContentsMargins(0,0,0,0)
         self.list_folders = QListView(); self.setup_list(self.list_folders)
         self.folders_model = ThumbnailListModel()
         self.list_folders.setModel(self.folders_model)
+        self.list_folders.clicked.connect(lambda idx: self.update_inspector_from_view(self.list_folders, idx))
         self.list_folders.doubleClicked.connect(self.handle_main_click)
         self.list_folders.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.list_folders.customContextMenuRequested.connect(self.show_folder_context_menu)
@@ -341,6 +428,7 @@ class PixivManagerApp(QMainWindow):
         self.list_files = QListView(); self.setup_list(self.list_files)
         self.files_model = ThumbnailListModel()
         self.list_files.setModel(self.files_model)
+        self.list_files.clicked.connect(lambda idx: self.update_inspector_from_view(self.list_files, idx))
         self.list_files.doubleClicked.connect(self.handle_main_click)
         self.list_files.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.list_files.customContextMenuRequested.connect(self.show_file_context_menu)
@@ -351,13 +439,59 @@ class PixivManagerApp(QMainWindow):
         self.list_detail = QListView(); self.setup_list(self.list_detail)
         self.detail_model = ThumbnailListModel()
         self.list_detail.setModel(self.detail_model)
+        self.list_detail.clicked.connect(lambda idx: self.update_inspector_from_view(self.list_detail, idx))
         self.list_detail.doubleClicked.connect(self.open_image_external)
         self.list_detail.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.list_detail.customContextMenuRequested.connect(self.show_file_context_menu)
         l3.addWidget(self.list_detail); self.stacked_widget.addWidget(self.page_detail)
         self.list_detail.verticalScrollBar().valueChanged.connect(lambda: self.detail_scroll_timer.start(20))
 
-        self.status_bar = self.statusBar(); self.progress_bar = QProgressBar(); self.progress_bar.setFixedWidth(200); self.progress_bar.setVisible(False); self.status_bar.addPermanentWidget(self.progress_bar); self.status_bar.showMessage("Ready")
+        self.inspector_panel = QuickInspectorPanel(self, db_file=DB_FILE)
+        self.inspector_panel.setVisible(False)
+        self.inspector_panel.close_requested.connect(lambda: self.btn_inspector.setChecked(False))
+        self.inspector_panel.tag_clicked.connect(self.apply_search_query_from_help)
+        self.inspector_panel.open_lightbox_requested.connect(self.open_lightbox_for_path)
+        self.inspector_panel.favorite_toggled.connect(self.on_inspector_favorite_toggled)
+        self.inspector_panel.scan_folder_requested.connect(lambda fp, name: self.open_ai_tag_dialog(fp, name))
+
+        self.main_splitter.addWidget(self.stacked_widget)
+        self.main_splitter.addWidget(self.inspector_panel)
+        self.main_splitter.setStretchFactor(0, 1)
+        self.main_splitter.setStretchFactor(1, 0)
+        main_layout.addWidget(self.main_splitter, 1)
+
+        # Status Bar + Compact Thumbnail Zoom Control
+        self.status_bar = self.statusBar()
+        self.progress_bar = QProgressBar(); self.progress_bar.setFixedWidth(200); self.progress_bar.setVisible(False)
+        self.status_bar.addPermanentWidget(self.progress_bar)
+
+        zoom_box = QWidget()
+        zoom_box.setFixedWidth(182)
+        zoom_box.setStyleSheet("background: transparent;")
+        zl = QHBoxLayout(zoom_box)
+        zl.setContentsMargins(4, 0, 4, 0)
+        zl.setSpacing(6)
+        lbl_z_icon = QLabel("🔍")
+        lbl_z_icon.setFixedWidth(18)
+        lbl_z_icon.setToolTip("Adjust Thumbnail Size (or Ctrl + Mouse Wheel)")
+        lbl_z_icon.setStyleSheet("background: transparent; color: #9ca3af;")
+        self.thumb_zoom_slider = QSlider(Qt.Orientation.Horizontal)
+        self.thumb_zoom_slider.setObjectName("thumb_zoom_slider")
+        self.thumb_zoom_slider.setRange(120, 320)
+        self.thumb_zoom_slider.setSingleStep(10)
+        self.thumb_zoom_slider.setPageStep(20)
+        self.thumb_zoom_slider.setValue(self.thumb_size)
+        self.thumb_zoom_slider.setFixedWidth(105)
+        self.thumb_zoom_slider.setToolTip("Thumbnail Size: 120px – 320px (Ctrl + Scroll)")
+        self.thumb_zoom_slider.valueChanged.connect(self.apply_thumbnail_zoom)
+        self.lbl_zoom_size = QLabel(f"{self.thumb_size}px")
+        self.lbl_zoom_size.setFixedWidth(40)
+        self.lbl_zoom_size.setStyleSheet("background: transparent; color: #9ca3af; font-size: 11px;")
+        zl.addWidget(lbl_z_icon)
+        zl.addWidget(self.thumb_zoom_slider)
+        zl.addWidget(self.lbl_zoom_size)
+        self.status_bar.addPermanentWidget(zoom_box)
+        self.status_bar.showMessage("Ready")
         self.default_folder_icon = QIcon(); pix = QPixmap(180, 180); pix.fill(QColor(80, 80, 80)); self.default_folder_icon.addPixmap(pix)
         
         self.setAcceptDrops(True)
@@ -365,10 +499,17 @@ class PixivManagerApp(QMainWindow):
         # Keyboard Shortcuts
         QShortcut(QKeySequence("F5"), self, self.force_rescan_files)
         QShortcut(QKeySequence("Ctrl+F"), self, lambda: self.search_input.setFocus())
+        QShortcut(QKeySequence("Ctrl+I"), self, lambda: self.btn_inspector.setChecked(not self.btn_inspector.isChecked()))
         QShortcut(QKeySequence("Backspace"), self, self.go_back)
         QShortcut(QKeySequence("Escape"), self, self.stop_all)
 
         self.load_config(); self.load_last_session()
+        saved_thumb = int(self.config.get("thumb_size", 180) or 180)
+        saved_thumb = max(120, min(320, saved_thumb))
+        self.thumb_zoom_slider.blockSignals(True)
+        self.thumb_zoom_slider.setValue(saved_thumb)
+        self.thumb_zoom_slider.blockSignals(False)
+        self.apply_thumbnail_zoom(saved_thumb, persist=False)
         self.refresh_character_filters()
 
     def dragEnterEvent(self, event):
@@ -390,12 +531,262 @@ class PixivManagerApp(QMainWindow):
                 self.refresh_view()
 
     def setup_list(self, lst):
-        lst.setIconSize(QSize(180, 180)); lst.setViewMode(QListView.ViewMode.IconMode)
+        s = getattr(self, 'thumb_size', 180)
+        lst.setIconSize(QSize(s, s)); lst.setViewMode(QListView.ViewMode.IconMode)
         lst.setResizeMode(QListView.ResizeMode.Adjust)
         lst.setSpacing(10)
         lst.setUniformItemSizes(True)
-        lst.setGridSize(QSize(200, 220))
+        lst.setGridSize(QSize(s + 22, s + 44))
         lst.setWordWrap(True)
+        lst.viewport().installEventFilter(self)
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Type.Wheel and (event.modifiers() & Qt.KeyboardModifier.ControlModifier):
+            if hasattr(self, 'thumb_zoom_slider'):
+                delta = event.angleDelta().y()
+                step = 20 if delta > 0 else -20
+                new_val = max(
+                    self.thumb_zoom_slider.minimum(),
+                    min(self.thumb_zoom_slider.maximum(), self.thumb_zoom_slider.value() + step),
+                )
+                self.thumb_zoom_slider.setValue(new_val)
+                return True
+        return super().eventFilter(obj, event)
+
+    def apply_thumbnail_zoom(self, size, persist=True):
+        s = max(120, min(320, int(size)))
+        self.thumb_size = s
+        if hasattr(self, 'lbl_zoom_size'):
+            self.lbl_zoom_size.setText(f"{s}px")
+        icon_sz = QSize(s, s)
+        grid_sz = QSize(s + 22, s + 44)
+        for lst in (getattr(self, 'list_folders', None), getattr(self, 'list_files', None), getattr(self, 'list_detail', None)):
+            if lst is not None:
+                lst.setIconSize(icon_sz)
+                lst.setGridSize(grid_sz)
+        if hasattr(self, 'stacked_widget'):
+            cur = self.stacked_widget.currentWidget()
+            if cur == self.page_folders:
+                self.folder_scroll_timer.start(25)
+            elif cur == self.page_files:
+                self.scroll_timer.start(25)
+            elif cur == self.page_detail:
+                self.detail_scroll_timer.start(25)
+        if persist and hasattr(self, 'zoom_save_timer'):
+            self.zoom_save_timer.start(400)
+
+    def _persist_thumb_size(self):
+        if "unittest" in sys.modules:
+            return
+        self.config["thumb_size"] = self.thumb_size
+        self.save_config()
+
+    def toggle_sfw_lock(self, checked):
+        if checked:
+            self.btn_sfw_lock.setText("🛡️ SFW Locked")
+            idx = self.rating_filter.findData("SFW")
+            self.rating_filter.blockSignals(True)
+            if idx >= 0:
+                self.rating_filter.setCurrentIndex(idx)
+            self.rating_filter.setEnabled(False)
+            self.rating_filter.blockSignals(False)
+            self.status_bar.showMessage("🛡️ SFW Lock ON — ซ่อนภาพ 18+ ทั้งหมดแล้ว", 3500)
+        else:
+            self.btn_sfw_lock.setText("🛡️ SFW Lock")
+            self.rating_filter.blockSignals(True)
+            self.rating_filter.setEnabled(True)
+            if self.rating_filter.currentData() == "SFW":
+                self.rating_filter.setCurrentIndex(0)
+            self.rating_filter.blockSignals(False)
+            self.status_bar.showMessage("🔓 SFW Lock OFF", 2500)
+
+        self.update_active_filter_chips()
+        if checked and self.rb_folders.isChecked() and self.current_folder:
+            self.rb_all.setChecked(True)
+        elif self.current_folder:
+            self.perform_search()
+
+    def toggle_inspector_panel(self, checked):
+        self.inspector_panel.setVisible(checked)
+        if checked:
+            total_w = max(self.main_splitter.width(), 900)
+            self.main_splitter.setSizes([max(500, total_w - 310), 310])
+            # Auto-inspect currently selected item if any
+            cur = self.stacked_widget.currentWidget()
+            view = self.list_folders if cur == self.page_folders else (self.list_detail if cur == self.page_detail else self.list_files)
+            idx = view.currentIndex()
+            if idx.isValid():
+                self.update_inspector_from_view(view, idx)
+
+    def update_inspector_from_view(self, view, index):
+        if not hasattr(self, 'inspector_panel') or not self.inspector_panel.isVisible():
+            return
+        if not index or not index.isValid():
+            return
+        model = view.model()
+        if not model or not hasattr(model, 'get_item_data'):
+            return
+        item_data = model.get_item_data(index.row())
+        if not item_data:
+            return
+        item_type = item_data.get('type')
+        item_id = item_data.get('id')
+        icon = item_data.get('icon')
+        if item_type == 'FILE' and item_id:
+            self.inspector_panel.inspect_file(item_id, icon=icon, db_file=DB_FILE)
+        elif item_id:
+            folder_path = os.path.join(self.current_folder, str(item_id)) if self.current_folder else str(item_id)
+            self.inspector_panel.inspect_folder(
+                folder_path=folder_path,
+                artist_id=str(item_id),
+                display_name=item_data.get('name') or str(item_id),
+                file_count=int(item_data.get('count') or 0),
+                icon=icon,
+            )
+
+    def open_lightbox_for_path(self, file_path):
+        if not file_path:
+            return
+        cur = self.stacked_widget.currentWidget()
+        if cur == self.page_detail:
+            row = self.detail_model.get_row_by_id(file_path)
+            if row >= 0:
+                self.open_lightbox_viewer(row, self.detail_model)
+                if self.inspector_panel.isVisible() and self.inspector_panel.current_path == file_path:
+                    self.inspector_panel.inspect_file(file_path, db_file=DB_FILE)
+                return
+        elif cur == self.page_files:
+            row = self.files_model.get_row_by_id(file_path)
+            if row >= 0:
+                self.open_lightbox_viewer(row, self.files_model)
+                if self.inspector_panel.isVisible() and self.inspector_panel.current_path == file_path:
+                    self.inspector_panel.inspect_file(file_path, db_file=DB_FILE)
+                return
+        if os.path.exists(file_path):
+            from lightbox_viewer import LightboxViewerDialog
+            dlg = LightboxViewerDialog([file_path], current_index=0, parent=self)
+            dlg.exec()
+            if self.inspector_panel.isVisible() and self.inspector_panel.current_path == file_path:
+                self.inspector_panel.inspect_file(file_path, db_file=DB_FILE)
+
+    def on_inspector_favorite_toggled(self, file_path):
+        self.toggle_favorite_for_file(file_path)
+        if self.inspector_panel.isVisible() and self.inspector_panel.current_path == file_path:
+            self.inspector_panel.inspect_file(file_path, db_file=DB_FILE)
+
+    def open_relocate_library_dialog(self):
+        dlg = RelocateLibraryDialog(self, current_root=self.current_folder, db_file=DB_FILE)
+        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.new_root_selected:
+            new_root = dlg.new_root_selected
+            self.current_folder = new_root
+            self.path_input.setText(new_root)
+            self.config['last_folder'] = new_root
+            self.save_config()
+            self.folders_model.update_data([])
+            self.folder_item_map.clear()
+            self.current_view_mode = None
+            self.refresh_view()
+
+    def _split_search_tokens(self, raw_text):
+        text = (raw_text or "").strip()
+        if not text:
+            return []
+        try:
+            return shlex.split(text)
+        except ValueError:
+            return text.split()
+
+    def _remove_search_token(self, token_index):
+        tokens = self._split_search_tokens(self.search_input.text())
+        if 0 <= token_index < len(tokens):
+            tokens.pop(token_index)
+            rebuilt = " ".join(f'"{t}"' if " " in t else t for t in tokens)
+            self.search_input.setText(rebuilt)
+            self.perform_search()
+
+    def _clear_rating_chip(self):
+        if hasattr(self, 'btn_sfw_lock') and self.btn_sfw_lock.isChecked():
+            self.btn_sfw_lock.setChecked(False)
+            return
+        self.rating_filter.setCurrentIndex(0)
+
+    def update_active_filter_chips(self):
+        if not hasattr(self, 'filter_chips_layout'):
+            return
+        self.filter_chips_layout.clear_widgets()
+        chips_added = 0
+
+        def _make_chip(label, callback, chip_style="true"):
+            nonlocal chips_added
+            btn = QPushButton(f"{label}  ×")
+            btn.setProperty("filterChip", chip_style)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            if chip_style == "sfw":
+                btn.setStyleSheet(
+                    "QPushButton { background-color: #064e3b; border: 1px solid #10b981; border-radius: 11px; "
+                    "padding: 3px 10px; color: #d1fae5; font-size: 12px; font-weight: 600; }"
+                    "QPushButton:hover { background-color: #7f1d1d; border: 1px solid #f87171; color: #ffffff; }"
+                )
+            else:
+                btn.setStyleSheet(
+                    "QPushButton { background-color: #1e293b; border: 1px solid #3b82f6; border-radius: 11px; "
+                    "padding: 3px 10px; color: #dbeafe; font-size: 12px; font-weight: 600; }"
+                    "QPushButton:hover { background-color: #7f1d1d; border: 1px solid #f87171; color: #ffffff; }"
+                )
+            btn.clicked.connect(callback)
+            self.filter_chips_layout.addWidget(btn)
+            chips_added += 1
+
+        # 1. Search query tokens
+        tokens = self._split_search_tokens(self.search_input.text())
+        for idx, tok in enumerate(tokens):
+            low = tok.lower()
+            if low == "is:fav":
+                disp = "⭐ Favorites"
+            elif low.startswith("char:"):
+                disp = f"👤 {tok}"
+            elif low.startswith("series:"):
+                disp = f"🎬 {tok}"
+            elif low.startswith("artist:"):
+                disp = f"🎨 {tok}"
+            elif low.startswith("-"):
+                disp = f"🚫 {tok}"
+            else:
+                disp = f"🔎 {tok}"
+            _make_chip(disp, lambda _c=False, i=idx: self._remove_search_token(i))
+
+        # 2. Rating / SFW Lock
+        active_rating = self.rating_filter.currentData() if hasattr(self, 'rating_filter') else 'ALL'
+        if active_rating and active_rating != 'ALL':
+            is_sfw = active_rating == 'SFW'
+            r_label = "🛡️ SFW Locked" if (is_sfw and self.btn_sfw_lock.isChecked()) else self.rating_filter.currentText()
+            _make_chip(r_label, self._clear_rating_chip, chip_style="sfw" if is_sfw else "true")
+
+        # 3. Character dropdown
+        if hasattr(self, 'char_filter') and self.char_filter.currentIndex() > 0:
+            _make_chip(f"👤 {self.char_filter.currentText()}", lambda _c=False: self.char_filter.setCurrentIndex(0))
+
+        # 4. Size dropdown
+        if hasattr(self, 'size_filter') and self.size_filter.currentIndex() > 0:
+            _make_chip(f"📦 {self.size_filter.currentText()}", lambda _c=False: self.size_filter.setCurrentIndex(0))
+
+        # 5. Date dropdown
+        if hasattr(self, 'date_filter') and self.date_filter.currentIndex() > 0:
+            _make_chip(f"📅 {self.date_filter.currentText()}", lambda _c=False: self.date_filter.setCurrentIndex(0))
+
+        if chips_added >= 2:
+            btn_all = QPushButton("Clear All")
+            btn_all.setProperty("filterChip", "clear")
+            btn_all.setStyleSheet(
+                "QPushButton { background-color: transparent; border: 1px solid #4b5563; border-radius: 11px; "
+                "padding: 3px 10px; color: #9ca3af; font-size: 11px; font-weight: 600; }"
+                "QPushButton:hover { background-color: #374151; border: 1px solid #9ca3af; color: #ffffff; }"
+            )
+            btn_all.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_all.clicked.connect(self.clear_search)
+            self.filter_chips_layout.addWidget(btn_all)
+
+        self.filter_chips_bar.setVisible(chips_added > 0)
     
     def get_current_queue(self): return self.folder_queue if self.rb_folders.isChecked() else self.file_queue
 
@@ -456,7 +847,7 @@ class PixivManagerApp(QMainWindow):
         if current_sort_idx < 0: current_sort_idx = 0
 
         if self.rb_folders.isChecked():
-            self.stacked_widget.setCurrentWidget(self.page_folders); self.btn_rescan.setText("Rescan Folders")
+            self.stacked_widget.setCurrentWidget(self.page_folders); self.btn_rescan.setText("🔄 Rescan Folders (F5)")
             self.btn_randomize_covers.setVisible(True)
             self.advanced_filter_widget.setVisible(False)
             
@@ -478,7 +869,7 @@ class PixivManagerApp(QMainWindow):
                 if self.folder_queue: self.scan_timer.start()
                 self.folder_scroll_timer.start(50)
         else:
-            self.stacked_widget.setCurrentWidget(self.page_files); self.btn_rescan.setText("Rescan Files")
+            self.stacked_widget.setCurrentWidget(self.page_files); self.btn_rescan.setText("🔄 Rescan Files (F5)")
             self.btn_randomize_covers.setVisible(False)
             self.advanced_filter_widget.setVisible(True)
             
@@ -1244,8 +1635,12 @@ class PixivManagerApp(QMainWindow):
         active_rating = 'ALL'
         if hasattr(self, 'rating_filter'):
             active_rating = self.rating_filter.currentData() or 'ALL'
-        if parsed_q.rating and parsed_q.rating != 'ALL':
+        if hasattr(self, 'btn_sfw_lock') and self.btn_sfw_lock.isChecked():
+            active_rating = 'SFW'
+        elif parsed_q.rating and parsed_q.rating != 'ALL':
             active_rating = parsed_q.rating
+
+        self.update_active_filter_chips()
 
         if self.rb_folders.isChecked():
             has_tag_search = parsed_q.has_tag_or_rating_filter(active_rating=active_rating) or (active_rating != 'ALL') or bool(parsed_q.file_types)
@@ -1332,7 +1727,12 @@ class PixivManagerApp(QMainWindow):
             if hasattr(self, 'char_filter'):
                 self.char_filter.setCurrentIndex(0)
             if hasattr(self, 'rating_filter'):
-                self.rating_filter.setCurrentIndex(0)
+                if hasattr(self, 'btn_sfw_lock') and self.btn_sfw_lock.isChecked():
+                    idx_sfw = self.rating_filter.findData("SFW")
+                    if idx_sfw >= 0:
+                        self.rating_filter.setCurrentIndex(idx_sfw)
+                else:
+                    self.rating_filter.setCurrentIndex(0)
         finally:
             for w in widgets:
                 w.blockSignals(False)

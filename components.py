@@ -10,10 +10,10 @@ from PyQt6.QtWidgets import (
     QListWidgetItem, QDialog, QVBoxLayout, QPushButton, QTextEdit, 
     QLabel, QMessageBox, QLineEdit, QHBoxLayout, QWidget, QApplication,
     QProgressBar, QCheckBox, QComboBox, QFileDialog, QSlider, QListWidget,
-    QGroupBox, QAbstractItemView
+    QGroupBox, QAbstractItemView, QFrame, QScrollArea, QLayout, QSizePolicy
 )
-from PyQt6.QtCore import Qt, QUrl, QTimer, QRectF, QEvent, QThreadPool, QThread, pyqtSignal
-from PyQt6.QtGui import QDesktopServices, QPainter, QColor
+from PyQt6.QtCore import Qt, QUrl, QTimer, QRectF, QRect, QPoint, QSize, QEvent, QThreadPool, QThread, pyqtSignal
+from PyQt6.QtGui import QDesktopServices, QPainter, QColor, QPixmap, QImage
 
 from config import AppConfig, DB_FILE
 from utils import format_size, show_in_file_manager
@@ -904,3 +904,515 @@ class DuplicateFinderDialog(MinimizableDialog):
         if self.worker:
             self.worker.stop()
         super().closeEvent(event)
+
+
+class FlowLayout(QLayout):
+    """Lightweight horizontal wrapping layout for tag chips and active filter pills."""
+    def __init__(self, parent=None, margin=0, h_spacing=6, v_spacing=6):
+        super().__init__(parent)
+        self._items = []
+        self._h_space = h_spacing
+        self._v_space = v_spacing
+        self.setContentsMargins(margin, margin, margin, margin)
+
+    def __del__(self):
+        while self.count():
+            self.takeAt(0)
+
+    def addItem(self, item):
+        self._items.append(item)
+
+    def count(self):
+        return len(self._items)
+
+    def itemAt(self, index):
+        if 0 <= index < len(self._items):
+            return self._items[index]
+        return None
+
+    def takeAt(self, index):
+        if 0 <= index < len(self._items):
+            return self._items.pop(index)
+        return None
+
+    def clear_widgets(self):
+        while self.count():
+            item = self.takeAt(0)
+            w = item.widget() if item else None
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+
+    def expandingDirections(self):
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, width):
+        return self._do_layout(QRect(0, 0, width, 0), True)
+
+    def setGeometry(self, rect):
+        super().setGeometry(rect)
+        self._do_layout(rect, False)
+
+    def sizeHint(self):
+        return self.minimumSize()
+
+    def minimumSize(self):
+        size = QSize()
+        for item in self._items:
+            size = size.expandedTo(item.minimumSize())
+        m = self.contentsMargins()
+        size += QSize(m.left() + m.right(), m.top() + m.bottom())
+        return size
+
+    def _do_layout(self, rect, test_only):
+        m = self.contentsMargins()
+        eff = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom())
+        x = eff.x()
+        y = eff.y()
+        line_h = 0
+        for item in self._items:
+            w = item.widget()
+            if w is not None and not w.isVisible() and not test_only:
+                continue
+            hint = item.sizeHint()
+            next_x = x + hint.width() + self._h_space
+            if next_x - self._h_space > eff.right() and line_h > 0:
+                x = eff.x()
+                y = y + line_h + self._v_space
+                next_x = x + hint.width() + self._h_space
+                line_h = 0
+            if not test_only:
+                item.setGeometry(QRect(QPoint(x, y), hint))
+            x = next_x
+            line_h = max(line_h, hint.height())
+        return y + line_h - rect.y() + m.bottom()
+
+
+class QuickInspectorPanel(QFrame):
+    """Collapsible right-side inspector drawer showing artwork/folder preview, metadata, and clickable tag chips."""
+    tag_clicked = pyqtSignal(str)
+    open_lightbox_requested = pyqtSignal(str)
+    favorite_toggled = pyqtSignal(str)
+    scan_folder_requested = pyqtSignal(str, str)
+    close_requested = pyqtSignal()
+
+    def __init__(self, parent=None, db_file=DB_FILE):
+        super().__init__(parent)
+        self.setObjectName("QuickInspectorPanel")
+        self.db_file = db_file
+        self.current_mode = None  # 'file' | 'folder' | None
+        self.current_path = None
+        self.current_artist_name = None
+        self.setMinimumWidth(270)
+        self.setMaximumWidth(420)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(10, 10, 10, 10)
+        root.setSpacing(8)
+
+        # Header
+        hdr = QHBoxLayout()
+        hdr.setContentsMargins(0, 0, 0, 0)
+        lbl_hdr = QLabel("ℹ️ Quick Inspector")
+        lbl_hdr.setStyleSheet("font-size: 13px; font-weight: bold; color: #93c5fd; background: transparent; border: none;")
+        hdr.addWidget(lbl_hdr)
+        hdr.addStretch()
+        self.btn_close = QPushButton("✕")
+        self.btn_close.setFixedSize(24, 24)
+        self.btn_close.setToolTip("Close Inspector (I)")
+        self.btn_close.setStyleSheet(
+            "QPushButton { background: transparent; border: none; color: #9ca3af; font-weight: bold; padding: 0px; }"
+            "QPushButton:hover { color: #ffffff; background: #2d2d38; border-radius: 4px; }"
+        )
+        self.btn_close.clicked.connect(self.close_requested.emit)
+        hdr.addWidget(self.btn_close)
+        root.addLayout(hdr)
+
+        # Scrollable content
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+
+        content = QWidget()
+        content.setStyleSheet("background: transparent;")
+        self.body_layout = QVBoxLayout(content)
+        self.body_layout.setContentsMargins(0, 0, 4, 0)
+        self.body_layout.setSpacing(10)
+
+        # Preview image box
+        self.lbl_preview = QLabel("คลิกเลือกภาพหรือโฟลเดอร์\nเพื่อดูรายละเอียดและแท็ก")
+        self.lbl_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_preview.setFixedHeight(192)
+        self.lbl_preview.setStyleSheet(
+            "QLabel { background-color: #0e0e13; border: 1px solid #262630; border-radius: 8px; color: #6b7280; padding: 6px; }"
+        )
+        self.body_layout.addWidget(self.lbl_preview)
+
+        # Title & Meta
+        self.lbl_title = QLabel("No selection")
+        self.lbl_title.setWordWrap(True)
+        self.lbl_title.setStyleSheet("font-size: 13px; font-weight: bold; color: #f3f4f6; background: transparent;")
+        self.body_layout.addWidget(self.lbl_title)
+
+        self.lbl_rating = QLabel("")
+        self.lbl_rating.setVisible(False)
+        self.body_layout.addWidget(self.lbl_rating)
+
+        self.lbl_meta = QLabel("")
+        self.lbl_meta.setWordWrap(True)
+        self.lbl_meta.setStyleSheet("font-size: 12px; color: #9ca3af; background: transparent;")
+        self.body_layout.addWidget(self.lbl_meta)
+
+        # Quick action buttons
+        act_row = QHBoxLayout()
+        act_row.setSpacing(6)
+        self.btn_fav = QPushButton("☆ Fav")
+        self.btn_fav.setStyleSheet("padding: 5px 8px; font-size: 12px;")
+        self.btn_fav.clicked.connect(self._on_fav_clicked)
+        act_row.addWidget(self.btn_fav)
+
+        self.btn_primary = QPushButton("🔍 Lightbox")
+        self.btn_primary.setStyleSheet("padding: 5px 8px; font-size: 12px;")
+        self.btn_primary.clicked.connect(self._on_primary_clicked)
+        act_row.addWidget(self.btn_primary)
+
+        self.btn_explorer = QPushButton("📂 Open")
+        self.btn_explorer.setStyleSheet("padding: 5px 8px; font-size: 12px;")
+        self.btn_explorer.clicked.connect(self._on_explorer_clicked)
+        act_row.addWidget(self.btn_explorer)
+        self.body_layout.addLayout(act_row)
+
+        # Tags section
+        self.tags_container = QWidget()
+        self.tags_container.setStyleSheet("background: transparent;")
+        self.tags_outer_layout = QVBoxLayout(self.tags_container)
+        self.tags_outer_layout.setContentsMargins(0, 4, 0, 0)
+        self.tags_outer_layout.setSpacing(8)
+        self.body_layout.addWidget(self.tags_container)
+
+        self.body_layout.addStretch()
+        scroll.setWidget(content)
+        root.addWidget(scroll)
+
+        self.clear_inspection()
+
+    def _clear_tags_container(self):
+        while self.tags_outer_layout.count():
+            item = self.tags_outer_layout.takeAt(0)
+            w = item.widget() if item else None
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+
+    def _add_tag_group(self, heading, tags_list, prefix, bg_hex, border_hex, text_hex, max_items=24):
+        if not tags_list:
+            return
+        group_widget = QWidget()
+        group_widget.setStyleSheet("background: transparent;")
+        gl = QVBoxLayout(group_widget)
+        gl.setContentsMargins(0, 0, 0, 0)
+        gl.setSpacing(5)
+
+        lbl = QLabel(heading)
+        lbl.setStyleSheet("font-size: 11px; font-weight: bold; color: #9ca3af; background: transparent;")
+        gl.addWidget(lbl)
+
+        chips_host = QWidget()
+        chips_host.setStyleSheet("background: transparent;")
+        fl = FlowLayout(chips_host, margin=0, h_spacing=5, v_spacing=5)
+        chip_css = (
+            f"QPushButton {{ background-color: {bg_hex}; border: 1px solid {border_hex}; "
+            f"border-radius: 10px; padding: 2px 8px; color: {text_hex}; font-size: 11px; font-weight: 600; }}"
+            f"QPushButton:hover {{ border: 1px solid #ffffff; color: #ffffff; }}"
+        )
+        for t in tags_list[:max_items]:
+            tag_name = t[0] if isinstance(t, (tuple, list)) else str(t)
+            if not tag_name or tag_name == "__none__":
+                continue
+            btn = QPushButton(tag_name.replace("_", " "))
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setToolTip(f"Click to search: {prefix}{tag_name}")
+            btn.setStyleSheet(chip_css)
+            query = f"{prefix}{tag_name}"
+            btn.clicked.connect(lambda _checked=False, q=query: self.tag_clicked.emit(q))
+            fl.addWidget(btn)
+        if len(tags_list) > max_items:
+            more = QLabel(f"+{len(tags_list) - max_items} more")
+            more.setStyleSheet("font-size: 11px; color: #6b7280; padding: 2px 4px;")
+            fl.addWidget(more)
+
+        gl.addWidget(chips_host)
+        self.tags_outer_layout.addWidget(group_widget)
+
+    def clear_inspection(self):
+        self.current_mode = None
+        self.current_path = None
+        self.current_artist_name = None
+        self.lbl_preview.setPixmap(QPixmap())
+        self.lbl_preview.setText("คลิกเลือกภาพหรือโฟลเดอร์\nเพื่อดูรายละเอียดและแท็ก")
+        self.lbl_title.setText("ไม่ได้เลือกรายการ")
+        self.lbl_rating.setVisible(False)
+        self.lbl_meta.setText("คลิก 1 ครั้งที่รูปภาพเพื่อดูแท็กและกดค้นหาทันที")
+        self.btn_fav.setVisible(False)
+        self.btn_primary.setVisible(False)
+        self.btn_explorer.setVisible(False)
+        self._clear_tags_container()
+
+    def _set_preview_pixmap(self, pix):
+        if pix and not pix.isNull():
+            scaled = pix.scaled(
+                238, 180,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            self.lbl_preview.setText("")
+            self.lbl_preview.setPixmap(scaled)
+        else:
+            self.lbl_preview.setPixmap(QPixmap())
+            self.lbl_preview.setText("No preview")
+
+    def inspect_file(self, file_path, icon=None, db_file=None):
+        from database import get_file_tags
+
+        self.current_mode = "file"
+        self.current_path = file_path
+        self.current_artist_name = None
+        active_db = db_file or self.db_file
+
+        fname = os.path.basename(file_path) if file_path else ""
+        self.lbl_title.setText(fname or "Unknown File")
+
+        # Preview: try cached thumbnail from icon first, or load file thumbnail safely
+        pix = None
+        if icon is not None and not icon.isNull():
+            pix = icon.pixmap(240, 240)
+        if (pix is None or pix.isNull()) and file_path and os.path.exists(file_path):
+            p = QPixmap(file_path)
+            if not p.isNull():
+                pix = p
+        self._set_preview_pixmap(pix)
+
+        # File stats
+        meta_parts = []
+        if file_path and os.path.exists(file_path):
+            try:
+                st = os.stat(file_path)
+                meta_parts.append(f"📦 {format_size(st.st_size)}")
+            except Exception:
+                pass
+            ext = os.path.splitext(file_path)[1].lower()
+            if ext in (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"):
+                try:
+                    from PIL import Image
+                    with Image.open(file_path) as im:
+                        meta_parts.append(f"📐 {im.width}×{im.height}")
+                except Exception:
+                    pass
+            parent_name = os.path.basename(os.path.dirname(file_path))
+            if parent_name:
+                meta_parts.append(f"📁 {parent_name}")
+        self.lbl_meta.setText("  •  ".join(meta_parts) if meta_parts else (file_path or ""))
+
+        # Tags & Rating from DB
+        tags = get_file_tags(active_db, file_path) if file_path else {}
+        rating = (tags or {}).get("rating")
+        is_fav = bool((tags or {}).get("is_favorite"))
+
+        if rating:
+            r_low = str(rating).lower()
+            if r_low == "general":
+                self.lbl_rating.setText("🟢 SFW (General)")
+                self.lbl_rating.setStyleSheet(
+                    "background: #064e3b; color: #a7f3d0; border: 1px solid #10b981; border-radius: 6px; padding: 3px 8px; font-size: 11px; font-weight: bold;"
+                )
+            elif r_low == "sensitive":
+                self.lbl_rating.setText("⚠️ Sensitive / Ecchi")
+                self.lbl_rating.setStyleSheet(
+                    "background: #78350f; color: #fde68a; border: 1px solid #f59e0b; border-radius: 6px; padding: 3px 8px; font-size: 11px; font-weight: bold;"
+                )
+            else:
+                self.lbl_rating.setText(f"🔞 NSFW ({r_low.title()})")
+                self.lbl_rating.setStyleSheet(
+                    "background: #7f1d1d; color: #fecaca; border: 1px solid #ef4444; border-radius: 6px; padding: 3px 8px; font-size: 11px; font-weight: bold;"
+                )
+            self.lbl_rating.setVisible(True)
+        else:
+            self.lbl_rating.setVisible(False)
+
+        self.btn_fav.setVisible(True)
+        self.btn_fav.setText("⭐ Favorited" if is_fav else "☆ Fav")
+        self.btn_primary.setVisible(True)
+        self.btn_primary.setText("🔍 Lightbox")
+        self.btn_explorer.setVisible(True)
+        self.btn_explorer.setText("📂 Folder")
+
+        self._clear_tags_container()
+        chars = (tags or {}).get("characters") or []
+        series = (tags or {}).get("series") or []
+        custom = (tags or {}).get("custom") or []
+        general = (tags or {}).get("general") or []
+
+        self._add_tag_group("👤 Characters (คลิกเพื่อค้นหา)", chars, "char:", "#312e81", "#6366f1", "#e0e7ff", max_items=12)
+        self._add_tag_group("🎬 Series / Copyright", series, "series:", "#064e3b", "#10b981", "#d1fae5", max_items=8)
+        self._add_tag_group("🏷️ Custom Tags", custom, "tag:", "#78350f", "#f59e0b", "#fef3c7", max_items=12)
+        self._add_tag_group("🔖 General Tags", general, "tag:", "#1f2937", "#4b5563", "#e5e7eb", max_items=24)
+
+        if not (chars or series or custom or general):
+            empty = QLabel("ยังไม่มีแท็ก AI สำหรับไฟล์นี้")
+            empty.setStyleSheet("font-size: 12px; color: #6b7280; padding: 4px 0px;")
+            self.tags_outer_layout.addWidget(empty)
+
+    def inspect_folder(self, folder_path, artist_id, display_name, file_count=0, icon=None):
+        self.current_mode = "folder"
+        self.current_path = folder_path
+        self.current_artist_name = display_name or str(artist_id)
+
+        self.lbl_title.setText(self.current_artist_name)
+        self.lbl_rating.setVisible(False)
+        self.lbl_meta.setText(f"🆔 Artist ID: {artist_id}   •   🖼️ {file_count:,} files")
+
+        pix = icon.pixmap(240, 240) if (icon is not None and not icon.isNull()) else None
+        self._set_preview_pixmap(pix)
+
+        self.btn_fav.setVisible(False)
+        self.btn_primary.setVisible(True)
+        self.btn_primary.setText("🤖 AI Scan")
+        self.btn_explorer.setVisible(True)
+        self.btn_explorer.setText("📂 Explorer")
+
+        self._clear_tags_container()
+        self._add_tag_group(
+            "🔎 Quick Filter",
+            [str(artist_id)],
+            "artist:",
+            "#1e3a8a",
+            "#3b82f6",
+            "#dbeafe",
+            max_items=1,
+        )
+
+    def _on_fav_clicked(self):
+        if self.current_mode == "file" and self.current_path:
+            self.favorite_toggled.emit(self.current_path)
+
+    def _on_primary_clicked(self):
+        if self.current_mode == "file" and self.current_path:
+            self.open_lightbox_requested.emit(self.current_path)
+        elif self.current_mode == "folder" and self.current_path:
+            self.scan_folder_requested.emit(self.current_path, self.current_artist_name or "")
+
+    def _on_explorer_clicked(self):
+        if self.current_path and os.path.exists(self.current_path):
+            show_in_file_manager(self.current_path)
+
+
+class RelocateLibraryDialog(MinimizableDialog):
+    """Dialog to update stored library path prefixes in SQLite when moving folders or drives."""
+    def __init__(self, parent=None, current_root="", db_file=DB_FILE):
+        super().__init__(parent)
+        self.db_file = db_file
+        self.new_root_selected = None
+        self.setWindowTitle("📂 Relocate Library Path (ย้ายตำแหน่งคลังไฟล์)")
+        self.resize(580, 300)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 18, 18, 18)
+        layout.setSpacing(12)
+
+        banner = QLabel(
+            "<b style='color:#93c5fd; font-size:14px;'>📂 ย้ายตำแหน่งคลังรูปภาพโดยไม่เสียแท็ก AI &amp; Favorites</b><br>"
+            "<span style='color:#9ca3af; font-size:12px;'>"
+            "ใช้เมื่อย้ายโฟลเดอร์ Pixiv ไปไดรฟ์ใหม่หรือเครื่องใหม่ — ระบบจะแก้ Prefix ของ Path ในฐานข้อมูลทันที "
+            "โดยไม่ต้องสแกน AI ใหม่ทั้งคลัง"
+            "</span>"
+        )
+        banner.setWordWrap(True)
+        banner.setStyleSheet(
+            "background-color: #161822; border: 1px solid #2b344d; border-radius: 8px; padding: 12px;"
+        )
+        layout.addWidget(banner)
+
+        row_old = QHBoxLayout()
+        lbl_old = QLabel("Path เดิม (Old):")
+        lbl_old.setFixedWidth(115)
+        self.old_path_input = QLineEdit(current_root or "")
+        self.old_path_input.setPlaceholderText("เช่น F:/Resilio Sync/Pixiv")
+        row_old.addWidget(lbl_old)
+        row_old.addWidget(self.old_path_input)
+        layout.addLayout(row_old)
+
+        row_new = QHBoxLayout()
+        lbl_new = QLabel("Path ใหม่ (New):")
+        lbl_new.setFixedWidth(115)
+        self.new_path_input = QLineEdit()
+        self.new_path_input.setPlaceholderText("เช่น G:/ArtArchive/Pixiv")
+        btn_browse = QPushButton("Browse...")
+        btn_browse.clicked.connect(self._browse_new_path)
+        row_new.addWidget(lbl_new)
+        row_new.addWidget(self.new_path_input)
+        row_new.addWidget(btn_browse)
+        layout.addLayout(row_new)
+
+        self.lbl_status = QLabel("💡 แนะนำ: สำรองไฟล์ pixiv_artists.db ไว้ก่อนหากไม่แน่ใจเรื่อง Path")
+        self.lbl_status.setStyleSheet("color: #9ca3af; font-size: 12px;")
+        self.lbl_status.setWordWrap(True)
+        layout.addWidget(self.lbl_status)
+
+        layout.addStretch()
+
+        btns = QHBoxLayout()
+        btns.addStretch()
+        btn_cancel = QPushButton("ยกเลิก")
+        btn_cancel.clicked.connect(self.reject)
+        self.btn_apply = QPushButton("✅ อัปเดต Path ในฐานข้อมูล")
+        self.btn_apply.setStyleSheet(
+            "QPushButton { background-color: #0d9488; border: 1px solid #14b8a6; color: #ffffff; font-weight: bold; padding: 7px 16px; }"
+            "QPushButton:hover { background-color: #14b8a6; }"
+        )
+        self.btn_apply.clicked.connect(self._apply_relocate)
+        btns.addWidget(btn_cancel)
+        btns.addWidget(self.btn_apply)
+        layout.addLayout(btns)
+
+    def _browse_new_path(self):
+        folder = QFileDialog.getExistingDirectory(self, "เลือกโฟลเดอร์คลังรูปภาพใหม่")
+        if folder:
+            self.new_path_input.setText(folder)
+
+    def _apply_relocate(self):
+        from database import relocate_library_paths
+
+        old_p = self.old_path_input.text().strip()
+        new_p = self.new_path_input.text().strip()
+        if not old_p or not new_p:
+            QMessageBox.warning(self, "ข้อมูลไม่ครบ", "กรุณาระบุทั้ง Path เดิมและ Path ใหม่")
+            return
+
+        reply = QMessageBox.question(
+            self,
+            "ยืนยันการย้าย Path คลังไฟล์",
+            f"ระบบจะเปลี่ยน Path Prefix ในฐานข้อมูลจาก:\n  {old_p}\nเป็น:\n  {new_p}\n\nต้องการดำเนินการต่อหรือไม่?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        try:
+            res = relocate_library_paths(self.db_file, old_p, new_p)
+            self.new_root_selected = new_p
+            QMessageBox.information(
+                self,
+                "ย้าย Path สำเร็จ",
+                f"อัปเดตฐานข้อมูลเรียบร้อยแล้ว!\n\n"
+                f"• file_index: {res['file_index']:,} แถว\n"
+                f"• file_tags: {res['file_tags']:,} แถว\n"
+                f"• file_thumbnails: {res['file_thumbnails']:,} แถว",
+            )
+            self.accept()
+        except Exception as e:
+            QMessageBox.critical(self, "ผิดพลาด", f"ไม่สามารถอัปเดต Path ได้:\n{e}")

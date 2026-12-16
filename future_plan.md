@@ -1,7 +1,7 @@
 # Future Architecture Plan: NPU & Dedicated Edge AI Acceleration (GPU + NPU + Hailo-10H)
 
-* **Target Version**: V.34+ (Next Hardware Expansion Milestone)
-* **Document Status**: Phase 1 Completed in V.32 (v2.4.0) • Software 3-Lane Parallel Cascade, Heterogeneous Ensembles & Offline 63k Vocab Completed in V.33 (v2.5.0) • Phases 2–4 Pending Physical Hailo-10H / Multi-NPU Hardware
+* **Target Version**: V.35+ (Next Hardware Expansion Milestone)
+* **Document Status**: Phase 1 Completed in V.32 (v2.4.0) • Software 3-Lane Parallel Cascade, Heterogeneous Ensembles & Offline 63k Vocab Completed in V.33 (v2.5.0) • Comprehensive Gallery UI/UX Overhaul & Batch Download Queue Completed in V.34 (v2.6.0) • Phases 2–4 Pending Physical Hailo-10H / Multi-NPU Hardware
 * **Recent Completed Milestones**:
   * **V.30 (v2.3.1)**: Danbooru Boolean Logic Engine (`AND`, `OR`, `NOT`, `NOR`), Strict Safety Filtering, and Lightbox Sizing Modes.
   * **V.31 (v2.3.2–v2.3.4)**: Universal Minimizable Dialogs (`MinimizableDialog`), Two-Way Windows Taskbar Sync, Transparent PNG White-Canvas Engine, and DanbuDL Danbooru API Resolver.
@@ -15,6 +15,8 @@
     * 🚀 True 3-Lane Parallel 3-Tier Master Cascade (`Danbooru 60 IDs/req || 2-Stage Anonymous Pixiv 48-ID Batch + R-18 Sweep + Decoupled Lane 2B Wiki Normalizer || GPU AI + Smart Filename/Wiki`) with unbounded `pixiv_queue`, **404 Deleted-Artist Fast-Skip**, **AIMD Adaptive Speed Probe (`min_safe_mult=0.45` + 429 ceiling lock)**, and optional **⚡ Fast Pixiv Batch-Only Mode**.
     * ⚡ **Speed Duo 2-in-1 (`Camie v2 + WD v3 ConvNeXt`)** & **🌌 All Best 3-in-1 (`EVA02 + PixAI v0.9 + Camie v2`)** heterogeneous multi-vocabulary ensembles with single-decode OpenCV multi-tensor generation (`decode_image_cv2_multi`) and per-submodel calibrated confidence presets (`Auto Recommended` / `Strict`).
     * 📚 Offline 63,000+ Danbooru Vocabulary, 4,000+ Multi-Word Series Matcher & multi-word `_(series)` base lookup (`0ms`), full **`EN / JP / CN / KO`** smart filename/series/OC extractor, **Lane 1B Gelbooru MD5 Interceptor (`~7 req/s`) + In-App DPAPI API Key Manager (Danbooru/Gelbooru)**, **Instant 0ms Auto-Tagging & Zero-Extra-Request Pixiv Tag Caching on Download** (`pixiv_meta:{id}`), `pixiv_batch_checked:` 0ms resume cache, persistent `danbooru_tag_cache`, one-click Database Backup & Tag Clear, and **67 passing automated unit tests**.
+  * **V.34 (v2.6.0)**:
+    * 🎨 **Smart Adaptive Folder Covers (`1/2/3/4+`)**, **Thumbnail Zoom Slider (`120px–320px`) + `Ctrl+Scroll`**, **Decluttered `🧰 Tools ▾` Dropdown**, **1-Click `🛡️ SFW Lock`**, **Removable Active Filter Chips**, **Collapsible Right-Side `ℹ️ Quick Inspector` Drawer (`Ctrl+I`)** with clickable tag chips, **Atomic `📂 Relocate Library Path...` Tool**, **Modernized 2-Tab Download Manager + Batch Queue Mode**, and **71 passing automated unit tests**.
 * **Target Hardware**: 
   * **Built-in NPUs**: Intel Core Ultra (Meteor Lake / Arrow Lake / Lunar Lake), AMD Ryzen AI (Phoenix / Hawk Point / Strix Point), Qualcomm Snapdragon X Elite, Windows 11 Copilot+ PCs.
   * **Dedicated M.2 Edge AI Coprocessors**: **Hailo-10H** M.2 PCIe Module (40 TOPS INT4 / 20 TOPS INT8, 4GB–8GB on-module LPDDR4X).

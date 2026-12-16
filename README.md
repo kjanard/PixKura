@@ -2,7 +2,7 @@
 
 <img src="icon.jpg" alt="PixKura Logo" width="130" style="border-radius: 24px;">
 
-# PixKura (蔵) — Version 2.5.0-V.33
+# PixKura (蔵) — Version 2.6.0-V.34
 ### *by Kurito*
 
 **A high-performance, memory-efficient desktop illustration vault, account-safe downloader & AI tag classifier for Pixiv artworks.**
@@ -42,7 +42,7 @@
   <img src="docs/screenshots/dashboard_analytics.png" alt="PixKura Library Visual Dashboard" width="820">
 </p>
 
-### Account-Safe Pixiv Download Manager (Zero-Extra-Request Tag Caching)
+### Account-Safe Pixiv Download Manager (Batch Queue + Instant 0ms Auto-Tag)
 <p align="center">
   <img src="docs/screenshots/download_manager.png" alt="PixKura Pixiv Download Manager" width="680">
 </p>
@@ -50,6 +50,15 @@
 ---
 
 ## Key Features
+
+### 0. Modern Gallery UI & UX Overhaul (V.34)
+* **🎨 Smart Adaptive Folder Covers (`1 / 2 / 3 / 4+` Layout)**: Eliminates empty dark quadrants on artist folders with fewer than 4 artworks — renders full-bleed `240×240` for 1 image, 2-column split for 2 images, hero + 2 stacked right for 3 images, and a crisp 2×2 mosaic with 2px dividers for 4+ images.
+* **🔍 Thumbnail Zoom Slider (`120px – 320px`) + `Ctrl + Scroll`**: Dynamically resize gallery thumbnails across Folders, All Files, and Artist Detail views from the status bar or via `Ctrl + Mouse Wheel` (persisted automatically in `config.json`).
+* **🧰 Decluttered Toolbar + 1-Click `🛡️ SFW Lock` Toggle**: Consolidates maintenance actions (`Rescan`, `Update Artist Names`, `Randomize Covers`, `Find Duplicates`, `Export LoRA Dataset`, `Optimize Database (VACUUM)`, and `Relocate Library Path...`) into a sleek `🧰 Tools ▾` dropdown, paired with an instant emerald-green `🛡️ SFW Lock` toggle that hides all 18+ works in 1 click.
+* **🏷️ Removable Active Filter Chips**: Automatically displays color-coded pills (`[👤 char:...]`, `[⭐ Favorites]`, `[🛡️ SFW Locked]`, `[🚫 -tag]`) directly beneath the Search bar so individual criteria can be inspected or removed in 1 click.
+* **ℹ️ Collapsible Quick Inspector Drawer (`Ctrl+I`)**: Click any artwork or folder once to inspect a larger preview, dimensions/size, safety rating badge, and **clickable Character / Series / General tag chips** (click any tag to search immediately!) plus 1-click `⭐ Fav`, `🔍 Lightbox`, and `📂 Folder` actions.
+* **📂 One-Click Library Path Relocation (`Relocate Library Path...`)**: Move your Pixiv archive to a new drive or PC and update `file_index`, `file_tags`, and `file_thumbnails` atomically in 1 click without losing any AI tags, favorites, or thumbnails.
+* **📋 Modernized Download Manager + Batch Queue Mode**: Dark gradient header-card UI with a dedicated **Batch Queue (`หลายลิงก์`)** tab supporting multi-line Pixiv artwork/artist/bookmark URLs or IDs downloaded sequentially under Safe Mode delays, plus a `👁️` Show/Hide toggle for the DPAPI-encrypted cookie.
 
 ### 1. 3-Tier Parallel Master Tagging Cascade & Local GPU/NPU AI Engine (V.33)
 * **True 3-Lane Parallel 3-Tier Cascade (`Danbooru || Pixiv || Local AI + Smart Filename`)**:

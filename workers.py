@@ -575,7 +575,7 @@ class ThumbnailGeneratorWorker(QRunnable):
         self.artist_id = artist_id; self.folder_path = folder_path; self.db_file = db_file
         self.gen_id = gen_id; self.force_update = force_update; self.quick_randomize = quick_randomize; self.signals = WorkerSignals()
 
-    def check_if_cover_incomplete(self, blob):
+    def check_if_cover_incomplete(self, blob, stored_file_count=None):
         try:
             # 1. Count actual media files in folder
             from config import ALL_MEDIA_EXT
@@ -584,12 +584,16 @@ class ThumbnailGeneratorWorker(QRunnable):
             if total_files == 0:
                 return False
 
+            # If folder previously had < 4 files and now has more, regenerate to upgrade 1/2/3 -> 2x2 mosaic
+            if stored_file_count is not None and stored_file_count < 4 and total_files > stored_file_count:
+                return True
+
             # 2. Decode the old blob using PIL
             img = Image.open(io.BytesIO(blob))
             if img.size != (240, 240):
                 return True # Incorrect size, regenerate
 
-            # 3. Check the 4 quadrants
+            # 3. Check the 4 quadrants (detects legacy black-empty quadrants for folders with 1-3 files too!)
             empty_quadrants = 0
             pos_boxes = [
                 (0, 0, 120, 120),
@@ -613,9 +617,8 @@ class ThumbnailGeneratorWorker(QRunnable):
                 if is_empty:
                     empty_quadrants += 1
 
-            filled_quadrants = 4 - empty_quadrants
-            # If we have empty quadrants and we have more files than filled quadrants, it's incomplete!
-            if filled_quadrants < 4 and total_files > filled_quadrants:
+            # Any legacy empty dark quadrant (from old 2x2 template on 1-3 image folders) should upgrade to adaptive full-bleed!
+            if empty_quadrants > 0:
                 return True
         except Exception:
             return True # If anything fails, regenerate to be safe
@@ -650,7 +653,7 @@ class ThumbnailGeneratorWorker(QRunnable):
                 if old_blob and abs(current_mtime - old_mtime) < 1.0 and not self.force_update:
                     is_incomplete = False
                     if self.quick_randomize:
-                        is_incomplete = self.check_if_cover_incomplete(old_blob)
+                        is_incomplete = self.check_if_cover_incomplete(old_blob, stored_file_count=(row[2] if row else None))
 
                     if not is_incomplete:
                         blob = old_blob; file_count = row[2] if row else 0
@@ -684,14 +687,46 @@ class ThumbnailGeneratorWorker(QRunnable):
                 logging.error(f"Error: {e}")
 
     def composite(self, path, files):
-        if not files: return None
-        sample = random.sample(files, min(len(files), 4))
-        canvas = Image.new('RGB', (240, 240), (30,30,30)); pos = [(0,0), (120,0), (0,120), (120,120)]
-        for i, f in enumerate(sample):
+        """
+        Smart Adaptive Folder Cover (240x240):
+          - 1 image  -> Full-bleed 240x240 cover (no empty dark quadrants!)
+          - 2 images -> Crisp 2-column split (119x240 | 119x240)
+          - 3 images -> Hero left (119x240) + 2 stacked right (119x119 each)
+          - 4+ images -> Clean 2x2 mosaic (119x119 each with 2px dark divider)
+        """
+        if not files:
+            return None
+        sample_pool = random.sample(files, min(len(files), 8))
+        valid_imgs = []
+        for f in sample_pool:
             img, _ = load_media_thumbnail(os.path.join(path, f))
             if img:
-                img_rgb = make_thumbnail_rgb(img, (120, 120))
-                canvas.paste(ImageOps.fit(img_rgb, (120,120), Image.Resampling.LANCZOS), pos[i])
+                valid_imgs.append(img)
+                if len(valid_imgs) >= 4:
+                    break
+        if not valid_imgs:
+            return None
+
+        canvas = Image.new('RGB', (240, 240), (18, 18, 22))
+        n = len(valid_imgs)
+        if n == 1:
+            img_rgb = make_thumbnail_rgb(valid_imgs[0], (240, 240))
+            canvas.paste(ImageOps.fit(img_rgb, (240, 240), Image.Resampling.LANCZOS), (0, 0))
+        elif n == 2:
+            slots = [((0, 0), (119, 240)), ((121, 0), (119, 240))]
+            for img, (pos, sz) in zip(valid_imgs, slots):
+                img_rgb = make_thumbnail_rgb(img, (240, 240))
+                canvas.paste(ImageOps.fit(img_rgb, sz, Image.Resampling.LANCZOS), pos)
+        elif n == 3:
+            slots = [((0, 0), (119, 240)), ((121, 0), (119, 119)), ((121, 121), (119, 119))]
+            for img, (pos, sz) in zip(valid_imgs, slots):
+                img_rgb = make_thumbnail_rgb(img, (240, 240))
+                canvas.paste(ImageOps.fit(img_rgb, sz, Image.Resampling.LANCZOS), pos)
+        else:
+            slots = [((0, 0), (119, 119)), ((121, 0), (119, 119)), ((0, 121), (119, 119)), ((121, 121), (119, 119))]
+            for img, (pos, sz) in zip(valid_imgs[:4], slots):
+                img_rgb = make_thumbnail_rgb(img, (160, 160))
+                canvas.paste(ImageOps.fit(img_rgb, sz, Image.Resampling.LANCZOS), pos)
         return canvas
 
 class ImageLoaderWorker(QRunnable):
