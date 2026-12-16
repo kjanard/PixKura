@@ -14,7 +14,7 @@ from PyQt6.QtWidgets import (
     QStyledItemDelegate, QStyle, QAbstractScrollArea, QStyleOptionViewItem, QToolTip
 )
 from PyQt6.QtCore import Qt, QUrl, QTimer, QRectF, QRect, QPoint, QSize, QEvent, QThreadPool, QThread, pyqtSignal, QModelIndex
-from PyQt6.QtGui import QDesktopServices, QPainter, QColor, QPixmap, QImage, QPen, QBrush, QPainterPath
+from PyQt6.QtGui import QDesktopServices, QPainter, QColor, QPixmap, QImage, QIcon, QPen, QBrush, QPainterPath
 
 from config import AppConfig, DB_FILE
 from utils import format_size, show_in_file_manager
@@ -1500,22 +1500,27 @@ class ThumbnailItemDelegate(QStyledItemDelegate):
         img_rect = QRect(img_x, img_y, img_side, img_side)
 
         icon = index.data(Qt.ItemDataRole.DecorationRole)
-        if icon is not None and not icon.isNull():
+        pm = QPixmap()
+        if isinstance(icon, QIcon) and not icon.isNull():
             avail = icon.availableSizes()
             src_sz = max(avail, key=lambda sz: sz.width() * sz.height()) if avail else QSize(240, 240)
             pm = icon.pixmap(src_sz)
-            if not pm.isNull():
-                # Preserve aspect ratio while scaling smoothly up OR down to fill img_rect
-                scaled_sz = pm.size().scaled(img_side, img_side, Qt.AspectRatioMode.KeepAspectRatio)
-                dx = img_rect.left() + (img_side - scaled_sz.width()) // 2
-                dy = img_rect.top() + (img_side - scaled_sz.height()) // 2
-                target_rect = QRect(dx, dy, scaled_sz.width(), scaled_sz.height())
-                clip_path = QPainterPath()
-                clip_path.addRoundedRect(QRectF(target_rect), 5.0, 5.0)
-                painter.save()
-                painter.setClipPath(clip_path)
-                painter.drawPixmap(target_rect, pm)
-                painter.restore()
+        elif isinstance(icon, QPixmap) and not icon.isNull():
+            pm = icon
+        elif isinstance(icon, QImage) and not icon.isNull():
+            pm = QPixmap.fromImage(icon)
+        if not pm.isNull():
+            # Preserve aspect ratio while scaling smoothly up OR down to fill img_rect
+            scaled_sz = pm.size().scaled(img_side, img_side, Qt.AspectRatioMode.KeepAspectRatio)
+            dx = img_rect.left() + (img_side - scaled_sz.width()) // 2
+            dy = img_rect.top() + (img_side - scaled_sz.height()) // 2
+            target_rect = QRect(dx, dy, scaled_sz.width(), scaled_sz.height())
+            clip_path = QPainterPath()
+            clip_path.addRoundedRect(QRectF(target_rect), 5.0, 5.0)
+            painter.save()
+            painter.setClipPath(clip_path)
+            painter.drawPixmap(target_rect, pm)
+            painter.restore()
 
         # Title area (always visible directly beneath thumbnail, clean 2-line wrapping with zero overflow)
         text = index.data(Qt.ItemDataRole.DisplayRole) or ""

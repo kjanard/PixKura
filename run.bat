@@ -1,5 +1,5 @@
 @echo off
-title PixKura Bootstrapper v2.4.0
+title PixKura Bootstrapper
 cd /d "%~dp0"
 
 :: [Test Mode] Run automated unit test suite in tests/ directory
@@ -11,38 +11,39 @@ if /I "%~1"=="--console" goto run_console
 if /I "%~1"=="-c" goto run_console
 if /I "%~1"=="--debug" goto run_console
 
+:: Launch via splash_launcher.py so the PixKura logo appears immediately while loading
 :: 1. Check Virtual Environment in project folder (.venv or venv)
 if exist ".venv\Scripts\pythonw.exe" (
-    start "" ".venv\Scripts\pythonw.exe" main.py %*
+    start "" ".venv\Scripts\pythonw.exe" splash_launcher.py %*
     exit
 )
 if exist "venv\Scripts\pythonw.exe" (
-    start "" "venv\Scripts\pythonw.exe" main.py %*
+    start "" "venv\Scripts\pythonw.exe" splash_launcher.py %*
     exit
 )
 
 :: 2. Check pythonw in PATH (background launch without console window)
 where pythonw >nul 2>nul
 if %errorlevel% equ 0 (
-    start "" pythonw main.py %*
+    start "" pythonw splash_launcher.py %*
     exit
 )
 
 :: 3. Check Windows Python Launcher (pyw)
 where pyw >nul 2>nul
 if %errorlevel% equ 0 (
-    start "" pyw main.py %*
+    start "" pyw splash_launcher.py %*
     exit
 )
 
 :: 4. Check Local AppData Python installations (Python 3.9 - 3.13+)
 for /d %%D in ("%USERPROFILE%\AppData\Local\Programs\Python\Python3*") do (
     if exist "%%D\pythonw.exe" (
-        start "" "%%D\pythonw.exe" main.py %*
+        start "" "%%D\pythonw.exe" splash_launcher.py %*
         exit
     )
     if exist "%%D\python.exe" (
-        start "" "%%D\python.exe" main.py %*
+        start "" "%%D\python.exe" splash_launcher.py %*
         exit
     )
 )
@@ -50,7 +51,7 @@ for /d %%D in ("%USERPROFILE%\AppData\Local\Programs\Python\Python3*") do (
 :: 5. Fallback to standard python in PATH
 where python >nul 2>nul
 if %errorlevel% equ 0 (
-    start "" python main.py %*
+    start "" python splash_launcher.py %*
     exit
 )
 
@@ -65,22 +66,22 @@ exit /b 1
 :run_console
 echo [*] Launching PixKura in Console / Debug mode...
 if exist ".venv\Scripts\python.exe" (
-    ".venv\Scripts\python.exe" main.py %*
+    ".venv\Scripts\python.exe" splash_launcher.py %*
     pause
     exit
 )
 if exist "venv\Scripts\python.exe" (
-    "venv\Scripts\python.exe" main.py %*
+    "venv\Scripts\python.exe" splash_launcher.py %*
     pause
     exit
 )
 where python >nul 2>nul
 if %errorlevel% equ 0 (
-    python main.py %*
+    python splash_launcher.py %*
     pause
     exit
 )
-py main.py %*
+py splash_launcher.py %*
 pause
 exit
 

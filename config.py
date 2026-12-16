@@ -408,6 +408,10 @@ HF_TAGS_URL = AVAILABLE_AI_MODELS[DEFAULT_MODEL_KEY]["tags_url"]
 
 class AppConfig:
     APP_NAME = "PixKura"
+    APP_TITLE_JP = "PixKura (蔵)"
     AUTHOR = "Kurito"
     VERSION = "2.6.0"
     MILESTONE = "V.34"
+    DISPLAY_VERSION = f"v{VERSION} ({MILESTONE})"
+    WINDOW_TITLE = f"{APP_NAME} {DISPLAY_VERSION} - by {AUTHOR}"
+    APP_USER_MODEL_ID = f"krit.pixivmanager.app.{MILESTONE.lower().replace('.', '')}"

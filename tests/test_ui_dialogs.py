@@ -1101,6 +1101,87 @@ class TestUIDialogs(unittest.TestCase):
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
 
+    def test_v34_visible_folder_cover_priority_closed_db_retry_and_delegate_safety(self):
+        """Verify visible missing covers dispatch immediately on fg_pool, closed-DB retry works silently, and delegate handles QImage safely."""
+        import tempfile
+        import shutil
+        import sqlite3
+        from PIL import Image
+        from PyQt6.QtGui import QImage, QPainter
+        from PyQt6.QtCore import QRect
+        from PyQt6.QtWidgets import QStyleOptionViewItem
+        from database import DatabaseSetup
+        from components import ThumbnailItemDelegate
+        from models import ThumbnailListModel
+        from workers import ThumbnailGeneratorWorker, close_all_thread_local_conns
+
+        temp_dir = tempfile.mkdtemp(prefix="pixkura_cover_fix_")
+        try:
+            # 1. Delegate must safely paint QImage / QPixmap / QIcon without AttributeError
+            delegate = ThumbnailItemDelegate(thumb_size=160)
+            qim = QImage(100, 100, QImage.Format.Format_RGB32)
+            qim.fill(0x4488CC)
+            mdl = ThumbnailListModel([{"id": "1", "name": "test.png", "type": "FILE", "icon": qim}])
+            canvas = QImage(200, 240, QImage.Format.Format_ARGB32)
+            painter = QPainter(canvas)
+            opt = QStyleOptionViewItem()
+            opt.rect = QRect(0, 0, 180, 220)
+            delegate.paint(painter, opt, mdl.index(0, 0))
+            painter.end()
+
+            # 2. ThumbnailGeneratorWorker recovers cleanly if its pooled conn was closed mid-composite
+            db_path = os.path.join(temp_dir, "cover_retry.db")
+            DatabaseSetup(db_path)
+            art_dir = os.path.join(temp_dir, "2284086")
+            os.makedirs(art_dir, exist_ok=True)
+            Image.new("RGB", (200, 200), (120, 180, 240)).save(os.path.join(art_dir, "12345_p0.png"))
+
+            w = ThumbnailGeneratorWorker("2284086", art_dir, db_path, gen_id=1, force_update=True)
+            orig_composite = w.composite
+            def composite_and_close_db(path, files):
+                res = orig_composite(path, files)
+                # Simulate Optimize Database closing all pooled SQLite connections mid-composite
+                close_all_thread_local_conns(shutting_down=False)
+                return res
+
+            emitted = []
+            w.signals.folder_updated.connect(lambda *args: emitted.append(args))
+            with patch.object(w, "composite", side_effect=composite_and_close_db):
+                w.run()
+
+            self.assertEqual(len(emitted), 1)
+            self.assertIsNotNone(emitted[0][3])  # blob generated & emitted
+            conn = sqlite3.connect(db_path)
+            row = conn.execute("SELECT length(image_data), file_count FROM thumbnails WHERE artist_id='2284086'").fetchone()
+            conn.close()
+            self.assertIsNotNone(row)
+            self.assertGreater(row[0], 500)
+            self.assertEqual(row[1], 1)
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def test_v34_splash_launcher_and_run_bat_wiring(self):
+        """Verify PixKuraSplash renders logo, uses AppConfig single-source-of-truth version, and run.bat launches splash_launcher.py."""
+        from config import AppConfig
+        from splash_launcher import PixKuraSplash
+        splash = PixKuraSplash()
+        try:
+            self.assertIsNotNone(splash.lbl_logo.pixmap())
+            self.assertFalse(splash.lbl_logo.pixmap().isNull())
+            self.assertEqual(splash.lbl_title.text(), AppConfig.APP_TITLE_JP)
+            self.assertIn(AppConfig.DISPLAY_VERSION, splash.lbl_subtitle.text())
+            splash.set_progress(80, "กำลังสร้างหน้าต่างหลัก...")
+            self.assertEqual(splash.progress.value(), 80)
+            self.assertIn("หน้าต่างหลัก", splash.lbl_status.text())
+            splash.fade_out_and_close(0)
+        finally:
+            splash.close()
+
+        bat_path = os.path.join(WORKSPACE_DIR, "run.bat")
+        with open(bat_path, "r", encoding="utf-8") as f:
+            bat_txt = f.read()
+        self.assertIn("splash_launcher.py", bat_txt)
+
 if __name__ == "__main__":
     unittest.main()
 

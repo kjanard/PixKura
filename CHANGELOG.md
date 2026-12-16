@@ -32,11 +32,19 @@ All notable changes to the PixKura project will be documented in this file.
 * **📂 One-Click Library Path Relocation (`database.py`, `components.py`, `main.py`)**:
   * Added `relocate_library_paths(db_file, old_prefix, new_prefix)` (atomic SQLite transaction across `file_index`, `file_tags`, and `file_thumbnails` handling both `/` and `\` separators with strict boundary checks) and `RelocateLibraryDialog` inside `🧰 Tools ▾`.
 
+* **⚡ Fast Logo Splash Launcher & Single-Source Version (`splash_launcher.py`, `run.bat`, `config.py`, `main.py`, `danbooru_api.py`)**:
+  * Added `splash_launcher.py` displaying a frameless rounded **PixKura (蔵)** logo splash card (~0.4s startup) before importing heavy libraries, automatically fading out once the main window is rendered (`run.bat` launches via `splash_launcher.py`, with `--no-splash` opt-out).
+  * Unified all version strings and Windows `AppUserModelID` into `AppConfig` (`config.py`) as a single source of truth (`DISPLAY_VERSION`, `WINDOW_TITLE`, `APP_USER_MODEL_ID`).
+
 ### Fixed & Verified
+* **Instant Visible-First Folder Cover Generation & SQLite Upsert Race Fix (`main.py`, `workers.py`, `components.py`)**:
+  * Fixed race condition where `FolderCacheScanner`'s final batch `INSERT OR REPLACE` could overwrite freshly generated covers back to `NULL` — replaced with `ON CONFLICT(artist_id) DO UPDATE` preserving valid covers when `file_count` and `folder_mtime` match, and stopped re-queuing covers on timestamp-only `mtime` touches.
+  * Added high-priority visible-first cover generation (`_queue_priority_missing_cover` on `fg_pool`) in `load_visible_folder_icons()` with live Quick Inspector preview refresh, and unblocked `bg_pool` when `fg_pool` is busy.
+  * Hardened `ThumbnailGeneratorWorker` to retry cleanly if a pooled SQLite connection was closed mid-composite (eliminating `Cannot operate on a closed database.` spam in `error.log`), and made `ThumbnailItemDelegate.paint()` defensive for `QIcon` / `QPixmap` / `QImage`.
 * **Zero-Warning Full-Project Audit (`workers.py`, `query_parser.py`, `requirements.txt`)**:
   * Replaced deprecated Pillow `Image.getdata()` with `get_flattened_data()` fallback in `ThumbnailGeneratorWorker` (zero Pillow 14 deprecation warnings).
   * Suppressed noisy `"Cannot operate on a closed database"` / `"interrupted"` errors in `query_parser.py` (`resolve_matching_paths`) and `StreamScanner` during shutdown and DB `VACUUM`.
-  * Updated all 11 SFW documentation screenshots in `docs/screenshots/` and expanded the automated unit test suite from `67` to **74 passing unit tests (`100% OK`)**.
+  * Updated all 11 SFW documentation screenshots in `docs/screenshots/` and expanded the automated unit test suite from `67` to **76 passing unit tests (`100% OK`)**.
 
 ---
 

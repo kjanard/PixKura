@@ -228,6 +228,7 @@ PixKura is designed specifically to solve the performance bottlenecks of managin
 ```
 pixkura/
 ├── main.py                 # Application entry point, main window layout, and UI event orchestration
+├── splash_launcher.py      # Ultra-fast frameless PixKura logo splash launcher (~0.4s startup, auto-fades when ready)
 ├── query_parser.py         # Advanced Danbooru boolean parser, artist/favorite resolvers, and hybrid SFW/NSFW engine
 ├── dashboard_dialog.py     # 4-Tab Visual Dashboard (Characters/Series, Top Artists, Tag Cloud, Storage & Health, Multi-Tag Query Builder)
 ├── lightbox_viewer.py      # Modern Lightbox Viewer with 5%-1600% cursor-pinned zoom, Fit/Fill/1:1, Minimap, Filmstrip media badges & Tag Chips
@@ -252,7 +253,7 @@ pixkura/
 │   └── test_ui_dialogs.py  # Unit tests for Dashboard, Lightbox, MP4 Ugoira, RGBA OpenCV, dHash, Dataset Export, and Dialogs
 ├── CHANGELOG.md            # Comprehensive history of all version releases, features, and bug fixes
 ├── future_plan.md          # Technical roadmap for SoC NPU acceleration, Hailo-10H M.2 coprocessors, and hybrid computing
-├── run.bat                 # One-click Windows bootstrapper script with venv detection (--console & --test support)
+├── run.bat                 # One-click Windows bootstrapper launching splash_launcher.py with venv detection (--console, --no-splash, --test)
 ├── requirements.txt        # Python package dependencies with cross-platform fallbacks
 ├── LICENSE                 # Non-Commercial & Share-Alike software license
 └── .gitignore              # GitHub exclusion rules (protects database, models, cookies, and temp media)

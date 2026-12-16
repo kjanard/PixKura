@@ -908,7 +908,7 @@ class DanbooruClient:
 
     def _update_session_auth_and_headers(self):
         """Configure User-Agent and Basic Auth according to Danbooru specifications."""
-        version = getattr(AppConfig, "VERSION", "2.4.0")
+        version = AppConfig.VERSION
         if self.username:
             user_agent = f"PixKura/{version} (DanbuDL-Engine; user: {self.username}; +https://danbooru.donmai.us/)"
         else:

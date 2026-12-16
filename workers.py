@@ -533,12 +533,30 @@ class FolderCacheScanner(QRunnable):
                         except Exception as e:
                             logging.error(f"Error updating file_index for {dir_path}: {e}")
 
-                        # ส่งสัญญาณแจ้ง UI ให้อัปเดตจำนวนไฟล์และคิวเจนปกทันที
-                        _safe_emit(self.signals.folder_updated, self.gen_id, folder_name, dname, None, actual_fcount, actual_mtime, actual_ctime)
+                        # ส่งสัญญาณแจ้ง UI ให้อัปเดตจำนวนไฟล์และคิวเจนปกทันที (ส่ง new_blob เพื่อไม่ให้โฟลเดอร์ที่มีปกอยู่แล้วถูกส่งเข้าคิวเจนซ้ำ)
+                        _safe_emit(self.signals.folder_updated, self.gen_id, folder_name, dname, new_blob, actual_fcount, actual_mtime, actual_ctime)
 
-                # Batch save to DB
+                # Batch save to DB (use ON CONFLICT so a freshly generated cover from ThumbnailGeneratorWorker is NEVER overwritten back to NULL!)
                 if len(thumbnails_updates) >= 500:
-                    cursor.executemany("INSERT OR REPLACE INTO thumbnails (artist_id, image_data, folder_mtime, file_count, folder_ctime) VALUES (?, ?, ?, ?, ?)", thumbnails_updates)
+                    cursor.executemany(
+                        """
+                        INSERT INTO thumbnails (artist_id, image_data, folder_mtime, file_count, folder_ctime)
+                        VALUES (?, ?, ?, ?, ?)
+                        ON CONFLICT(artist_id) DO UPDATE SET
+                            image_data = CASE
+                                WHEN excluded.image_data IS NOT NULL THEN excluded.image_data
+                                WHEN thumbnails.image_data IS NOT NULL
+                                     AND thumbnails.file_count = excluded.file_count
+                                     AND abs(COALESCE(thumbnails.folder_mtime, 0) - COALESCE(excluded.folder_mtime, 0)) <= 1.0
+                                     THEN thumbnails.image_data
+                                ELSE NULL
+                            END,
+                            folder_mtime = excluded.folder_mtime,
+                            file_count = excluded.file_count,
+                            folder_ctime = excluded.folder_ctime
+                        """,
+                        thumbnails_updates
+                    )
                     conn.commit()
                     thumbnails_updates = []
 
@@ -551,7 +569,25 @@ class FolderCacheScanner(QRunnable):
                 _safe_emit(self.signals.scan_batch, self.gen_id, new_folders_batch)
 
             if thumbnails_updates:
-                cursor.executemany("INSERT OR REPLACE INTO thumbnails (artist_id, image_data, folder_mtime, file_count, folder_ctime) VALUES (?, ?, ?, ?, ?)", thumbnails_updates)
+                cursor.executemany(
+                    """
+                    INSERT INTO thumbnails (artist_id, image_data, folder_mtime, file_count, folder_ctime)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(artist_id) DO UPDATE SET
+                        image_data = CASE
+                            WHEN excluded.image_data IS NOT NULL THEN excluded.image_data
+                            WHEN thumbnails.image_data IS NOT NULL
+                                 AND thumbnails.file_count = excluded.file_count
+                                 AND abs(COALESCE(thumbnails.folder_mtime, 0) - COALESCE(excluded.folder_mtime, 0)) <= 1.0
+                                 THEN thumbnails.image_data
+                            ELSE NULL
+                        END,
+                        folder_mtime = excluded.folder_mtime,
+                        file_count = excluded.file_count,
+                        folder_ctime = excluded.folder_ctime
+                    """,
+                    thumbnails_updates
+                )
             if file_index_inserts:
                 cursor.executemany("INSERT OR REPLACE INTO file_index (path, filename, parent_folder, mtime, size, ctime) VALUES (?, ?, ?, ?, ?, ?)", file_index_inserts)
             conn.commit()
@@ -677,10 +713,31 @@ class ThumbnailGeneratorWorker(QRunnable):
                     pil = self.composite(self.folder_path, files)
                     if pil:
                         bio = io.BytesIO(); pil.save(bio, 'JPEG', quality=85); blob = bio.getvalue()
+                        if _shutting_down:
+                            return
                         try:
-                            cursor.execute('INSERT OR REPLACE INTO thumbnails (artist_id, image_data, folder_mtime, file_count, folder_ctime) VALUES(?,?,?,?,?)',(self.artist_id,blob,current_mtime,file_count,current_ctime))
+                            cursor.execute(
+                                'INSERT OR REPLACE INTO thumbnails (artist_id, image_data, folder_mtime, file_count, folder_ctime) VALUES(?,?,?,?,?)',
+                                (self.artist_id, blob, current_mtime, file_count, current_ctime)
+                            )
                             conn.commit()
-                        except Exception as e: logging.error(f"Error: {e}")
+                        except Exception as e:
+                            err_low = str(e).lower()
+                            if not _shutting_down and "closed database" in err_low:
+                                # Re-acquire a fresh connection once if Optimize DB closed the old pooled conn mid-composite
+                                try:
+                                    conn = get_thread_local_conn(self.db_file)
+                                    cursor = conn.cursor()
+                                    cursor.execute(
+                                        'INSERT OR REPLACE INTO thumbnails (artist_id, image_data, folder_mtime, file_count, folder_ctime) VALUES(?,?,?,?,?)',
+                                        (self.artist_id, blob, current_mtime, file_count, current_ctime)
+                                    )
+                                    conn.commit()
+                                except Exception as e2:
+                                    if not _shutting_down and "closed database" not in str(e2).lower() and "interrupted" not in str(e2).lower():
+                                        logging.error(f"Error saving thumbnail for {self.artist_id}: {e2}")
+                            elif not _shutting_down and "closed database" not in err_low and "interrupted" not in err_low:
+                                logging.error(f"Error saving thumbnail for {self.artist_id}: {e}")
 
             finally:
                 pass

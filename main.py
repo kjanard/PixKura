@@ -85,7 +85,7 @@ from models import ThumbnailListModel
 class PixivManagerApp(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle(f"{AppConfig.APP_NAME} ({AppConfig.MILESTONE}) - by {AppConfig.AUTHOR}")
+        self.setWindowTitle(AppConfig.WINDOW_TITLE)
         self.resize(1120, 800)
         
         icon_path = os.path.join(os.path.dirname(__file__), "icon.ico")
@@ -103,6 +103,7 @@ class PixivManagerApp(QMainWindow):
         
         self.current_folder = ""; self.config = {}
         self.folder_queue = []; self.file_queue = []
+        self._priority_cover_inflight = set()
         self.scan_worker = None; self.total_tasks = 0; self.finished_tasks = 0
         self.folder_item_map = {}; self.last_filter_mode = 'ALL'
         self.force_thumbnail_update = False
@@ -895,6 +896,7 @@ class PixivManagerApp(QMainWindow):
             
         self.folder_queue = []
         self.file_queue = []
+        self._priority_cover_inflight.clear()
 
     def refresh_view(self):
         if not self.current_folder: return
@@ -1014,10 +1016,16 @@ class PixivManagerApp(QMainWindow):
     @pyqtSlot(int, str, str, object, int, float, float)
     def handle_folder_updated(self, gen_id, aid, name, blob_data, fcount, mtime=0.0, ctime=0.0):
         if gen_id != self.scan_gen_id: return
+        self._priority_cover_inflight.discard(aid)
         if aid in self.folder_item_map:
             item_dict = self.folder_item_map[aid]
             if blob_data is not None and isinstance(blob_data, (bytes, bytearray)):
                 item_dict['grid_blob'] = blob_data
+                if aid in self.folder_queue:
+                    try:
+                        self.folder_queue.remove(aid)
+                    except ValueError:
+                        pass
                 if aid in self.folder_icon_lru or item_dict.get('icon_loaded'):
                     qimg = QImage.fromData(blob_data)
                     if not qimg.isNull():
@@ -1027,6 +1035,15 @@ class PixivManagerApp(QMainWindow):
                         item_dict['icon'] = QIcon(QPixmap.fromImage(qimg))
                         item_dict['icon_loaded'] = True
                         self.folder_icon_lru[aid] = True
+                        # Refresh Quick Inspector preview live if user is currently inspecting this folder
+                        if (
+                            hasattr(self, 'inspector_panel')
+                            and self.inspector_panel.isVisible()
+                            and self.inspector_panel.current_mode == "folder"
+                            and self.inspector_panel.current_path
+                            and os.path.basename(self.inspector_panel.current_path) == str(aid)
+                        ):
+                            self.inspector_panel._set_preview_pixmap(item_dict['icon'].pixmap(240, 240))
                 else:
                     item_dict['icon_loaded'] = False
             item_dict['name'] = name
@@ -1039,10 +1056,12 @@ class PixivManagerApp(QMainWindow):
                 idx = self.folders_model.index(row, 0)
                 self.folders_model.dataChanged.emit(idx, idx, [Qt.ItemDataRole.DecorationRole, Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.UserRole + 2, Qt.ItemDataRole.UserRole + 3, Qt.ItemDataRole.UserRole + 4])
 
-            if blob_data is None and aid not in self.folder_queue:
+            if blob_data is None and aid not in self.folder_queue and aid not in self._priority_cover_inflight:
                 self.folder_queue.append(aid)
                 if not self.scan_timer.isActive() and self.rb_folders.isChecked():
                     self.scan_timer.start()
+                if self.rb_folders.isChecked():
+                    self.folder_scroll_timer.start(25)
 
     @pyqtSlot(int, int)
     def handle_new_folder_found(self, gen_id, count):
@@ -1210,7 +1229,8 @@ class PixivManagerApp(QMainWindow):
             self.force_thumbnail_update = False
             self.quick_randomize_covers = False
             return
-        if self.bg_pool.activeThreadCount() >= self.bg_pool.maxThreadCount() or self.fg_pool.activeThreadCount() >= self.fg_pool.maxThreadCount(): return
+        if self.bg_pool.activeThreadCount() >= self.bg_pool.maxThreadCount():
+            return
         batch = queue[:20]
         if self.rb_folders.isChecked(): self.folder_queue = self.folder_queue[20:]
         else: self.file_queue = self.file_queue[20:]
@@ -1218,8 +1238,19 @@ class PixivManagerApp(QMainWindow):
         is_folder_task = isinstance(batch[0], str) 
         if is_folder_task:
             for aid in batch:
+                if aid in self._priority_cover_inflight:
+                    continue
+                item_dict = self.folder_item_map.get(aid)
+                if (
+                    item_dict is not None
+                    and item_dict.get('grid_blob') is not None
+                    and not self.force_thumbnail_update
+                    and not self.quick_randomize_covers
+                ):
+                    continue
                 w = ThumbnailGeneratorWorker(aid, os.path.join(self.current_folder, aid), DB_FILE, self.scan_gen_id, force_update=self.force_thumbnail_update, quick_randomize=self.quick_randomize_covers)
-                w.signals.folder_updated.connect(self.handle_folder_updated); self.bg_pool.start(w)
+                w.signals.folder_updated.connect(self.handle_folder_updated)
+                self.bg_pool.start(w, priority=0)
 
     def handle_main_click(self, index):
         if not index.isValid(): return
@@ -2012,7 +2043,26 @@ class PixivManagerApp(QMainWindow):
             aid, folder_path, DB_FILE, self.scan_gen_id, force_update=True
         )
         w.signals.folder_updated.connect(self.handle_folder_updated)
-        self.bg_pool.start(w)
+        self.bg_pool.start(w, priority=1)
+
+    def _queue_priority_missing_cover(self, aid: str):
+        """Immediately generates a missing cover for a folder currently visible in the viewport on fg_pool."""
+        if not self.current_folder or aid in self._priority_cover_inflight:
+            return
+        folder_path = os.path.join(self.current_folder, str(aid))
+        if not os.path.isdir(folder_path):
+            return
+        self._priority_cover_inflight.add(aid)
+        if aid in self.folder_queue:
+            try:
+                self.folder_queue.remove(aid)
+            except ValueError:
+                pass
+        w = ThumbnailGeneratorWorker(
+            aid, folder_path, DB_FILE, self.scan_gen_id, force_update=False
+        )
+        w.signals.folder_updated.connect(self.handle_folder_updated)
+        self.fg_pool.start(w, priority=2)
 
     # === Smooth Buffer & LRU Cache (Folder View) ===
     def load_visible_folder_icons(self):
@@ -2079,8 +2129,18 @@ class PixivManagerApp(QMainWindow):
                     item_dict['icon_loaded'] = True
                     changed_rows.append(r)
 
-                # Seamlessly auto-upgrade visible legacy 1-3 image covers (with empty dark quadrants) in background
+                # Priority visible-first generation: if a visible folder has no cover yet, generate it immediately on fg_pool
                 if (
+                    min_row <= r < upgrade_end
+                    and self.current_folder
+                    and item_dict.get('grid_blob') is None
+                    and int(item_dict.get('count') or 0) > 0
+                    and aid not in self._priority_cover_inflight
+                ):
+                    self._queue_priority_missing_cover(aid)
+
+                # Seamlessly auto-upgrade visible legacy 1-3 image covers (with empty dark quadrants) in background
+                elif (
                     min_row <= r < upgrade_end
                     and self.current_folder
                     and not item_dict.get('adaptive_upgraded', False)
@@ -2304,8 +2364,7 @@ class PixivManagerApp(QMainWindow):
 if __name__ == "__main__":
     try:
         import ctypes
-        myappid = 'krit.pixivmanager.app.v32'
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(myappid)
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(AppConfig.APP_USER_MODEL_ID)
     except Exception:
         pass
 
