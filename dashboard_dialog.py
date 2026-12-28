@@ -4,13 +4,26 @@ from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QProgressBar,
     QTabWidget, QWidget, QScrollArea, QFrame, QGridLayout, QLineEdit, QApplication
 )
-from PyQt6.QtCore import Qt, pyqtSignal, QThread, QRectF, QTimer
+from PyQt6.QtCore import Qt, pyqtSignal, pyqtSlot, QThread, QRectF, QTimer
 from PyQt6.QtGui import QColor, QPainter, QPainterPath, QBrush
 
 from config import DB_FILE
 from database import get_dashboard_analytics
 from utils import format_size
 from components import MinimizableDialog, DuplicateFinderDialog, DatasetExporterDialog, FlowLayout, LoadingOverlay
+
+
+_DETACHED_DASH_THREADS = set()
+
+
+def _quote_query_token(tok: str) -> str:
+    """Quotes a search query token if it contains whitespace or quotes so shlex.split preserves it intact."""
+    t = str(tok or "").strip()
+    if not t:
+        return t
+    if any(ch in t for ch in (" ", "\t", "'", '"')):
+        return '"' + t.replace('"', '\\"') + '"'
+    return t
 
 
 class AnalyticsWorker(QThread):
@@ -20,10 +33,25 @@ class AnalyticsWorker(QThread):
         super().__init__()
         self.db_file = db_file
         self.force_refresh = force_refresh
+        self._conn = None
+        self._cancelled = False
+
+    def _set_conn(self, conn):
+        self._conn = conn
+
+    def cancel(self):
+        self._cancelled = True
+        conn = self._conn
+        if conn is not None:
+            try:
+                conn.interrupt()
+            except Exception:
+                pass
 
     def run(self):
-        data = get_dashboard_analytics(self.db_file, force_refresh=self.force_refresh)
-        self.finished.emit(data)
+        data = get_dashboard_analytics(self.db_file, force_refresh=self.force_refresh, conn_callback=self._set_conn)
+        if not self._cancelled:
+            self.finished.emit(data)
 
 
 class SafetyRatioBar(QWidget):
@@ -371,6 +399,11 @@ class DashboardDialog(MinimizableDialog):
         self._load_elapsed_timer.setInterval(500)
         self._load_elapsed_timer.timeout.connect(self._update_loading_elapsed)
 
+        # Disable autoDefault on all buttons so pressing Enter in dashboard search boxes never opens DuplicateFinderDialog
+        for _b in self.findChildren(QPushButton):
+            _b.setAutoDefault(False)
+            _b.setDefault(False)
+
         # Trigger initial data load (uses instant RAM cache if already computed!)
         self.load_data(force_refresh=False)
 
@@ -590,6 +623,7 @@ class DashboardDialog(MinimizableDialog):
         self.worker.finished.connect(self.on_data_loaded)
         self.worker.start()
 
+    @pyqtSlot(dict)
     def on_data_loaded(self, data):
         self._load_elapsed_timer.stop()
         if hasattr(self, 'loading_overlay'):
@@ -656,6 +690,8 @@ class DashboardDialog(MinimizableDialog):
         row_l.addWidget(lbl_r)
 
         btn = QPushButton(f"{label_text}  ({count:,})")
+        btn.setAutoDefault(False)
+        btn.setDefault(False)
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
         btn.setStyleSheet(
             f"QPushButton {{ background-color: {bg_hex}; color: {text_hex}; border: 1px solid {accent_hex}; "
@@ -732,7 +768,8 @@ class DashboardDialog(MinimizableDialog):
 
         for idx, (rank, aid, name, cnt) in enumerate(filtered):
             label = f"{name} ({aid})" if str(name) != str(aid) else str(aid)
-            row_w = self._make_rank_row(rank, label, f"artist:{aid}", cnt, max_a, "#06b6d4", "#17252e", "#a5f3fc")
+            artist_q = f"artist:{_quote_query_token(aid)}" if (" " in str(aid) or "'" in str(aid)) else f"artist:{aid}"
+            row_w = self._make_rank_row(rank, label, artist_q, cnt, max_a, "#06b6d4", "#17252e", "#a5f3fc")
             self.layout_artists.addWidget(row_w, idx // 2, idx % 2)
 
         if not filtered:
@@ -752,6 +789,8 @@ class DashboardDialog(MinimizableDialog):
 
         for idx, t_name, cnt in filtered:
             btn = QPushButton(f"{t_name.replace('_', ' ')} ({cnt:,})", self.widget_cloud)
+            btn.setAutoDefault(False)
+            btn.setDefault(False)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             if self._tag_cloud_mode == "CUSTOM":
                 css = (
@@ -903,6 +942,8 @@ class DashboardDialog(MinimizableDialog):
 
         for tok in self._builder_tokens:
             btn = QPushButton(f"{tok}  ×", self.builder_chips_widget)
+            btn.setAutoDefault(False)
+            btn.setDefault(False)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setStyleSheet(
                 "QPushButton { background-color: #1e293b; border: 1px solid #3b82f6; border-radius: 11px; "
@@ -920,13 +961,27 @@ class DashboardDialog(MinimizableDialog):
     def run_query_builder(self):
         if not self._builder_tokens:
             return
-        combined = " ".join(self._builder_tokens)
+        combined = " ".join(_quote_query_token(tok) for tok in self._builder_tokens)
         self.apply_query_and_close(combined)
 
     def open_duplicate_finder(self):
         root = getattr(self.parent(), 'current_folder', None) if self.parent() else None
         dlg = DuplicateFinderDialog(self, root_path=root, db_file=self.db_file)
         dlg.exec()
+        deleted = getattr(dlg, 'deleted_paths', None)
+        if deleted:
+            parent_app = self.parent()
+            if parent_app is not None and hasattr(parent_app, 'files_model'):
+                parent_app.files_model.remove_ids(deleted)
+                parent_app.detail_model.remove_ids(deleted)
+                for p in deleted:
+                    parent_app.file_item_map.pop(p, None)
+                    parent_app.detail_item_map.pop(p, None)
+                    parent_app.file_icon_lru.pop(p, None)
+                    parent_app.detail_icon_lru.pop(p, None)
+                if hasattr(parent_app, 'sync_after_download'):
+                    parent_app.sync_after_download(getattr(dlg, 'affected_artists', None), root)
+            self.load_data(force_refresh=True)
 
     def open_dataset_exporter(self):
         dlg = DatasetExporterDialog(self, db_file=self.db_file)
@@ -940,22 +995,42 @@ class DashboardDialog(MinimizableDialog):
                 widget.setParent(None)
                 widget.deleteLater()
 
+    def _cleanup(self):
+        if hasattr(self, '_load_elapsed_timer'):
+            self._load_elapsed_timer.stop()
+        if hasattr(self, 'loading_overlay'):
+            self.loading_overlay.stop()
+        w = getattr(self, 'worker', None)
+        if w is not None:
+            try:
+                w.finished.disconnect(self.on_data_loaded)
+            except Exception:
+                pass
+            if w.isRunning():
+                w.cancel()
+                if not w.wait(500):
+                    try:
+                        w.setParent(None)
+                    except Exception:
+                        pass
+                    _DETACHED_DASH_THREADS.add(w)
+                    w.finished.connect(lambda t=w: (_DETACHED_DASH_THREADS.discard(t), t.deleteLater()))
+            self.worker = None
+
     def apply_query_and_close(self, query):
         self.query_selected.emit(query)
         if self.on_apply_query:
             self.on_apply_query(query)
         self.accept()
 
+    def accept(self):
+        self._cleanup()
+        super().accept()
+
+    def reject(self):
+        self._cleanup()
+        super().reject()
+
     def closeEvent(self, event):
-        if hasattr(self, '_load_elapsed_timer'):
-            self._load_elapsed_timer.stop()
-        if hasattr(self, 'loading_overlay'):
-            self.loading_overlay.stop()
-        if self.worker is not None and self.worker.isRunning():
-            try:
-                self.worker.finished.disconnect(self.on_data_loaded)
-            except Exception:
-                pass
-            self.worker.quit()
-            self.worker.wait(500)
+        self._cleanup()
         super().closeEvent(event)

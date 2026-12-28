@@ -175,9 +175,14 @@ class WD14Tagger:
             ensemble_keys = meta.get("ensemble_keys", [])
             return len(ensemble_keys) > 0 and all(cls.is_model_installed(k) for k in ensemble_keys)
 
+        fp16_ok = (
+            bool(meta.get("allow_fp16", True))
+            and os.path.exists(paths["model_fp16"])
+            and os.path.getsize(paths["model_fp16"]) > 1024 * 1024
+        )
         model_installed = (
-            (os.path.exists(paths["model_fp32"]) and os.path.getsize(paths["model_fp32"]) > 1024 * 1024) or
-            (os.path.exists(paths["model_fp16"]) and os.path.getsize(paths["model_fp16"]) > 1024 * 1024)
+            (os.path.exists(paths["model_fp32"]) and os.path.getsize(paths["model_fp32"]) > 1024 * 1024)
+            or fp16_ok
         )
         tags_installed = os.path.exists(paths["tags_csv"]) and os.path.getsize(paths["tags_csv"]) > 1024
         return model_installed and tags_installed
@@ -211,19 +216,22 @@ class WD14Tagger:
                 return None
             del model.graph.output[:]
             model.graph.output.extend(kept)
-            onnx.save(model, dst_path)
+            tmp_path = dst_path + ".tmp"
+            onnx.save(model, tmp_path)
 
             so = ort.SessionOptions()
             so.log_severity_level = 3
-            sess_test = ort.InferenceSession(dst_path, sess_options=so, providers=['CPUExecutionProvider'])
+            sess_test = ort.InferenceSession(tmp_path, sess_options=so, providers=['CPUExecutionProvider'])
             del sess_test
+            os.replace(tmp_path, dst_path)
             logging.info(f"Saved and verified pruned FP32 DirectML model: {dst_path}")
             return dst_path
         except Exception as e:
             logging.warning(f"Failed to create pruned FP32 model {dst_path}: {e}")
-            if os.path.exists(dst_path):
-                try: os.remove(dst_path)
-                except Exception: pass
+            for p_clean in (dst_path + ".tmp",):
+                if os.path.exists(p_clean):
+                    try: os.remove(p_clean)
+                    except Exception: pass
             return None
 
     @staticmethod
@@ -238,22 +246,18 @@ class WD14Tagger:
         try:
             model = onnx.load(src_path)
             try:
-                # Ensure dynamic batch size is set on input & outputs if currently fixed
-                patched = False
+                # Ensure dynamic batch size is set in-memory on the FP16 graph without mutating src_path
+                # (mutating model.onnx in-place alters file size and breaks check_for_updates Content-Length checks)
                 inp = model.graph.input[0]
                 if len(inp.type.tensor_type.shape.dim) > 0 and not inp.type.tensor_type.shape.dim[0].dim_param:
                     inp.type.tensor_type.shape.dim[0].dim_value = 0
                     inp.type.tensor_type.shape.dim[0].dim_param = 'batch_size'
-                    patched = True
                 for out in model.graph.output:
                     if len(out.type.tensor_type.shape.dim) > 0 and not out.type.tensor_type.shape.dim[0].dim_param:
                         out.type.tensor_type.shape.dim[0].dim_value = 0
                         out.type.tensor_type.shape.dim[0].dim_param = 'batch_size'
-                        patched = True
-                if patched:
-                    onnx.save(model, src_path)
             except Exception as e:
-                logging.debug(f"Dynamic batch patch on source: {e}")
+                logging.debug(f"Dynamic batch patch on FP16 graph: {e}")
 
             # Prune unused outputs on the FP16 copy when requested (fixes PixAI DirectML EP error)
             if prune_outputs and preferred_output_name:
@@ -272,25 +276,27 @@ class WD14Tagger:
                             keep_io_types=keep_io,
                             op_block_list=block_list
                         )
-                    onnx.save(model_fp16, dst_path)
+                    tmp_path = dst_path + ".tmp"
+                    onnx.save(model_fp16, tmp_path)
 
                     # Verify the converted model can actually be loaded by ONNXRuntime
                     so = ort.SessionOptions()
                     so.log_severity_level = 3
-                    sess_test = ort.InferenceSession(dst_path, sess_options=so, providers=['CPUExecutionProvider'])
+                    sess_test = ort.InferenceSession(tmp_path, sess_options=so, providers=['CPUExecutionProvider'])
                     del sess_test
+                    os.replace(tmp_path, dst_path)
                     logging.info(f"Saved and verified FP16 model successfully (keep_io_types={keep_io}): {dst_path}")
                     return dst_path
                 except Exception as inner_e:
                     logging.debug(f"FP16 attempt (keep_io_types={keep_io}) failed: {inner_e}")
-                    if os.path.exists(dst_path):
-                        try: os.remove(dst_path)
+                    if os.path.exists(dst_path + ".tmp"):
+                        try: os.remove(dst_path + ".tmp")
                         except Exception: pass
             return None
         except Exception as e:
             logging.warning(f"FP16 conversion not compatible with this model architecture ({e}). Keeping FP32 model.")
-            if os.path.exists(dst_path):
-                try: os.remove(dst_path)
+            if os.path.exists(dst_path + ".tmp"):
+                try: os.remove(dst_path + ".tmp")
                 except Exception: pass
             return None
 
@@ -371,7 +377,8 @@ class WD14Tagger:
         for filename, url, dest_path in files:
             temp_path = dest_path + ".download"
 
-            if not force_redownload and os.path.exists(dest_path) and os.path.getsize(dest_path) > 1024 * 1024:
+            min_valid_size = 1024 if dest_path == paths["tags_csv"] else 1024 * 1024
+            if not force_redownload and os.path.exists(dest_path) and os.path.getsize(dest_path) > min_valid_size:
                 continue
 
             resp = requests.get(url, stream=True, timeout=30)
@@ -392,6 +399,13 @@ class WD14Tagger:
                             downloaded += len(chunk)
                             if progress_callback:
                                 progress_callback(downloaded, total_size, f"กำลังดาวน์โหลด {meta['short_name']} ({filename})...")
+            except Exception:
+                if os.path.exists(temp_path):
+                    try:
+                        os.remove(temp_path)
+                    except OSError:
+                        pass
+                raise
             finally:
                 try:
                     resp.close()
@@ -406,9 +420,7 @@ class WD14Tagger:
                         pass
                 raise IOError(f"ดาวน์โหลดไฟล์ {filename} ไม่สมบูรณ์ ({downloaded}/{total_size} bytes)")
 
-            if os.path.exists(dest_path):
-                os.remove(dest_path)
-            os.rename(temp_path, dest_path)
+            os.replace(temp_path, dest_path)
 
         # Post-download optimization: FP16 conversion (when safe) or pruned FP32 DirectML optimization
         try:
@@ -542,8 +554,9 @@ class WD14Tagger:
                     except Exception:
                         ips_list = []
 
+                data_idx = len(self.tags_data)
                 tag_item = {
-                    "index": idx,
+                    "index": data_idx,
                     "id": tag_id,
                     "name": name,
                     "category": category, # 0: General, 3: Copyright/Series, 4: Character, 5: Rating
@@ -553,13 +566,13 @@ class WD14Tagger:
                 self.tags_data.append(tag_item)
 
                 if category == 4:
-                    self.char_indices.append(idx)
+                    self.char_indices.append(data_idx)
                 elif category == 3:
-                    self.series_indices.append(idx)
+                    self.series_indices.append(data_idx)
                 elif category == 0:
-                    self.general_indices.append(idx)
+                    self.general_indices.append(data_idx)
                 elif category in (5, 9) or name in ('general', 'sensitive', 'questionable', 'explicit'):
-                    self.rating_indices.append(idx)
+                    self.rating_indices.append(data_idx)
 
         logging.info(
             f"Loaded {len(self.tags_data)} tags ({len(self.char_indices)} characters, "
@@ -676,7 +689,12 @@ class WD14Tagger:
             if os.path.exists(paths["model_dml"]):
                 target_fp32_path = paths["model_dml"]
 
-        # 3. Fallback / Standard FP32 model
+        # 3. Fallback / Standard FP32 model (respect custom model_path or FP16-only install)
+        if self.model_path and os.path.exists(self.model_path) and self.model_path not in (paths.get("model_fp32"), paths.get("model_fp16"), paths.get("model_dml")):
+            target_fp32_path = self.model_path
+        elif not os.path.exists(target_fp32_path) and self.allow_fp16 and paths.get("model_fp16") and os.path.exists(paths["model_fp16"]):
+            target_fp32_path = paths["model_fp16"]
+
         if not os.path.exists(target_fp32_path):
             raise FileNotFoundError(f"ไม่พบไฟล์โมเดล AI: {target_fp32_path}")
 
@@ -873,8 +891,11 @@ class WD14Tagger:
         if self.is_ensemble:
             if self.is_heterogeneous:
                 try:
-                    pil_img, _ = load_media_thumbnail(media_path)
-                    if pil_img is None or pil_img.size == (0, 0):
+                    pil_img, ftype = load_media_thumbnail(media_path)
+                    if pil_img is None or ftype == 'ERROR' or pil_img.size == (0, 0):
+                        if pil_img is not None:
+                            try: pil_img.close()
+                            except Exception: pass
                         return None
                     source_taggers = self.sub_taggers if self.sub_taggers else [
                         WD14Tagger(k, use_gpu=self.use_gpu, use_fp16=self.use_fp16) for k in self.ensemble_keys
@@ -905,8 +926,11 @@ class WD14Tagger:
             return first_sub.prepare_media_tensor(media_path)
 
         try:
-            pil_img, _ = load_media_thumbnail(media_path)
-            if pil_img is None or pil_img.size == (0, 0):
+            pil_img, ftype = load_media_thumbnail(media_path)
+            if pil_img is None or ftype == 'ERROR' or pil_img.size == (0, 0):
+                if pil_img is not None:
+                    try: pil_img.close()
+                    except Exception: pass
                 return None
 
             target_size = self.default_input_size
@@ -936,7 +960,10 @@ class WD14Tagger:
         - Infers fallback rating from explicit/sensitive general tags if model has no explicit rating class.
         """
         probs = probs.astype(np.float32)
-        if probs.size > 0 and (np.max(probs) > 1.0 or np.min(probs) < 0.0):
+        if probs.size == 0 or not np.any(np.isfinite(probs)):
+            return None
+        probs = np.nan_to_num(probs, nan=0.0, posinf=60.0, neginf=-60.0)
+        if np.max(probs) > 1.0 or np.min(probs) < 0.0:
             probs = 1.0 / (1.0 + np.exp(-np.clip(probs, -60.0, 60.0)))
 
         if threshold_mode == "recommended":
@@ -993,7 +1020,7 @@ class WD14Tagger:
         # Rating (Category 5)
         rating = "general"
         if self.rating_indices:
-            valid_rating_indices = [i for i in self.rating_indices if i < probs.size]
+            valid_rating_indices = [i for i in self.rating_indices if i < probs.size and np.isfinite(probs[i])]
             if valid_rating_indices:
                 best_rating_idx = max(valid_rating_indices, key=lambda i: probs[i])
                 rating = self.tags_data[best_rating_idx]["name"]
@@ -1061,7 +1088,7 @@ class WD14Tagger:
             for sub in self.sub_taggers:
                 t = input_data.astype(sub.input_dtype) if input_data.dtype != sub.input_dtype else input_data
                 outputs = sub.session.run([sub.output_name], {sub.input_name: t})
-                sub_probs = outputs[0][0].astype(np.float32)
+                sub_probs = np.nan_to_num(outputs[0][0].astype(np.float32), nan=0.0, posinf=60.0, neginf=-60.0)
                 if np.max(sub_probs) > 1.0 or np.min(sub_probs) < 0.0:
                     sub_probs = 1.0 / (1.0 + np.exp(-np.clip(sub_probs, -60.0, 60.0)))
                 all_probs.append(sub_probs)
@@ -1148,8 +1175,26 @@ class WD14Tagger:
             all_batch_probs = []
             for sub in self.sub_taggers:
                 t = batch_tensor.astype(sub.input_dtype) if batch_tensor.dtype != sub.input_dtype else batch_tensor
-                outputs = sub.session.run([sub.output_name], {sub.input_name: t})
-                sub_probs = outputs[0].astype(np.float32)
+                sub_probs = None
+                if len(t) > 1:
+                    try:
+                        outputs = sub.session.run([sub.output_name], {sub.input_name: t})
+                        sub_probs = outputs[0].astype(np.float32)
+                        if len(sub_probs) != len(t):
+                            sub_probs = None
+                    except Exception:
+                        sub_probs = None
+                else:
+                    outputs = sub.session.run([sub.output_name], {sub.input_name: t})
+                    sub_probs = outputs[0].astype(np.float32)
+                if sub_probs is None:
+                    probs_list = []
+                    for item in t:
+                        item_in = np.expand_dims(item, axis=0)
+                        out = sub.session.run([sub.output_name], {sub.input_name: item_in})
+                        probs_list.append(out[0][0])
+                    sub_probs = np.array(probs_list, dtype=np.float32)
+                sub_probs = np.nan_to_num(sub_probs, nan=0.0, posinf=60.0, neginf=-60.0)
                 if np.max(sub_probs) > 1.0 or np.min(sub_probs) < 0.0:
                     sub_probs = 1.0 / (1.0 + np.exp(-np.clip(sub_probs, -60.0, 60.0)))
                 all_batch_probs.append(sub_probs)

@@ -4,6 +4,25 @@ All notable changes to the PixKura project will be documented in this file.
 
 ---
 
+## [Unreleased - V.35 development] - 2026-12-28
+
+### Added
+* **Multi-Select, Copy to Folder & Dataset Exporter**: Select multiple files in All Files / Photos / Animate / Artist Detail views (`☑️ Select`, `Ctrl/Shift+Click`, `Ctrl+A`, `Esc`), then batch ⭐ Favorite, `📁 Copy to Folder` (non-destructive `shutil.copy2`) or `📦 Export Dataset (+ .txt)` with a 5-level rating filter (SFW / General / Sensitive / NSFW / All) and `char:` / `series:` / `tag:` query filter.
+* Download dialog now live-syncs the library (folders and files) after every download, including cancelled or safety-stopped runs.
+* Relocate Library Path now refreshes character filters, inspector and file lists after moving.
+
+### Fixed (Full-Project Audit Rounds 1–3)
+* **Data safety**: `FolderCacheScanner` / `StreamScanner` never delete DB rows when the library root is missing or unreadable (e.g. drive offline); scanners commit per batch and roll back on cancel/error. `build_path_prefix_ranges()` matches mixed `/` and `\` keys so no duplicate `file_index` rows are created.
+* **Duplicate Finder**: corrupt files are skipped instead of being hashed as `0000000000000000` false duplicates.
+* **Dataset Exporter**: `rating:nsfw` typed in the filter box can no longer bypass `SFW Only`; stale resolved paths are cleared when filters change; mixed-extension `.txt` collisions no longer overwrite files.
+* **Main window**: SFW / NSFW Lock cannot be bypassed by search text; `Folders` tab no longer bounces to `All Files`; folder covers with no images no longer re-queue forever; all name-update workers are tracked and stopped; shutdown no longer races background workers (fixed an intermittent `0xC0000005` crash).
+* **Dialogs**: Enter in text fields no longer triggers unrelated buttons (`autoDefault` disabled); modal `exec()` always exits on close/reject; Quick Inspector no longer shows `SFW (General)` for unscanned files.
+* **Downloader / API clients**: stricter URL parsing, inline `# comment` stripping, bounded Gelbooru session pool, interruptible 429 back-off, Danbooru `RequestException` on 401/403/429/5xx.
+* `run.bat` uses `exit /b` and preserves the exit code in `--console` mode.
+* Automated test suite expanded to **87 passing tests**.
+
+---
+
 ## [Version 2.6.0-V.34] - 2026-12-16
 
 ### Added (Comprehensive UI/UX Overhaul, O(1) 201 FPS VirtualGridView, Lightbox, 4-Tab Dashboard & Account-Safe Downloader)

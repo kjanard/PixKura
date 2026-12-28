@@ -12,6 +12,8 @@ class ThumbnailListModel(QAbstractListModel):
         self.sort_mode = 0  
 
     def rowCount(self, parent=QModelIndex()):
+        if parent.isValid():
+            return 0
         return len(self._data)
 
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
@@ -60,7 +62,8 @@ class ThumbnailListModel(QAbstractListModel):
                         if tags.get('general'):
                             gen_tags = ", ".join([g[0] for g in tags['general'][:10]])
                             lines.append(f"🏷️ Tags: {gen_tags}")
-                        if tags.get('rating'):
+                        has_rating = any(cat in (5, 9) for _, cat, _ in tags.get('all', []))
+                        if has_rating and tags.get('rating'):
                             lines.append(f"🔞 Rating: {tags['rating'].title()}")
                         item['tags_info'] = "\n".join(lines)
                     else:
@@ -74,39 +77,51 @@ class ThumbnailListModel(QAbstractListModel):
         return None
 
     def natural_keys(self, text):
-        if not text: return []
-        # Return list of tuples: (0, int) for numbers, (1, str) for text to ensure 100% type-safe comparison
-        return [(0, int(c)) if c.isdigit() else (1, c.lower()) for c in re.split(r'(\d+)', str(text)) if c]
+        if not text:
+            return []
+        # Split strictly on ASCII digits [0-9]+ so superscripts like '²'/'³' never raise ValueError in int()
+        return [(0, int(c)) if (c.isascii() and c.isdigit()) else (1, c.lower()) for c in re.split(r'([0-9]+)', str(text)) if c]
 
     def get_row_by_id(self, item_id):
         return self._id_map.get(item_id, -1)
 
-    def sort(self, mode):
+    def sort(self, mode, order=Qt.SortOrder.AscendingOrder):
         self.sort_mode = mode
         self.layoutAboutToBeChanged.emit()
-        
-        if mode == 8: # random
-            random.shuffle(self._data)
-        elif mode == 0: # Name (A-Z)
-            self._data.sort(key=lambda item: self.natural_keys(item.get('name', '')))
-        elif mode == 1: # Name (Z-A)
-            self._data.sort(key=lambda item: self.natural_keys(item.get('name', '')), reverse=True)
-        elif mode == 2: # Count/Size (High->Low)
-            self._data.sort(key=lambda item: (-(item.get('count') or 0), self.natural_keys(item.get('name', ''))))
-        elif mode == 3: # Count/Size (Low->High)
-            self._data.sort(key=lambda item: ((item.get('count') or 0), self.natural_keys(item.get('name', ''))))
-        elif mode == 4: # Date Modified (New->Old)
-            self._data.sort(key=lambda item: (-(item.get('mtime') or 0.0), self.natural_keys(item.get('name', ''))))
-        elif mode == 5: # Date Modified (Old->New)
-            self._data.sort(key=lambda item: ((item.get('mtime') or 0.0), self.natural_keys(item.get('name', ''))))
-        elif mode == 6: # Date Created (New->Old)
-            self._data.sort(key=lambda item: (-(item.get('ctime') or 0.0), self.natural_keys(item.get('name', ''))))
-        elif mode == 7: # Date Created (Old->New)
-            self._data.sort(key=lambda item: ((item.get('ctime') or 0.0), self.natural_keys(item.get('name', ''))))
-                
-        # Rebuild O(1) ID map after sorting
-        self._id_map = {item['id']: idx for idx, item in enumerate(self._data) if isinstance(item, dict) and 'id' in item}
-        self.layoutChanged.emit()
+        old_persistent = self.persistentIndexList()
+        old_ids = [
+            (self._data[idx.row()].get('id') if 0 <= idx.row() < len(self._data) and isinstance(self._data[idx.row()], dict) else None)
+            for idx in old_persistent
+        ]
+        try:
+            if mode == 8: # random
+                random.shuffle(self._data)
+            elif mode == 0: # Name (A-Z)
+                self._data.sort(key=lambda item: self.natural_keys(item.get('name', '')))
+            elif mode == 1: # Name (Z-A)
+                self._data.sort(key=lambda item: self.natural_keys(item.get('name', '')), reverse=True)
+            elif mode == 2: # Count/Size (High->Low)
+                self._data.sort(key=lambda item: (-(item.get('count') or 0), self.natural_keys(item.get('name', ''))))
+            elif mode == 3: # Count/Size (Low->High)
+                self._data.sort(key=lambda item: ((item.get('count') or 0), self.natural_keys(item.get('name', ''))))
+            elif mode == 4: # Date Modified (New->Old)
+                self._data.sort(key=lambda item: (-(item.get('mtime') or 0.0), self.natural_keys(item.get('name', ''))))
+            elif mode == 5: # Date Modified (Old->New)
+                self._data.sort(key=lambda item: ((item.get('mtime') or 0.0), self.natural_keys(item.get('name', ''))))
+            elif mode == 6: # Date Created (New->Old)
+                self._data.sort(key=lambda item: (-(item.get('ctime') or 0.0), self.natural_keys(item.get('name', ''))))
+            elif mode == 7: # Date Created (Old->New)
+                self._data.sort(key=lambda item: ((item.get('ctime') or 0.0), self.natural_keys(item.get('name', ''))))
+        finally:
+            # Rebuild O(1) ID map and remap persistent indexes even if a sort key fails
+            self._id_map = {item['id']: idx for idx, item in enumerate(self._data) if isinstance(item, dict) and 'id' in item}
+            if old_persistent:
+                new_persistent = [
+                    self.index(self._id_map[oid], idx.column()) if oid in self._id_map else QModelIndex()
+                    for idx, oid in zip(old_persistent, old_ids)
+                ]
+                self.changePersistentIndexList(old_persistent, new_persistent)
+            self.layoutChanged.emit()
 
     def update_data(self, new_data):
         self.beginResetModel()
@@ -123,6 +138,22 @@ class ThumbnailListModel(QAbstractListModel):
                 self._id_map[item['id']] = idx
         self._data.extend(new_items)
         self.endInsertRows()
+
+    def remove_ids(self, ids_to_remove):
+        if not ids_to_remove:
+            return
+        drop = set(ids_to_remove)
+        if not any(isinstance(item, dict) and item.get('id') in drop for item in self._data):
+            return
+        self.beginResetModel()
+        self._data = [item for item in self._data if not (isinstance(item, dict) and item.get('id') in drop)]
+        self._id_map = {item['id']: idx for idx, item in enumerate(self._data) if isinstance(item, dict) and 'id' in item}
+        self.endResetModel()
+
+    def clear_tooltip_cache(self):
+        for it in self._data:
+            if isinstance(it, dict):
+                it.pop('tags_info', None)
 
     def update_icon(self, index_row, new_icon):
         if 0 <= index_row < len(self._data):

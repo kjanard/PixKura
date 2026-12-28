@@ -11,13 +11,48 @@ from PyQt6.QtCore import Qt, QThreadPool, pyqtSlot, QThread, pyqtSignal, QTimer,
 from PyQt6.QtGui import QFont, QColor, QIcon, QPixmap
 
 from config import (
-    DB_FILE, DEFAULT_CHARACTER_THRESHOLD, DEFAULT_GENERAL_THRESHOLD,
+    BASE_DIR, DB_FILE, DEFAULT_CHARACTER_THRESHOLD, DEFAULT_GENERAL_THRESHOLD,
     AVAILABLE_AI_MODELS, DEFAULT_MODEL_KEY, load_app_config, update_app_config
 )
 from tagger import WD14Tagger, get_model_paths
 from workers import AiTaggingWorker, DanbooruTagResolverWorker, MasterCascadeTagWorker
 from database import get_tag_stats, backup_database, clear_all_ai_tags
 from utils import detect_drive_media_type
+
+
+_DETACHED_THREADS = set()
+
+
+def _detach_running_thread(thread_obj):
+    """Safely detaches a still-running QThread from a closing WA_DeleteOnClose dialog."""
+    if thread_obj is None:
+        return
+    try:
+        thread_obj.setParent(None)
+    except Exception:
+        pass
+    _DETACHED_THREADS.add(thread_obj)
+    try:
+        thread_obj.finished.connect(
+            lambda t=thread_obj: (_DETACHED_THREADS.discard(t), t.deleteLater())
+        )
+    except Exception:
+        pass
+
+
+class ModelUpdateCheckThread(QThread):
+    finished = pyqtSignal(str, bool, int, int, str)  # model_key, has_update, remote_sz, local_sz, err
+
+    def __init__(self, model_key=DEFAULT_MODEL_KEY, parent=None):
+        super().__init__(parent)
+        self.model_key = model_key
+
+    def run(self):
+        try:
+            has_update, remote_sz, local_sz = WD14Tagger.check_for_updates(self.model_key)
+            self.finished.emit(self.model_key, bool(has_update), int(remote_sz or 0), int(local_sz or 0), "")
+        except Exception as e:
+            self.finished.emit(self.model_key, False, 0, 0, str(e))
 
 
 class BackupAndClearThread(QThread):
@@ -30,7 +65,7 @@ class BackupAndClearThread(QThread):
 
     def run(self):
         try:
-            bkp_path = backup_database(self.db_file, "backups")
+            bkp_path = backup_database(self.db_file, os.path.join(BASE_DIR, "backups"))
             deleted = clear_all_ai_tags(self.db_file, preserve_user_tags=True, root_path=self.root_path)
             self.finished.emit(True, bkp_path, deleted)
         except Exception as e:
@@ -89,6 +124,8 @@ class AiTagDialog(MinimizableDialog):
         self.worker = None
         self.download_thread = None
         self.backup_thread = None
+        self.update_check_thread = None
+        self._stats_worker = None
         self.thread_pool = QThreadPool.globalInstance()
         self.scan_start_time = None
         self._user_prefer_fp16 = True
@@ -112,6 +149,9 @@ class AiTagDialog(MinimizableDialog):
         self.setMinimumSize(780, 640)
         
         self.init_ui()
+        for _b in self.findChildren(QPushButton):
+            _b.setAutoDefault(False)
+            _b.setDefault(False)
         self.check_system_status()
 
     def init_ui(self):
@@ -872,10 +912,17 @@ class AiTagDialog(MinimizableDialog):
                 self.lbl_elapsed.setText(f"⏱️ ใช้ไป: {mins:02d}:{secs:02d}")
 
     def refresh_stats(self, force_refresh=False):
+        if self._stats_worker is not None:
+            try:
+                self._stats_worker.signals.finished.disconnect(self._on_stats_loaded)
+            except Exception:
+                pass
         worker = TagStatsWorker(DB_FILE, force_refresh=force_refresh)
         worker.signals.finished.connect(self._on_stats_loaded)
+        self._stats_worker = worker
         self.thread_pool.start(worker)
 
+    @pyqtSlot(dict)
     def _on_stats_loaded(self, stats):
         try:
             self.lbl_stats.setText(
@@ -895,11 +942,55 @@ class AiTagDialog(MinimizableDialog):
                 "แนะนำให้ใช้ GPU DirectML เพื่อความรวดเร็วสูงสุดครับ"
             )
 
+    def _is_busy(self) -> bool:
+        if self.worker is not None:
+            return True
+        for t in (self.download_thread, self.backup_thread, self.update_check_thread):
+            if t is not None and t.isRunning():
+                return True
+        return False
+
+    @pyqtSlot(str)
+    def _on_model_loading(self, msg):
+        if hasattr(self, "lbl_current_detected"):
+            self.lbl_current_detected.setText(msg)
+
+    def _disconnect_worker(self):
+        w = self.worker
+        if w is not None:
+            for sig_name, slot in (
+                ("progress", self.on_scan_progress),
+                ("item_tagged", self.on_item_tagged),
+                ("log", self.on_scan_log),
+                ("finished", self.on_scan_finished),
+                ("paused", self.on_scan_paused),
+                ("model_loading", self._on_model_loading),
+            ):
+                try:
+                    getattr(w.signals, sig_name).disconnect(slot)
+                except Exception:
+                    pass
+        self.worker = None
+
     def check_model_update(self):
+        if self._is_busy():
+            return
         model_key = self.combo_model.currentData() or DEFAULT_MODEL_KEY
         model_name = AVAILABLE_AI_MODELS.get(model_key, {}).get("short_name", model_key)
+        self.btn_check_update.setEnabled(False)
         self.log_text.append(f"🔄 กำลังตรวจสอบการอัปเดตโมเดล {model_name} จาก Hugging Face...")
-        has_update, remote_sz, local_sz = WD14Tagger.check_for_updates(model_key)
+        self.update_check_thread = ModelUpdateCheckThread(model_key=model_key, parent=self)
+        self.update_check_thread.finished.connect(self._on_model_update_checked)
+        self.update_check_thread.start()
+
+    def _on_model_update_checked(self, model_key, has_update, remote_sz, local_sz, err):
+        self.update_check_thread = None
+        if hasattr(self, "btn_check_update"):
+            self.btn_check_update.setEnabled(True)
+        model_name = AVAILABLE_AI_MODELS.get(model_key, {}).get("short_name", model_key)
+        if err:
+            self.log_text.append(f"❌ ตรวจสอบอัปเดตโมเดลไม่สำเร็จ: {err}")
+            return
         if has_update:
             msg = f"มีโมเดล {model_name} เวอร์ชันใหม่บน Hugging Face (ขนาด {remote_sz/(1024*1024):.1f} MB vs ในเครื่อง {local_sz/(1024*1024):.1f} MB)\nคุณต้องการดาวน์โหลดอัปเดตใหม่หรือไม่?"
             ret = QMessageBox.question(self, "พบการอัปเดตโมเดล", msg, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
@@ -910,11 +1001,17 @@ class AiTagDialog(MinimizableDialog):
             QMessageBox.information(self, "โมเดลเวอร์ชันล่าสุด", f"✅ โมเดล {model_name} ในเครื่องเป็นเวอร์ชันล่าสุดเรียบร้อยแล้วครับ")
 
     def start_download_model(self, force_redownload=False):
+        if self._is_busy():
+            return
         model_key = self.combo_model.currentData() or DEFAULT_MODEL_KEY
         model_name = AVAILABLE_AI_MODELS.get(model_key, {}).get("short_name", model_key)
         self.btn_download_model.setEnabled(False)
         self.btn_start.setEnabled(False)
         self.combo_model.setEnabled(False)
+        for btn_attr in ("btn_danbooru_only", "btn_backup_clear", "btn_check_update"):
+            btn = getattr(self, btn_attr, None)
+            if btn is not None:
+                btn.setEnabled(False)
         self.progress_bar.setValue(0)
         self.log_text.append(f"📥 เริ่มต้นการดาวน์โหลดโมเดล {model_name} จาก Hugging Face...")
 
@@ -935,8 +1032,13 @@ class AiTagDialog(MinimizableDialog):
         self.desc_label.setText(msg)
 
     def on_download_finished(self, success, msg):
+        self.download_thread = None
         self.combo_model.setEnabled(True)
         self.btn_download_model.setEnabled(True)
+        for btn_attr in ("btn_danbooru_only", "btn_backup_clear", "btn_check_update"):
+            btn = getattr(self, btn_attr, None)
+            if btn is not None:
+                btn.setEnabled(True)
         if success:
             self.on_model_changed(self.combo_model.currentIndex())
             self.progress_bar.setValue(100)
@@ -950,7 +1052,16 @@ class AiTagDialog(MinimizableDialog):
         start_dir = self.library_root or ""
         folder = QFileDialog.getExistingDirectory(self, "เลือกโฟลเดอร์ศิลปินที่ต้องการสแกน", start_dir)
         if folder:
-            name = os.path.basename(folder)
+            # Preserve exact root slash prefix of self.library_root so paths match pixiv_artists.db primary keys
+            if self.library_root:
+                root_norm = os.path.normcase(os.path.normpath(self.library_root))
+                root_prefix = root_norm if root_norm.endswith(os.sep) else root_norm + os.sep
+                fold_norm = os.path.normcase(os.path.normpath(folder))
+                if fold_norm == root_norm:
+                    folder = self.library_root
+                elif fold_norm.startswith(root_prefix):
+                    folder = os.path.join(self.library_root, os.path.relpath(folder, self.library_root))
+            name = os.path.basename(folder.rstrip("/\\")) or folder
             item_text = f"👤 โฟลเดอร์: {name}"
             idx = self.combo_scope.findData(folder)
             if idx >= 0:
@@ -1025,6 +1136,7 @@ class AiTagDialog(MinimizableDialog):
         self.backup_thread.start()
 
     def _on_backup_clear_finished(self, ok, info, deleted_rows):
+        self.backup_thread = None
         self._set_scan_controls_running(False)
         if ok:
             self.log_text.append(f"✅ สำรองฐานข้อมูลสำเร็จ: {info}")
@@ -1139,6 +1251,8 @@ class AiTagDialog(MinimizableDialog):
                 QMessageBox.critical(self, "บันทึกไม่สำเร็จ", f"ไม่สามารถบันทึก API Keys ได้:\n{e}")
 
     def start_scan(self):
+        if self._is_busy():
+            return
         self.save_api_keys(silent=True)
         scan_mode = self.combo_scan_mode.currentData()
         model_key = self.combo_model.currentData() or DEFAULT_MODEL_KEY
@@ -1220,11 +1334,13 @@ class AiTagDialog(MinimizableDialog):
         self.worker.signals.log.connect(self.on_scan_log)
         self.worker.signals.finished.connect(self.on_scan_finished)
         self.worker.signals.paused.connect(self.on_scan_paused)
-        self.worker.signals.model_loading.connect(lambda msg: self.lbl_current_detected.setText(msg))
+        self.worker.signals.model_loading.connect(self._on_model_loading)
 
         self.thread_pool.start(self.worker)
 
     def start_danbooru_only_scan(self):
+        if self._is_busy():
+            return
         self.save_api_keys(silent=True)
         target_root = self.combo_scope.currentData()
         self._set_scan_controls_running(True)
@@ -1245,7 +1361,7 @@ class AiTagDialog(MinimizableDialog):
         self.worker.signals.log.connect(self.on_scan_log)
         self.worker.signals.finished.connect(self.on_scan_finished)
         self.worker.signals.paused.connect(self.on_scan_paused)
-        self.worker.signals.model_loading.connect(lambda msg: self.lbl_current_detected.setText(msg))
+        self.worker.signals.model_loading.connect(self._on_model_loading)
 
         self.thread_pool.start(self.worker)
 
@@ -1312,45 +1428,58 @@ class AiTagDialog(MinimizableDialog):
 
         self.lbl_eta.setText("⏳ เหลือ: สำเร็จ ✨")
         self.refresh_stats(force_refresh=True)
-        if self.worker:
-            try: self.worker.signals.progress.disconnect(self.on_scan_progress)
-            except Exception: pass
-            try: self.worker.signals.item_tagged.disconnect(self.on_item_tagged)
-            except Exception: pass
-            try: self.worker.signals.log.disconnect(self.on_scan_log)
-            except Exception: pass
-            try: self.worker.signals.finished.disconnect(self.on_scan_finished)
-            except Exception: pass
-            try: self.worker.signals.paused.disconnect(self.on_scan_paused)
-            except Exception: pass
-        self.worker = None
+        self._disconnect_worker()
 
     def closeEvent(self, event):
-        self.timer_stopwatch.stop()
-        if self.download_thread and self.download_thread.isRunning():
-            self.download_thread.cancel()
-            self.download_thread.wait(1000)
-        if self.worker and self.worker.running:
+        if self.backup_thread is not None and self.backup_thread.isRunning():
+            QMessageBox.warning(
+                self, "กำลังสำรองฐานข้อมูล",
+                "กำลังสำรองฐานข้อมูลและล้างแท็กเดิมอยู่ กรุณารอให้เสร็จสิ้นก่อนปิดหน้าต่างเพื่อป้องกันฐานข้อมูลเสียหายครับ"
+            )
+            event.ignore()
+            return
+        if self.worker and getattr(self.worker, "running", False):
             reply = QMessageBox.question(
                 self, "ยืนยันการปิดหน้าต่าง",
                 "กำลังดำเนินการสแกน AI อยู่ในขณะนี้ คุณต้องการหยุดการสแกนและปิดหน้าต่างใช่หรือไม่?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
             )
-            if reply == QMessageBox.StandardButton.Yes:
-                self.worker.stop()
-                try: self.worker.signals.progress.disconnect(self.on_scan_progress)
-                except Exception: pass
-                try: self.worker.signals.item_tagged.disconnect(self.on_item_tagged)
-                except Exception: pass
-                try: self.worker.signals.log.disconnect(self.on_scan_log)
-                except Exception: pass
-                try: self.worker.signals.finished.disconnect(self.on_scan_finished)
-                except Exception: pass
-                try: self.worker.signals.paused.disconnect(self.on_scan_paused)
-                except Exception: pass
-                self.worker = None
-                event.accept()
-            else:
+            if reply != QMessageBox.StandardButton.Yes:
                 event.ignore()
                 return
-        event.accept()
+        self.timer_stopwatch.stop()
+        if self._stats_worker is not None:
+            try:
+                self._stats_worker.signals.finished.disconnect(self._on_stats_loaded)
+            except Exception:
+                pass
+            self._stats_worker = None
+        if self.worker is not None:
+            if getattr(self.worker, "running", False):
+                try:
+                    self.worker.stop()
+                except Exception:
+                    pass
+            self._disconnect_worker()
+        if self.download_thread is not None and self.download_thread.isRunning():
+            try:
+                self.download_thread.progress.disconnect(self.on_download_progress)
+            except Exception:
+                pass
+            try:
+                self.download_thread.finished.disconnect(self.on_download_finished)
+            except Exception:
+                pass
+            self.download_thread.cancel()
+            if not self.download_thread.wait(1000):
+                _detach_running_thread(self.download_thread)
+            self.download_thread = None
+        if self.update_check_thread is not None and self.update_check_thread.isRunning():
+            try:
+                self.update_check_thread.finished.disconnect(self._on_model_update_checked)
+            except Exception:
+                pass
+            if not self.update_check_thread.wait(500):
+                _detach_running_thread(self.update_check_thread)
+            self.update_check_thread = None
+        super().closeEvent(event)

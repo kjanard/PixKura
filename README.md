@@ -71,6 +71,12 @@
 * **🛡️ Account-Safe Download Manager (`Auto-Abort 429/403/401` + Batch Queue)**: Dark gradient 2-tab UI (`📥 Single Download` + `📋 Batch Queue`) with an immediate HTTP `429 / 403 / 401` & JSON rate-limit **Circuit Breaker** that halts both single downloads and entire batch queues to protect your Pixiv account, strict `.pixiv.net`-only `PHPSESSID` cookie scoping, zero-waste disk skip before API calls, human-like randomized cooldown jitter + auto-breaks every 10 items, independent `Max/Target` limit per tab, and instant `0ms` offline auto-tagging.
 * **📂 One-Click Library Path Relocation (`Relocate Library Path...`)**: Move your Pixiv archive to a new drive or PC and update `file_index`, `file_tags`, and `file_thumbnails` atomically in 1 click without losing any AI tags, favorites, or thumbnails.
 
+### 0.5 Multi-Select, Copy & Dataset Export (V.35 in development)
+* **☑️ Multi-Select** in All Files / Photos / Animate / Artist Detail (`☑️ Select`, `Ctrl/Shift+Click`, `Ctrl+A`, `Esc`) with batch `⭐ Favorite`, `📁 Copy to Folder` (original files are never modified) and `📦 Export Dataset (+ .txt)`.
+* **Dataset Exporter** supports 5 rating levels (SFW / General / Sensitive / NSFW / All) plus `char:` / `series:` / `tag:` filters; the selected rating can never be bypassed by query text.
+* **Safer scanning**: if the library drive is offline or the folder is missing, PixKura keeps your index, tags and favorites untouched.
+* Verified by **87 automated unit tests** (`python -m unittest discover -s tests -p "test_*.py" -v`).
+
 ### 1. 3-Tier Parallel Master Tagging Cascade & Local GPU/NPU AI Engine (V.33)
 * **True 3-Lane Parallel 3-Tier Cascade (`Danbooru || Pixiv || Local AI + Smart Filename`)**:
   * **Lane 1A (Danbooru Full Tags)**: Batch-fetches human-curated character, series, general, and rating tags (`60 Illust IDs / request`) with Smart Priority Ordering, optional DPAPI-encrypted `Danbooru Username + API Key` (`3×` faster), and persistent SQLite caching (`danbooru_tag_cache`).

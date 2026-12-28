@@ -2,6 +2,7 @@ import os
 import sys
 import subprocess
 import logging
+import threading
 import zipfile
 try:
     import cv2
@@ -73,7 +74,7 @@ def show_in_file_manager(file_path: str) -> bool:
                 # Quotes must surround ONLY the path, not the /select switch
                 subprocess.Popen(f'explorer /select,"{norm_p}"')
             else:
-                subprocess.Popen(f'explorer "{norm_p}"')
+                subprocess.Popen(['explorer', norm_p])
             return True
         elif sys.platform == 'darwin':
             if os.path.isfile(p):
@@ -116,12 +117,22 @@ def load_media_thumbnail(path):
         ext = os.path.splitext(path)[1].lower()
         if ext in EXT_VID:
             if cv2:
-                cap = cv2.VideoCapture(path); ret, frame = cap.read(); cap.release()
+                cap = cv2.VideoCapture(path)
+                try:
+                    ret, frame = cap.read()
+                finally:
+                    cap.release()
                 if ret: return Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)), 'VIDEO'
             return Image.new('RGB', (240, 240), (0,0,0)), 'VIDEO'
         elif ext in EXT_ZIP:
             with zipfile.ZipFile(path, 'r') as z:
-                l = sorted([f for f in z.namelist() if f.lower().endswith(tuple(EXT_IMG)) and not f.startswith('__MACOSX')])
+                l = sorted([
+                    f for f in z.namelist()
+                    if f.lower().endswith(tuple(EXT_IMG))
+                    and not f.startswith('__MACOSX')
+                    and '/__MACOSX/' not in f
+                    and not os.path.basename(f).startswith('._')
+                ])
                 if l:
                     info = z.getinfo(l[0])
                     if info.file_size > MAX_UGOIRA_FRAME_BYTES:
@@ -182,7 +193,7 @@ def make_thumbnail_rgb(pil_img, max_size=(240, 240)):
         bg.paste(rgba, mask=rgba.split()[3])
         return bg
     else:
-        rgb = pil_img if pil_img.mode == 'RGB' else pil_img.convert('RGB')
+        rgb = pil_img.copy() if pil_img.mode == 'RGB' else pil_img.convert('RGB')
         rgb.thumbnail(max_size, Image.Resampling.LANCZOS)
         return rgb
 
@@ -284,11 +295,23 @@ def get_drive_media_type_win32(drive_letter):
         return 'UNKNOWN'
     import ctypes, ctypes.wintypes
     try:
-        clean_drive = drive_letter.rstrip('\\/:')
-        if not clean_drive:
+        clean_drive = drive_letter.rstrip('\\/:').upper()
+        if len(clean_drive) != 1 or not clean_drive.isalpha():
             return 'UNKNOWN'
         volume_path = r'\\.\\' + clean_drive + ':'
-        handle = ctypes.windll.kernel32.CreateFileW(
+        k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        k32.CreateFileW.restype = ctypes.wintypes.HANDLE
+        k32.CreateFileW.argtypes = [
+            ctypes.wintypes.LPCWSTR,
+            ctypes.wintypes.DWORD,
+            ctypes.wintypes.DWORD,
+            ctypes.c_void_p,
+            ctypes.wintypes.DWORD,
+            ctypes.wintypes.DWORD,
+            ctypes.wintypes.HANDLE,
+        ]
+        k32.CloseHandle.argtypes = [ctypes.wintypes.HANDLE]
+        handle = k32.CreateFileW(
             volume_path,
             0,      # Desired access: 0 (metadata query only, no read/write rights needed)
             1 | 2,  # FILE_SHARE_READ | FILE_SHARE_WRITE
@@ -297,45 +320,62 @@ def get_drive_media_type_win32(drive_letter):
             0,
             None
         )
-        if handle in (-1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF):
+        if handle in (None, -1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF):
             return 'UNKNOWN'
 
-        class STORAGE_PROPERTY_QUERY(ctypes.Structure):
-            _fields_ = [
-                ('PropertyId', ctypes.c_int),
-                ('QueryType', ctypes.c_int),
-                ('AdditionalParameters', ctypes.c_byte * 1)
+        try:
+            class STORAGE_PROPERTY_QUERY(ctypes.Structure):
+                _fields_ = [
+                    ('PropertyId', ctypes.c_int),
+                    ('QueryType', ctypes.c_int),
+                    ('AdditionalParameters', ctypes.c_byte * 1)
+                ]
+
+            class DEVICE_SEEK_PENALTY_DESCRIPTOR(ctypes.Structure):
+                _fields_ = [
+                    ('Version', ctypes.wintypes.DWORD),
+                    ('Size', ctypes.wintypes.DWORD),
+                    ('IncursSeekPenalty', ctypes.c_byte)
+                ]
+
+            query = STORAGE_PROPERTY_QUERY()
+            query.PropertyId = 7  # StorageDeviceSeekPenaltyProperty
+            query.QueryType = 0   # PropertyStandardQuery
+            desc = DEVICE_SEEK_PENALTY_DESCRIPTOR()
+            bytes_returned = ctypes.wintypes.DWORD()
+
+            k32.DeviceIoControl.argtypes = [
+                ctypes.wintypes.HANDLE,
+                ctypes.wintypes.DWORD,
+                ctypes.c_void_p,
+                ctypes.wintypes.DWORD,
+                ctypes.c_void_p,
+                ctypes.wintypes.DWORD,
+                ctypes.POINTER(ctypes.wintypes.DWORD),
+                ctypes.c_void_p,
             ]
-
-        class DEVICE_SEEK_PENALTY_DESCRIPTOR(ctypes.Structure):
-            _fields_ = [
-                ('Version', ctypes.wintypes.DWORD),
-                ('Size', ctypes.wintypes.DWORD),
-                ('IncursSeekPenalty', ctypes.c_byte)
-            ]
-
-        query = STORAGE_PROPERTY_QUERY()
-        query.PropertyId = 7  # StorageDeviceSeekPenaltyProperty
-        query.QueryType = 0   # PropertyStandardQuery
-        desc = DEVICE_SEEK_PENALTY_DESCRIPTOR()
-        bytes_returned = ctypes.wintypes.DWORD()
-
-        res = ctypes.windll.kernel32.DeviceIoControl(
-            handle,
-            0x002D1400,  # IOCTL_STORAGE_QUERY_PROPERTY
-            ctypes.byref(query),
-            ctypes.sizeof(query),
-            ctypes.byref(desc),
-            ctypes.sizeof(desc),
-            ctypes.byref(bytes_returned),
-            None
-        )
-        ctypes.windll.kernel32.CloseHandle(handle)
-        if res:
-            return 'HDD' if desc.IncursSeekPenalty else 'SSD'
+            k32.DeviceIoControl.restype = ctypes.wintypes.BOOL
+            res = k32.DeviceIoControl(
+                handle,
+                0x002D1400,  # IOCTL_STORAGE_QUERY_PROPERTY
+                ctypes.byref(query),
+                ctypes.sizeof(query),
+                ctypes.byref(desc),
+                ctypes.sizeof(desc),
+                ctypes.byref(bytes_returned),
+                None
+            )
+            if res:
+                return 'HDD' if desc.IncursSeekPenalty else 'SSD'
+        finally:
+            k32.CloseHandle(handle)
     except Exception:
         pass
     return 'UNKNOWN'
+
+
+_DRIVE_CACHE_LOCK = threading.Lock()
+_DRIVE_ALL_SCANNED_TIME = 0.0
 
 
 def get_all_drive_media_types(force_refresh=False):
@@ -344,10 +384,12 @@ def get_all_drive_media_types(force_refresh=False):
     Uses ultra-fast Win32 API (< 2 ms total) without spawning slow PowerShell processes.
     Returns dict mapping drive letter (uppercase) to media type string: 'SSD', 'HDD', or 'UNKNOWN'.
     """
-    global _DRIVE_MEDIA_CACHE, _DRIVE_CACHE_TIME
+    global _DRIVE_MEDIA_CACHE, _DRIVE_CACHE_TIME, _DRIVE_ALL_SCANNED_TIME
     import time
-    if not force_refresh and _DRIVE_MEDIA_CACHE and (time.time() - _DRIVE_CACHE_TIME < 300):
-        return _DRIVE_MEDIA_CACHE
+    now = time.time()
+    with _DRIVE_CACHE_LOCK:
+        if not force_refresh and _DRIVE_ALL_SCANNED_TIME > 0 and (now - _DRIVE_ALL_SCANNED_TIME < 300):
+            return dict(_DRIVE_MEDIA_CACHE)
 
     drive_map = {}
     if os.name == 'nt':
@@ -356,9 +398,12 @@ def get_all_drive_media_types(force_refresh=False):
             if os.path.exists(d + ':\\'):
                 drive_map[d] = get_drive_media_type_win32(d)
 
-    _DRIVE_MEDIA_CACHE = drive_map
-    _DRIVE_CACHE_TIME = time.time()
-    return drive_map
+    done_at = time.time()
+    with _DRIVE_CACHE_LOCK:
+        _DRIVE_MEDIA_CACHE = drive_map
+        _DRIVE_CACHE_TIME = done_at
+        _DRIVE_ALL_SCANNED_TIME = done_at
+        return dict(_DRIVE_MEDIA_CACHE)
 
 
 def detect_drive_media_type(path):
@@ -368,18 +413,25 @@ def detect_drive_media_type(path):
     """
     if not path:
         return 'UNKNOWN'
+    global _DRIVE_CACHE_TIME, _DRIVE_ALL_SCANNED_TIME
+    import time
     drive = os.path.splitdrive(os.path.abspath(path))[0].rstrip(':').upper()
-    if not drive:
+    if len(drive) != 1 or not drive.isalpha():
         return 'UNKNOWN'
-    # 1. Ultra-fast Win32 direct check (< 0.1 ms)
-    if os.name == 'nt':
-        res = get_drive_media_type_win32(drive)
-        if res in ('SSD', 'HDD'):
-            return res
-
-    # 2. Fallback to cached all-drives mapping
-    drive_map = get_all_drive_media_types()
-    return drive_map.get(drive, 'UNKNOWN')
+    now = time.time()
+    with _DRIVE_CACHE_LOCK:
+        if now - _DRIVE_CACHE_TIME >= 300:
+            _DRIVE_MEDIA_CACHE.clear()
+            _DRIVE_CACHE_TIME = now
+            _DRIVE_ALL_SCANNED_TIME = 0.0
+        cached = _DRIVE_MEDIA_CACHE.get(drive)
+        if cached is not None:
+            return cached
+    # 1. Ultra-fast Win32 direct check (< 0.1 ms) and cache result (including 'UNKNOWN')
+    res = get_drive_media_type_win32(drive) if os.name == 'nt' else 'UNKNOWN'
+    with _DRIVE_CACHE_LOCK:
+        _DRIVE_MEDIA_CACHE[drive] = res
+    return res
 
 
 def detect_ai_accelerators() -> dict:

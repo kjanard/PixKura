@@ -15,36 +15,36 @@ if /I "%~1"=="--debug" goto run_console
 :: 1. Check Virtual Environment in project folder (.venv or venv)
 if exist ".venv\Scripts\pythonw.exe" (
     start "" ".venv\Scripts\pythonw.exe" splash_launcher.py %*
-    exit
+    exit /b 0
 )
 if exist "venv\Scripts\pythonw.exe" (
     start "" "venv\Scripts\pythonw.exe" splash_launcher.py %*
-    exit
+    exit /b 0
 )
 
 :: 2. Check pythonw in PATH (background launch without console window)
 where pythonw >nul 2>nul
 if %errorlevel% equ 0 (
     start "" pythonw splash_launcher.py %*
-    exit
+    exit /b 0
 )
 
 :: 3. Check Windows Python Launcher (pyw)
 where pyw >nul 2>nul
 if %errorlevel% equ 0 (
     start "" pyw splash_launcher.py %*
-    exit
+    exit /b 0
 )
 
 :: 4. Check Local AppData Python installations (Python 3.9 - 3.13+)
 for /d %%D in ("%USERPROFILE%\AppData\Local\Programs\Python\Python3*") do (
     if exist "%%D\pythonw.exe" (
         start "" "%%D\pythonw.exe" splash_launcher.py %*
-        exit
+        exit /b 0
     )
     if exist "%%D\python.exe" (
         start "" "%%D\python.exe" splash_launcher.py %*
-        exit
+        exit /b 0
     )
 )
 
@@ -52,7 +52,7 @@ for /d %%D in ("%USERPROFILE%\AppData\Local\Programs\Python\Python3*") do (
 where python >nul 2>nul
 if %errorlevel% equ 0 (
     start "" python splash_launcher.py %*
-    exit
+    exit /b 0
 )
 
 :: Error: Python not found
@@ -67,23 +67,27 @@ exit /b 1
 echo [*] Launching PixKura in Console / Debug mode...
 if exist ".venv\Scripts\python.exe" (
     ".venv\Scripts\python.exe" splash_launcher.py %*
+    set "EXIT_CODE=%errorlevel%"
     pause
-    exit
+    exit /b %EXIT_CODE%
 )
 if exist "venv\Scripts\python.exe" (
     "venv\Scripts\python.exe" splash_launcher.py %*
+    set "EXIT_CODE=%errorlevel%"
     pause
-    exit
+    exit /b %EXIT_CODE%
 )
 where python >nul 2>nul
 if %errorlevel% equ 0 (
     python splash_launcher.py %*
+    set "EXIT_CODE=%errorlevel%"
     pause
-    exit
+    exit /b %EXIT_CODE%
 )
 py splash_launcher.py %*
+set "EXIT_CODE=%errorlevel%"
 pause
-exit
+exit /b %EXIT_CODE%
 
 :run_tests
 echo [*] Running PixKura Automated Unit Test Suite (tests/)...

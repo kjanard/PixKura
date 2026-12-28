@@ -169,6 +169,96 @@ QPushButton#btn_nsfw_lock:checked:hover {
     background-color: #991b1b;
 }
 
+QPushButton#btn_select_mode {
+    background-color: #1e1e24;
+    border: 1px solid #2d2d34;
+    color: #d1d5db;
+    padding: 5px 12px;
+}
+
+QPushButton#btn_select_mode:hover {
+    border: 1px solid #3b82f6;
+    color: #ffffff;
+}
+
+QPushButton#btn_select_mode:checked {
+    background-color: #1d4ed8;
+    border: 1px solid #60a5fa;
+    color: #eff6ff;
+}
+
+QPushButton#btn_select_mode:checked:hover {
+    background-color: #2563eb;
+}
+
+QFrame#selection_bar {
+    background-color: #111c33;
+    border: 1px solid #2563eb;
+    border-radius: 8px;
+}
+
+QFrame#selection_bar QLabel {
+    background: transparent;
+    border: none;
+    color: #dbeafe;
+    font-weight: 600;
+}
+
+QFrame#selection_bar QPushButton {
+    background-color: #1e293b;
+    border: 1px solid #334155;
+    color: #e2e8f0;
+    padding: 4px 10px;
+    border-radius: 6px;
+    font-size: 12px;
+}
+
+QFrame#selection_bar QPushButton:hover {
+    background-color: #334155;
+    border-color: #60a5fa;
+    color: #ffffff;
+}
+
+QFrame#selection_bar QPushButton:disabled {
+    background-color: #151b26;
+    border-color: #1f2937;
+    color: #64748b;
+}
+
+QFrame#selection_bar QPushButton#btn_sel_copy {
+    background-color: #2563eb;
+    border: 1px solid #3b82f6;
+    color: #ffffff;
+    font-weight: 600;
+}
+
+QFrame#selection_bar QPushButton#btn_sel_copy:hover {
+    background-color: #1d4ed8;
+}
+
+QFrame#selection_bar QPushButton#btn_sel_copy:disabled {
+    background-color: #1e293b;
+    border-color: #334155;
+    color: #64748b;
+}
+
+QFrame#selection_bar QPushButton#btn_sel_export {
+    background-color: #059669;
+    border: 1px solid #10b981;
+    color: #ffffff;
+    font-weight: 600;
+}
+
+QFrame#selection_bar QPushButton#btn_sel_export:hover {
+    background-color: #047857;
+}
+
+QFrame#selection_bar QPushButton#btn_sel_export:disabled {
+    background-color: #1e293b;
+    border-color: #334155;
+    color: #64748b;
+}
+
 QPushButton#btn_inspector {
     background-color: #1e1e24;
     border: 1px solid #2d2d34;

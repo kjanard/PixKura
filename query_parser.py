@@ -17,6 +17,7 @@ class SearchQuery:
         self.include_artists = []    # Artist name / ID to require
         self.exclude_artists = []    # Artist name / ID to exclude
         self.only_favorites = False  # is:favorite / is:fav
+        self.exclude_favorites = False  # -is:favorite / -is:fav
         self.rating = rating.upper() if isinstance(rating, str) else rating  # 'ALL', 'SFW', 'NSFW', 'SENSITIVE', 'QUESTIONABLE', 'EXPLICIT'
         self.min_size = None         # Bytes
         self.max_size = None         # Bytes
@@ -36,6 +37,7 @@ class SearchQuery:
             bool(self.include_artists) or
             bool(self.exclude_artists) or
             bool(self.only_favorites) or
+            bool(self.exclude_favorites) or
             bool(self.or_tag_groups) or
             (self.rating is not None and self.rating != 'ALL') or
             (active_rating is not None and active_rating != 'ALL') or
@@ -121,7 +123,7 @@ def parse_search_query(text):
             next_token = raw_tokens[i + 1].strip()
             clean_prev = clean_tag_token(prev_token)
             clean_next = clean_tag_token(next_token)
-            for lst in (query.keywords, query.include_tags, query.include_chars, query.include_artists):
+            for lst in (query.keywords, query.include_tags, query.include_chars, query.include_artists, query.include_series):
                 if clean_prev in lst:
                     lst.remove(clean_prev)
             if prev_token.lower().startswith(('char:', 'character:')):
@@ -146,19 +148,27 @@ def parse_search_query(text):
             i += 2
             continue
 
-        # 3. OR / || operator (A OR B, tag:A OR tag:B, A || B)
+        # 3. OR / || operator (A OR B, tag:A OR tag:B, artist:A OR artist:B, A || B)
         if token.upper() in ('OR', '||') and i > 0 and i + 1 < len(raw_tokens):
             prev_token = raw_tokens[i - 1].strip()
             next_token = raw_tokens[i + 1].strip()
+            prev_neg = prev_token.startswith(('-', '!')) and len(prev_token) > 1
+            next_neg = (next_token.upper() in ('NOT', '!')) or (next_token.startswith(('-', '!')) and len(next_token) > 1)
+            if prev_neg or next_neg:
+                # Never swallow NOT / negated tokens into a positive OR tag group
+                i += 1
+                continue
             clean_prev = clean_tag_token(prev_token)
             clean_next = clean_tag_token(next_token)
-            for lst in (query.keywords, query.include_tags, query.include_chars):
+            for lst in (query.keywords, query.include_tags, query.include_chars, query.include_series, query.include_artists):
                 if clean_prev in lst:
                     lst.remove(clean_prev)
-            if query.or_tag_groups and clean_prev in query.or_tag_groups[-1]:
-                query.or_tag_groups[-1].append(clean_next)
+            or_prev = f"artist:{clean_prev}" if prev_token.lower().startswith(('artist:', 'author:')) else clean_prev
+            or_next = f"artist:{clean_next}" if next_token.lower().startswith(('artist:', 'author:')) else clean_next
+            if query.or_tag_groups and or_prev in query.or_tag_groups[-1]:
+                query.or_tag_groups[-1].append(or_next)
             else:
-                query.or_tag_groups.append([clean_prev, clean_next])
+                query.or_tag_groups.append([or_prev, or_next])
             i += 2
             continue
 
@@ -186,7 +196,11 @@ def parse_search_query(text):
         elif lower_token.startswith(('series:', 'copyright:')):
             val = clean_token.split(':', 1)[1].strip().replace(' ', '_').lower()
             if val:
-                query.include_series.append(val)
+                if is_negated:
+                    if val not in query.exclude_tags:
+                        query.exclude_tags.append(val)
+                else:
+                    query.include_series.append(val)
 
         # 3. Artist / Author
         elif lower_token.startswith(('artist:', 'author:')):
@@ -211,7 +225,7 @@ def parse_search_query(text):
             val = clean_token.split(':', 1)[1].strip().lower()
             if val in ('fav', 'favorite', 'favorites', 'starred'):
                 if is_negated:
-                    query.exclude_tags.append('favorite')
+                    query.exclude_favorites = True
                 else:
                     query.only_favorites = True
             elif val in ('sfw', 'safe', 'general'):
@@ -219,20 +233,28 @@ def parse_search_query(text):
             elif val in ('nsfw', 'r18', 'r-18', 'explicit'):
                 query.rating = 'SFW' if is_negated else 'NSFW'
             elif val in ('sensitive', 'ecchi'):
-                query.rating = 'SENSITIVE'
+                if is_negated:
+                    query.rating = 'SFW'
+                else:
+                    query.rating = 'SENSITIVE'
             elif val in ('questionable',):
-                query.rating = 'QUESTIONABLE'
+                if is_negated:
+                    query.rating = 'SFW'
+                else:
+                    query.rating = 'QUESTIONABLE'
+            elif val == 'all':
+                query.rating = 'ALL'
 
         # 6. Size
         elif lower_token.startswith('size:'):
             val = clean_token.split(':', 1)[1].strip()
             if val.startswith(('>', '>=')):
                 sz = parse_size_str(val.lstrip('>='))
-                if sz:
+                if sz is not None:
                     query.min_size = sz
             elif val.startswith(('<', '<=')):
                 sz = parse_size_str(val.lstrip('<='))
-                if sz:
+                if sz is not None:
                     query.max_size = sz
 
         # 7. File Type
@@ -264,15 +286,20 @@ def parse_search_query(text):
     return query
 
 
+def _escape_like(s: str) -> str:
+    """Escapes SQLite LIKE wildcards ('\\', '%', '_') so Danbooru underscores match literally."""
+    return str(s).replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+
+
 def _query_tag_paths_smart(cursor, tag_str: str) -> set:
     """
     Executes a fast B-Tree index seek (WHERE tag_name = ?) first.
-    Falls back to substring LIKE only when wildcard '*' is used or exact match yields 0 results.
+    Falls back to substring LIKE (with escaped '_', '%') only when wildcard '*' is used or exact match yields 0 results.
     Prevents short tags like 'bra' or 'ass' from matching 'umbrella' or 'glasses' while keeping index speed.
     """
     if '*' in tag_str:
-        like_pat = tag_str.replace('*', '%')
-        cursor.execute("SELECT DISTINCT path FROM file_tags WHERE tag_name LIKE ?", (like_pat,))
+        like_pat = _escape_like(tag_str).replace('*', '%')
+        cursor.execute("SELECT DISTINCT path FROM file_tags WHERE tag_name LIKE ? ESCAPE '\\'", (like_pat,))
         return {r[0] for r in cursor.fetchall()}
 
     cursor.execute("SELECT DISTINCT path FROM file_tags WHERE tag_name = ?", (tag_str,))
@@ -280,7 +307,7 @@ def _query_tag_paths_smart(cursor, tag_str: str) -> set:
     if exact_rows:
         return exact_rows
 
-    cursor.execute("SELECT DISTINCT path FROM file_tags WHERE tag_name LIKE ?", (f"%{tag_str}%",))
+    cursor.execute("SELECT DISTINCT path FROM file_tags WHERE tag_name LIKE ? ESCAPE '\\'", (f"%{_escape_like(tag_str)}%",))
     return {r[0] for r in cursor.fetchall()}
 
 
@@ -288,17 +315,18 @@ def _resolve_artist_paths(cursor, artist_term: str) -> set:
     """
     Resolves all file paths belonging to an artist by matching:
     1. Artist name or artist_id in `artists` table -> matching `parent_folder` or `path` in `file_index`
-    2. Direct folder name / path match in `file_index`
-    3. Direct tag match in `file_tags`
+    2. Direct folder name / path match in `file_index` (normalizing '/' and '\\' for hybrid paths)
     """
     clean_term = artist_term.replace('_', ' ').strip().lower()
     raw_term = artist_term.strip().lower()
     matched_aids = {raw_term}
 
     try:
+        esc_clean = _escape_like(clean_term)
+        esc_raw = _escape_like(raw_term)
         cursor.execute(
-            "SELECT artist_id FROM artists WHERE LOWER(name) LIKE ? OR LOWER(name) LIKE ? OR LOWER(artist_id) = ?",
-            (f"%{clean_term}%", f"%{raw_term}%", raw_term)
+            "SELECT artist_id FROM artists WHERE LOWER(name) LIKE ? ESCAPE '\\' OR LOWER(name) LIKE ? ESCAPE '\\' OR LOWER(artist_id) = ?",
+            (f"%{esc_clean}%", f"%{esc_raw}%", raw_term)
         )
         for (aid,) in cursor.fetchall():
             if aid:
@@ -309,14 +337,11 @@ def _resolve_artist_paths(cursor, artist_term: str) -> set:
     paths = set()
     try:
         for aid in matched_aids:
+            aid_low = aid.lower()
+            esc_aid = _escape_like(aid_low)
             cursor.execute(
-                "SELECT path FROM file_index WHERE LOWER(parent_folder) LIKE ? OR LOWER(path) LIKE ?",
-                (f"%\\{aid.lower()}", f"%/{aid.lower()}/%")
-            )
-            paths.update(r[0] for r in cursor.fetchall())
-            cursor.execute(
-                "SELECT path FROM file_index WHERE LOWER(path) LIKE ?",
-                (f"%\\{aid.lower()}\\%",)
+                "SELECT path FROM file_index WHERE replace(LOWER(parent_folder), '\\', '/') LIKE ? ESCAPE '\\' OR replace(LOWER(path), '\\', '/') LIKE ? ESCAPE '\\' OR LOWER(parent_folder) = ?",
+                (f"%/{esc_aid}", f"%/{esc_aid}/%", aid_low)
             )
             paths.update(r[0] for r in cursor.fetchall())
     except Exception:
@@ -345,6 +370,7 @@ def resolve_matching_paths(conn, query, active_rating='ALL', active_char=None):
         bool(query.include_artists) or
         bool(query.exclude_artists) or
         bool(query.only_favorites) or
+        bool(query.exclude_favorites) or
         bool(query.or_tag_groups) or
         (effective_rating and effective_rating != 'ALL')
     )
@@ -385,28 +411,40 @@ def resolve_matching_paths(conn, query, active_rating='ALL', active_char=None):
                 return set()
             logging.error(f"Error querying artist '{art}': {e}")
 
-    # 2. Require Characters (AND)
+    # 2. Require Characters (AND) - Exact index seek first, escaped LIKE fallback if 0 matches
     for ch in all_include_chars:
         try:
             cursor.execute(
-                "SELECT DISTINCT path FROM file_tags WHERE (category = 4 OR category = 0 OR category = 11) AND (tag_name = ? OR tag_name LIKE ?)",
-                (ch, f"%{ch}%")
+                "SELECT DISTINCT path FROM file_tags WHERE (category = 4 OR category = 0 OR category = 11) AND tag_name = ?",
+                (ch,)
             )
             paths = {r[0] for r in cursor.fetchall()}
+            if not paths:
+                cursor.execute(
+                    "SELECT DISTINCT path FROM file_tags WHERE (category = 4 OR category = 0 OR category = 11) AND tag_name LIKE ? ESCAPE '\\'",
+                    (f"%{_escape_like(ch)}%",)
+                )
+                paths = {r[0] for r in cursor.fetchall()}
             matched_paths = paths if matched_paths is None else (matched_paths & paths)
         except Exception as e:
             if _is_db_closed_or_interrupted(e):
                 return set()
             logging.error(f"Error querying character '{ch}': {e}")
 
-    # 3. Require Series (AND)
+    # 3. Require Series (AND) - Exact index seek first, escaped LIKE fallback if 0 matches
     for sr in query.include_series:
         try:
             cursor.execute(
-                "SELECT DISTINCT path FROM file_tags WHERE category = 3 AND (tag_name = ? OR tag_name LIKE ?)",
-                (sr, f"%{sr}%")
+                "SELECT DISTINCT path FROM file_tags WHERE category = 3 AND tag_name = ?",
+                (sr,)
             )
             paths = {r[0] for r in cursor.fetchall()}
+            if not paths:
+                cursor.execute(
+                    "SELECT DISTINCT path FROM file_tags WHERE category = 3 AND tag_name LIKE ? ESCAPE '\\'",
+                    (f"%{_escape_like(sr)}%",)
+                )
+                paths = {r[0] for r in cursor.fetchall()}
             matched_paths = paths if matched_paths is None else (matched_paths & paths)
         except Exception as e:
             if _is_db_closed_or_interrupted(e):
@@ -423,12 +461,15 @@ def resolve_matching_paths(conn, query, active_rating='ALL', active_char=None):
                 return set()
             logging.error(f"Error querying tag '{tg}': {e}")
 
-    # 5. OR Tag Groups
+    # 5. OR Tag / Artist Groups
     for or_group in query.or_tag_groups:
         try:
             group_paths = set()
             for t in or_group:
-                group_paths.update(_query_tag_paths_smart(cursor, t))
+                if isinstance(t, str) and t.startswith("artist:"):
+                    group_paths.update(_resolve_artist_paths(cursor, t[7:]))
+                else:
+                    group_paths.update(_query_tag_paths_smart(cursor, t))
             matched_paths = group_paths if matched_paths is None else (matched_paths & group_paths)
         except Exception as e:
             if _is_db_closed_or_interrupted(e):
@@ -489,13 +530,46 @@ def resolve_matching_paths(conn, query, active_rating='ALL', active_char=None):
                 return set()
             logging.error(f"Error applying rating filter '{effective_rating}': {e}")
 
-    # 7. Exclude Tags & Characters (NOT / Negation / NOR)
-    all_excludes = set(query.exclude_tags) | set(query.exclude_chars)
-    if all_excludes:
+    # 7. Exclude Tags & Characters (NOT / Negation / NOR) with wildcard '*' and category isolation
+    excl_tags = list(dict.fromkeys(query.exclude_tags))
+    excl_chars = list(dict.fromkeys(query.exclude_chars))
+    if excl_tags or excl_chars:
         try:
-            placeholders = ','.join(['?'] * len(all_excludes))
-            cursor.execute(f"SELECT DISTINCT path FROM file_tags WHERE tag_name IN ({placeholders})", list(all_excludes))
-            excluded_paths = {r[0] for r in cursor.fetchall()}
+            excluded_paths = set()
+            exact_tags = [t for t in excl_tags if '*' not in t]
+            wild_tags = [t for t in excl_tags if '*' in t]
+            if exact_tags:
+                placeholders = ','.join(['?'] * len(exact_tags))
+                cursor.execute(
+                    f"SELECT DISTINCT path FROM file_tags WHERE category != 10 AND tag_name IN ({placeholders})",
+                    exact_tags
+                )
+                excluded_paths.update(r[0] for r in cursor.fetchall())
+            for wt in wild_tags:
+                like_pat = _escape_like(wt).replace('*', '%')
+                cursor.execute(
+                    "SELECT DISTINCT path FROM file_tags WHERE category != 10 AND tag_name LIKE ? ESCAPE '\\'",
+                    (like_pat,)
+                )
+                excluded_paths.update(r[0] for r in cursor.fetchall())
+
+            exact_chars = [c for c in excl_chars if '*' not in c]
+            wild_chars = [c for c in excl_chars if '*' in c]
+            if exact_chars:
+                placeholders = ','.join(['?'] * len(exact_chars))
+                cursor.execute(
+                    f"SELECT DISTINCT path FROM file_tags WHERE category = 4 AND tag_name IN ({placeholders})",
+                    exact_chars
+                )
+                excluded_paths.update(r[0] for r in cursor.fetchall())
+            for wc in wild_chars:
+                like_pat = _escape_like(wc).replace('*', '%')
+                cursor.execute(
+                    "SELECT DISTINCT path FROM file_tags WHERE category = 4 AND tag_name LIKE ? ESCAPE '\\'",
+                    (like_pat,)
+                )
+                excluded_paths.update(r[0] for r in cursor.fetchall())
+
             if matched_paths is not None:
                 matched_paths = matched_paths - excluded_paths
             else:
@@ -509,6 +583,25 @@ def resolve_matching_paths(conn, query, active_rating='ALL', active_char=None):
             if _is_db_closed_or_interrupted(e):
                 return set()
             logging.error(f"Error excluding tags: {e}")
+
+    # 7b. Exclude Favorites (-is:fav / -is:favorite) without hiding untagged files
+    if query.exclude_favorites:
+        try:
+            cursor.execute("SELECT DISTINCT path FROM file_tags WHERE category = 10 AND tag_name = 'favorite'")
+            fav_set = {r[0] for r in cursor.fetchall()}
+            if matched_paths is not None:
+                matched_paths = matched_paths - fav_set
+            else:
+                cursor.execute("SELECT path FROM file_index")
+                all_indexed = {r[0] for r in cursor.fetchall()}
+                if not all_indexed:
+                    cursor.execute("SELECT DISTINCT path FROM file_tags")
+                    all_indexed = {r[0] for r in cursor.fetchall()}
+                matched_paths = all_indexed - fav_set
+        except Exception as e:
+            if _is_db_closed_or_interrupted(e):
+                return set()
+            logging.error(f"Error excluding favorites: {e}")
 
     # 8. Exclude Artists
     if query.exclude_artists:

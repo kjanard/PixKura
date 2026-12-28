@@ -17,7 +17,7 @@ from PyQt6.QtWidgets import (
     QScrollArea, QFrame, QApplication, QSplitter, QSizePolicy, QComboBox,
     QStackedWidget, QSlider, QLineEdit, QMenu
 )
-from PyQt6.QtCore import Qt, QSize, QPoint, QPointF, QTimer, QRectF, QUrl, QEvent, QObject, QRunnable, QThreadPool, pyqtSignal
+from PyQt6.QtCore import Qt, QSize, QPoint, QPointF, QTimer, QRectF, QUrl, QEvent, QObject, QRunnable, QThreadPool, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import (
     QPixmap, QImage, QPainter, QColor, QFont, QKeySequence, QShortcut,
     QWheelEvent, QMouseEvent, QMovie, QBrush, QPen, QTransform, QDesktopServices, QIcon
@@ -64,17 +64,19 @@ class _LightboxImagePreloader(QRunnable):
         self.signals = _PreloadSignals()
 
     def run(self):
+        img = QImage()
         try:
-            if not self.path or not os.path.exists(self.path):
-                return
-            ext = os.path.splitext(self.path)[1].lower()
-            if ext not in EXT_IMG:
-                return
-            img = QImage(self.path)
-            if not img.isNull():
-                self.signals.loaded.emit(self.gen_id, self.path, img)
+            if self.path and os.path.exists(self.path):
+                ext = os.path.splitext(self.path)[1].lower()
+                if ext in EXT_IMG:
+                    img = QImage(self.path)
         except Exception:
-            pass
+            img = QImage()
+        finally:
+            try:
+                self.signals.loaded.emit(self.gen_id, self.path, img)
+            except Exception:
+                pass
 
 
 def format_time_ms(ms: int) -> str:
@@ -976,6 +978,11 @@ class LightboxViewerDialog(MinimizableDialog):
         self._bind_shortcut("B", self.cycle_background_mode)
         self._bind_shortcut("Ctrl+B", self.cycle_background_mode, allow_in_input=True)
 
+        # Disable autoDefault on all dialog buttons so pressing Enter in input_custom_tag never toggles Favorite
+        for _b in self.findChildren(QPushButton):
+            _b.setAutoDefault(False)
+            _b.setDefault(False)
+
         # Load initial media
         self.update_current_display()
         QTimer.singleShot(0, self._reposition_floating_nav)
@@ -1186,17 +1193,23 @@ class LightboxViewerDialog(MinimizableDialog):
             return cached
         pix = None
         # 1. Fast SQLite file_thumbnails cache lookup (<0.2ms)
+        conn = None
         try:
             import sqlite3
             conn = sqlite3.connect(self.db_file, timeout=1.0)
             row = conn.execute("SELECT image_data FROM file_thumbnails WHERE path = ?", (path,)).fetchone()
-            conn.close()
             if row and row[0]:
                 qimg = QImage.fromData(row[0])
                 if not qimg.isNull():
                     pix = QPixmap.fromImage(qimg)
         except Exception:
             pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
         # 2. Direct fast scaled fallback for static images / video / ugoira
         if (pix is None or pix.isNull()) and os.path.exists(path):
             ext = os.path.splitext(path)[1].lower()
@@ -1254,6 +1267,8 @@ class LightboxViewerDialog(MinimizableDialog):
         for i in range(start, end):
             p = self.file_paths[i]
             btn = QPushButton()
+            btn.setAutoDefault(False)
+            btn.setDefault(False)
             btn.setFixedSize(60, 60)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setToolTip(f"{i + 1}/{total}: {os.path.basename(p)}")
@@ -1298,8 +1313,11 @@ class LightboxViewerDialog(MinimizableDialog):
                 worker.signals.loaded.connect(self._on_preload_ready)
                 pool.start(worker)
 
+    @pyqtSlot(int, str, QImage)
     def _on_preload_ready(self, gen_id: int, path: str, qimg: QImage):
         self._preload_inflight.discard(path)
+        if gen_id != self._preload_gen:
+            return
         if not self.file_paths or qimg.isNull():
             return
         self._preload_cache[path] = qimg
@@ -1673,6 +1691,7 @@ class LightboxViewerDialog(MinimizableDialog):
         if hasattr(self, 'ugoira_timer') and self.ugoira_timer:
             try:
                 self.ugoira_timer.stop()
+                self.ugoira_timer.deleteLater()
             except Exception:
                 pass
             self.ugoira_timer = None
@@ -1680,6 +1699,7 @@ class LightboxViewerDialog(MinimizableDialog):
         if hasattr(self, 'cv2_timer') and self.cv2_timer:
             try:
                 self.cv2_timer.stop()
+                self.cv2_timer.deleteLater()
             except Exception:
                 pass
             self.cv2_timer = None
@@ -1724,6 +1744,7 @@ class LightboxViewerDialog(MinimizableDialog):
 
         if ext in EXT_VID:
             self.current_media_type = 'VIDEO'
+            self.img_view.setText("")
             self.lbl_filename.setText(f"🎬 {filename}")
             self.display_stack.setCurrentIndex(1)
             self.media_bar.setVisible(True)
@@ -1731,13 +1752,19 @@ class LightboxViewerDialog(MinimizableDialog):
 
             vw, vh = 0, 0
             if cv2:
+                cap = None
                 try:
                     cap = cv2.VideoCapture(path)
                     vw = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
                     vh = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-                    cap.release()
                 except Exception:
                     pass
+                finally:
+                    if cap is not None:
+                        try:
+                            cap.release()
+                        except Exception:
+                            pass
             self.current_video_res = f"{vw} × {vh}" if vw > 0 and vh > 0 else "Video"
             self.lbl_resolution.setText(self.current_video_res)
 
@@ -1816,8 +1843,8 @@ class LightboxViewerDialog(MinimizableDialog):
                 self.lbl_filename.setText(f"📦 {filename}")
                 self.display_stack.setCurrentIndex(0)
                 self.media_bar.setVisible(False)
-                pil_img, _ = load_media_thumbnail(path)
-                if pil_img:
+                pil_img, loaded_ftype = load_media_thumbnail(path)
+                if pil_img and loaded_ftype != 'ERROR':
                     from io import BytesIO
                     bio = BytesIO()
                     thumb_img = make_thumbnail_rgb(pil_img, (1920, 1080))
@@ -1826,6 +1853,9 @@ class LightboxViewerDialog(MinimizableDialog):
                     self.lbl_resolution.setText(f"{pil_img.width} × {pil_img.height}")
                     self.img_view.set_image(pix)
                 else:
+                    if pil_img is not None:
+                        try: pil_img.close()
+                        except Exception: pass
                     self.lbl_resolution.setText("Unknown")
                     self.img_view.setText("Cannot preview archive")
 
@@ -1897,8 +1927,8 @@ class LightboxViewerDialog(MinimizableDialog):
                 self.lbl_resolution.setText(f"{pix.width()} × {pix.height()}")
                 self.img_view.set_image(pix)
             else:
-                pil_img, _ = load_media_thumbnail(path)
-                if pil_img:
+                pil_img, loaded_ftype = load_media_thumbnail(path)
+                if pil_img and loaded_ftype != 'ERROR':
                     from io import BytesIO
                     bio = BytesIO()
                     thumb_img = make_thumbnail_rgb(pil_img, (1920, 1080))
@@ -1907,6 +1937,9 @@ class LightboxViewerDialog(MinimizableDialog):
                     self.lbl_resolution.setText(f"{pil_img.width} × {pil_img.height}")
                     self.img_view.set_image(pix)
                 else:
+                    if pil_img is not None:
+                        try: pil_img.close()
+                        except Exception: pass
                     self.lbl_resolution.setText("Unknown Resolution")
                     self.img_view.setText("Cannot preview file")
 
@@ -1967,7 +2000,11 @@ class LightboxViewerDialog(MinimizableDialog):
                     qimg = QImage.fromData(data)
                     if not qimg.isNull():
                         pix = QPixmap.fromImage(qimg)
-                        delay = frame_delays.get(f, frame_delays.get(os.path.basename(f), 100))
+                        raw_delay = frame_delays.get(f, frame_delays.get(os.path.basename(f), 100))
+                        try:
+                            delay = int(raw_delay) if raw_delay is not None else 100
+                        except (TypeError, ValueError):
+                            delay = 100
                         frames.append((pix, max(15, delay)))
                 return frames
         except Exception as e:
@@ -2062,9 +2099,15 @@ class LightboxViewerDialog(MinimizableDialog):
                 self.btn_play_pause.setText("▶")
 
     def on_player_error(self, error, error_string):
+        if self.current_media_type != 'VIDEO':
+            return
+        if not self.file_paths or self.current_idx >= len(self.file_paths):
+            return
+        path = self.file_paths[self.current_idx]
+        if os.path.splitext(path)[1].lower() not in EXT_VID:
+            return
         logging.warning(f"QMediaPlayer error: {error_string} ({error}), attempting OpenCV fallback...")
-        if self.file_paths and self.current_idx < len(self.file_paths):
-            self.start_cv2_video_playback(self.file_paths[self.current_idx])
+        self.start_cv2_video_playback(path)
 
     def start_cv2_video_playback(self, path):
         if not cv2:
@@ -2073,6 +2116,13 @@ class LightboxViewerDialog(MinimizableDialog):
             self.stop_all_playback()
             self.cv2_cap = cv2.VideoCapture(path)
             if not self.cv2_cap.isOpened():
+                try:
+                    self.cv2_cap.release()
+                except Exception:
+                    pass
+                self.cv2_cap = None
+                self.display_stack.setCurrentIndex(0)
+                self.img_view.setText("Cannot play video")
                 return
             fps = self.cv2_cap.get(cv2.CAP_PROP_FPS) or 30.0
             if fps <= 0 or fps > 240:
@@ -2184,6 +2234,9 @@ class LightboxViewerDialog(MinimizableDialog):
                     self.cv2_timer.stop()
                     self.btn_play_pause.setText("▶")
                 else:
+                    if self.cv2_cap and self.cv2_total_frames > 0 and self.cv2_curr_frame >= self.cv2_total_frames - 1:
+                        self.cv2_cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                        self.cv2_curr_frame = 0
                     interval_ms = max(10, int(1000 / (self.cv2_fps * self.SPEEDS[self.speed_idx])))
                     self.cv2_timer.start(interval_ms)
                     self.btn_play_pause.setText("⏸")
@@ -2209,6 +2262,11 @@ class LightboxViewerDialog(MinimizableDialog):
                     self.ugoira_timer.stop()
                     self.btn_play_pause.setText("▶")
                 else:
+                    if self.ugoira_frames and self.ugoira_idx >= len(self.ugoira_frames) - 1:
+                        self.ugoira_idx = 0
+                        self.img_view.update_frame_pixmap(self.ugoira_frames[0][0])
+                        self.slider_timeline.setValue(0)
+                        self.lbl_time.setText(f"Frame 1 / {len(self.ugoira_frames)}")
                     delay = self.ugoira_frames[self.ugoira_idx][1] if self.ugoira_frames else 100
                     self.start_ugoira_timer(delay)
                     self.btn_play_pause.setText("⏸")
@@ -2236,11 +2294,11 @@ class LightboxViewerDialog(MinimizableDialog):
         self.btn_speed.setText(f"{speed}x")
 
         if self.current_media_type == 'VIDEO':
-            if hasattr(self, 'media_player') and self.media_player:
-                self.media_player.setPlaybackRate(speed)
-            elif hasattr(self, 'cv2_timer') and self.cv2_timer and self.cv2_timer.isActive():
+            if hasattr(self, 'cv2_timer') and self.cv2_timer and self.cv2_timer.isActive():
                 interval_ms = max(10, int(1000 / (self.cv2_fps * speed)))
                 self.cv2_timer.setInterval(interval_ms)
+            elif hasattr(self, 'media_player') and self.media_player:
+                self.media_player.setPlaybackRate(speed)
         elif self.current_media_type == 'ANIMATION':
             if self.current_movie:
                 self.current_movie.setSpeed(int(speed * 100))
@@ -2344,6 +2402,8 @@ class LightboxViewerDialog(MinimizableDialog):
                 flow_layout.addWidget(pair)
             else:
                 btn = QPushButton(disp, host_widget)
+                btn.setAutoDefault(False)
+                btn.setDefault(False)
                 btn.setCursor(Qt.CursorShape.PointingHandCursor)
                 btn.setToolTip(tip)
                 btn.setStyleSheet(chip_css)
@@ -2385,19 +2445,24 @@ class LightboxViewerDialog(MinimizableDialog):
             self.current_tags = [c[0] for c in custom_list]
             return
 
-        rating = tags_info.get('rating', 'unknown')
-        if rating == 'general':
-            self.lbl_rating_badge.setText("🟢 SFW / GENERAL (ปลอดภัย)")
-            self.lbl_rating_badge.setStyleSheet("background-color: #064e3b; color: #34d399; border-radius: 6px; padding: 6px; font-weight: bold;")
-        elif rating in ('sensitive', 'ecchi'):
-            self.lbl_rating_badge.setText("⚠️ SENSITIVE / ECCHI (ล่อแหลม)")
-            self.lbl_rating_badge.setStyleSheet("background-color: #78350f; color: #fbbf24; border-radius: 6px; padding: 6px; font-weight: bold;")
-        elif rating in ('questionable', 'explicit', 'r18'):
-            self.lbl_rating_badge.setText("🔞 NSFW / EXPLICIT (18+)")
-            self.lbl_rating_badge.setStyleSheet("background-color: #7f1d1d; color: #f87171; border-radius: 6px; padding: 6px; font-weight: bold;")
-        else:
-            self.lbl_rating_badge.setText(f"⚪ RATING: {html.escape(str(rating).upper())}")
+        has_rating = bool(tags_info) and any(cat in (5, 9) for _, cat, _ in tags_info.get('all', []))
+        if not has_rating:
+            self.lbl_rating_badge.setText("⚪ NOT SCANNED")
             self.lbl_rating_badge.setStyleSheet("background-color: #1f2937; color: #9ca3af; border-radius: 6px; padding: 6px; font-weight: bold;")
+        else:
+            rating = tags_info.get('rating', 'unknown')
+            if rating == 'general':
+                self.lbl_rating_badge.setText("🟢 SFW / GENERAL (ปลอดภัย)")
+                self.lbl_rating_badge.setStyleSheet("background-color: #064e3b; color: #34d399; border-radius: 6px; padding: 6px; font-weight: bold;")
+            elif rating in ('sensitive', 'ecchi'):
+                self.lbl_rating_badge.setText("⚠️ SENSITIVE / ECCHI (ล่อแหลม)")
+                self.lbl_rating_badge.setStyleSheet("background-color: #78350f; color: #fbbf24; border-radius: 6px; padding: 6px; font-weight: bold;")
+            elif rating in ('questionable', 'explicit', 'r18'):
+                self.lbl_rating_badge.setText("🔞 NSFW / EXPLICIT (18+)")
+                self.lbl_rating_badge.setStyleSheet("background-color: #7f1d1d; color: #f87171; border-radius: 6px; padding: 6px; font-weight: bold;")
+            else:
+                self.lbl_rating_badge.setText(f"⚪ RATING: {html.escape(str(rating).upper())}")
+                self.lbl_rating_badge.setStyleSheet("background-color: #1f2937; color: #9ca3af; border-radius: 6px; padding: 6px; font-weight: bold;")
 
         chars = tags_info.get('characters', [])
         if chars:

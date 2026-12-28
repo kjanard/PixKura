@@ -4,8 +4,9 @@ import base64
 import logging
 import threading
 
-DB_FILE = "pixiv_artists.db"
-CONFIG_FILE = "config.json"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_FILE = os.path.join(BASE_DIR, "pixiv_artists.db")
+CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
 
 _CONFIG_LOCK = threading.RLock()
 _SENSITIVE_KEYS = {"pixiv_cookie", "danbooru_api_key", "gelbooru_api_key"}
@@ -124,13 +125,38 @@ def update_app_config(updates: dict, config_path: str = CONFIG_FILE) -> dict:
     with _CONFIG_LOCK:
         current = {}
         if os.path.exists(config_path):
-            try:
-                with open(config_path, "r", encoding="utf-8") as f:
-                    loaded = json.load(f)
-                    if isinstance(loaded, dict):
-                        current = loaded
-            except Exception:
-                current = {}
+            import time as _time
+            loaded = None
+            read_ok = False
+            for attempt in range(3):
+                try:
+                    with open(config_path, "r", encoding="utf-8") as f:
+                        loaded = json.load(f)
+                    read_ok = True
+                    break
+                except json.JSONDecodeError as e:
+                    logging.error(f"Corrupt JSON in {config_path}: {e}")
+                    try:
+                        import shutil as _shutil
+                        _shutil.copy2(config_path, config_path + ".corrupt")
+                    except Exception:
+                        pass
+                    current = {}
+                    read_ok = True
+                    break
+                except FileNotFoundError:
+                    current = {}
+                    read_ok = True
+                    break
+                except OSError as e:
+                    if attempt < 2:
+                        _time.sleep(0.05)
+                    else:
+                        logging.error(f"Cannot read {config_path} to update (aborting overwrite to preserve credentials): {e}")
+            if not read_ok:
+                return dict(updates)
+            if isinstance(loaded, dict):
+                current = loaded
 
         # Merge updates
         for k, v in updates.items():
@@ -171,7 +197,7 @@ MAX_UGOIRA_TOTAL_BYTES = 500 * 1024 * 1024   # 500 MB max uncompressed archive t
 MAX_UGOIRA_FRAMES = 2000                     # Max 2,000 frames per Ugoira archive
 
 # AI Model Configuration
-AI_MODELS_DIR = "models"
+AI_MODELS_DIR = os.path.join(BASE_DIR, "models")
 DEFAULT_TAGGER_MODEL = os.path.join(AI_MODELS_DIR, "model.onnx")
 DEFAULT_TAGGER_MODEL_FP16 = os.path.join(AI_MODELS_DIR, "model_fp16.onnx")
 DEFAULT_TAGS_CSV = os.path.join(AI_MODELS_DIR, "selected_tags.csv")

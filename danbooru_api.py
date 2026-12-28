@@ -3,6 +3,7 @@ import re
 import html
 import json
 import time
+import queue
 import hashlib
 import logging
 import threading
@@ -859,6 +860,7 @@ class DanbooruClient:
         self.username = username.strip()
         self.api_key = api_key.strip()
         self.last_request_time = 0.0
+        self._cooldown_until = 0.0
         self._lock = threading.Lock()
         self._req_lock = threading.Lock()
 
@@ -925,15 +927,24 @@ class DanbooruClient:
             self.session.auth = None
 
     def _wait_rate_limit(self):
-        """Enforce polite rate limiting between requests (thread-safe)."""
-        with self._lock:
-            elapsed = time.time() - self.last_request_time
-            if elapsed < self.delay:
-                time.sleep(self.delay - elapsed)
-            self.last_request_time = time.time()
+        """Enforce polite rate limiting and shared cross-thread cooldown between requests."""
+        while True:
+            with self._lock:
+                now = time.monotonic()
+                wait_cd = self._cooldown_until - now
+                if wait_cd > 0:
+                    sleep_s = min(wait_cd, 0.5)
+                else:
+                    elapsed = time.time() - self.last_request_time
+                    if elapsed < self.delay:
+                        sleep_s = self.delay - elapsed
+                    else:
+                        self.last_request_time = time.time()
+                        return
+            time.sleep(sleep_s)
 
     def _request_with_retry(self, method: str, url: str, params: Optional[Dict] = None, max_retries: int = 3, **kwargs) -> Optional[requests.Response]:
-        """Execute HTTP request with exponential backoff on 429 or transient server errors."""
+        """Execute HTTP request with shared cross-thread backoff on 429/403 or transient server errors."""
         params = params or {}
         backoff = 2.0
 
@@ -943,16 +954,27 @@ class DanbooruClient:
                 with self._req_lock:
                     response = self.session.request(method, url, params=params, timeout=12, **kwargs)
 
-                if response.status_code == 401 and self.session.auth is not None:
-                    logger.warning("Danbooru 401 Unauthorized — invalid username/api_key; falling back to anonymous read.")
-                    try:
-                        response.close()
-                    except Exception:
-                        pass
-                    self.auth_failed = True
-                    self.session.auth = None
-                    self.delay = max(self.delay, 0.75)
-                    continue
+                if response.status_code == 401:
+                    with self._req_lock:
+                        had_auth = self.session.auth is not None
+                        if had_auth:
+                            self.session.auth = None
+                    if had_auth:
+                        logger.warning("Danbooru 401 Unauthorized — invalid username/api_key; falling back to anonymous read.")
+                        try:
+                            response.close()
+                        except Exception:
+                            pass
+                        self.auth_failed = True
+                        with self._lock:
+                            self.delay = max(self.delay, 0.75)
+                        continue
+                    return response
+
+                if response.status_code == 403:
+                    with self._lock:
+                        self._cooldown_until = max(self._cooldown_until, time.monotonic() + 2.0)
+                    return response
 
                 if response.status_code == 429:
                     retry_after = response.headers.get("Retry-After")
@@ -960,12 +982,16 @@ class DanbooruClient:
                         wait_time = float(retry_after) if retry_after else backoff
                     except Exception:
                         wait_time = backoff
+                    wait_time = min(60.0, max(1.0, wait_time))
                     try:
                         response.close()
                     except Exception:
                         pass
+                    with self._lock:
+                        self._cooldown_until = max(self._cooldown_until, time.monotonic() + wait_time)
                     logger.warning(f"Danbooru 429 User Throttled. Waiting {wait_time:.1f}s (Attempt {attempt+1}/{max_retries})")
-                    time.sleep(wait_time)
+                    if attempt < max_retries - 1:
+                        time.sleep(wait_time)
                     backoff *= 2.0
                     continue
 
@@ -976,7 +1002,8 @@ class DanbooruClient:
                     except Exception:
                         pass
                     logger.warning(f"Danbooru server error {code}. Retrying in {backoff:.1f}s...")
-                    time.sleep(backoff)
+                    if attempt < max_retries - 1:
+                        time.sleep(backoff)
                     backoff *= 1.5
                     continue
 
@@ -984,7 +1011,8 @@ class DanbooruClient:
 
             except (requests.ConnectionError, requests.Timeout) as e:
                 logger.warning(f"Network error querying Danbooru: {e}. Retrying in {backoff:.1f}s...")
-                time.sleep(backoff)
+                if attempt < max_retries - 1:
+                    time.sleep(backoff)
                 backoff *= 1.5
 
         return None
@@ -1025,10 +1053,11 @@ class DanbooruClient:
                                 urls = [artist.get("url")]
 
                             matched = False
+                            esc_aid = re.escape(aid)
                             for target_url in urls:
-                                if (re.search(rf'pixiv\.net/(?:users|fanbox/creator|u)/{aid}(?:/|$|\?|#)', target_url) or
-                                    re.search(rf'pixiv\.net/.*[?&]id={aid}(?:&|$|#)', target_url) or
-                                    re.search(rf'pixiv\.me/{aid}(?:/|$|\?|#)', target_url)):
+                                if (re.search(rf'pixiv\.net/(?:users|fanbox/creator|u)/{esc_aid}(?:/|$|\?|#)', target_url) or
+                                    re.search(rf'pixiv\.net/.*[?&]id={esc_aid}(?:&|$|#)', target_url) or
+                                    re.search(rf'pixiv\.me/{esc_aid}(?:/|$|\?|#)', target_url)):
                                     matched = True
                                     break
 
@@ -1058,17 +1087,38 @@ class DanbooruClient:
             f"*pixiv.net*id={aid}*"
         ]
         for pattern in patterns:
-            url = f"{self.SAFEBOORU_URL}/artists.json?search[url_matches]={pattern}"
+            url = f"{self.SAFEBOORU_URL}/artists.json"
+            params = {
+                "search[url_matches]": pattern,
+                "only": "id,name,urls",
+                "limit": 5,
+            }
             res = None
             try:
                 self._wait_rate_limit()
-                res = self.session.get(url, timeout=8)
+                with self._req_lock:
+                    res = self.session.get(url, params=params, timeout=8)
                 if res.status_code == 200:
                     data = res.json()
-                    if isinstance(data, list) and len(data) > 0:
-                        raw_name = data[0].get("name", "")
-                        if raw_name:
-                            return raw_name.replace("_", " ").title()
+                    if isinstance(data, list):
+                        for artist in data:
+                            if not isinstance(artist, dict):
+                                continue
+                            urls = [u.get("url", "") for u in artist.get("urls", []) if isinstance(u, dict)]
+                            if not urls and "url" in artist:
+                                urls = [artist.get("url")]
+                            matched = False
+                            esc_aid = re.escape(aid)
+                            for target_url in urls:
+                                if (re.search(rf'pixiv\.net/(?:users|fanbox/creator|u)/{esc_aid}(?:/|$|\?|#)', target_url) or
+                                    re.search(rf'pixiv\.net/.*[?&]id={esc_aid}(?:&|$|#)', target_url) or
+                                    re.search(rf'pixiv\.me/{esc_aid}(?:/|$|\?|#)', target_url)):
+                                    matched = True
+                                    break
+                            if matched:
+                                raw_name = artist.get("name", "")
+                                if raw_name:
+                                    return raw_name.replace("_", " ").title()
             except Exception as e:
                 logger.debug(f"Error querying Safebooru for ID {aid}: {e}")
             finally:
@@ -1135,8 +1185,8 @@ class DanbooruClient:
                         parsed = res.json()
                         if isinstance(parsed, list):
                             data = parsed
-                    elif res.status_code >= 500 or res.status_code == 429:
-                        raise requests.RequestException(f"Danbooru transient HTTP {res.status_code}")
+                    elif res.status_code in (401, 403, 429) or res.status_code >= 500:
+                        raise requests.RequestException(f"Danbooru HTTP {res.status_code}")
                 finally:
                     if res is not None:
                         try: res.close()
@@ -1225,7 +1275,9 @@ class DanbooruClient:
                         "limit": 100,
                     },
                 )
-                if res and res.status_code == 200:
+                if res is None:
+                    raise requests.RequestException("Danbooru /tags.json request failed after retries")
+                if res.status_code == 200:
                     data = res.json()
                     if isinstance(data, list):
                         for item in data:
@@ -1235,6 +1287,10 @@ class DanbooruClient:
                                 name = str(item.get("name") or "").strip()
                                 if name:
                                     verified.add(name)
+                elif res.status_code in (401, 403, 429) or res.status_code >= 500:
+                    raise requests.RequestException(f"Danbooru /tags.json HTTP {res.status_code}")
+            except requests.RequestException:
+                raise
             except Exception as e:
                 logger.debug(f"Error resolving Danbooru character slugs batch: {e}")
             finally:
@@ -1293,7 +1349,9 @@ class DanbooruClient:
                         "limit": 100,
                     },
                 )
-                if res and res.status_code == 200:
+                if res is None:
+                    raise requests.RequestException("Danbooru /wiki_pages.json request failed after retries")
+                if res.status_code == 200:
                     data = res.json()
                     if isinstance(data, list):
                         for wiki in data:
@@ -1306,6 +1364,10 @@ class DanbooruClient:
                             for q in chunk:
                                 if q in other_names:
                                     matches_by_query[q].append(title)
+                elif res.status_code in (401, 403, 429) or res.status_code >= 500:
+                    raise requests.RequestException(f"Danbooru /wiki_pages.json HTTP {res.status_code}")
+            except requests.RequestException:
+                raise
             except Exception as e:
                 logger.debug(f"Error resolving Danbooru CJK wiki names batch: {e}")
             finally:
@@ -1364,7 +1426,9 @@ class DanbooruClient:
                         "limit": 100,
                     },
                 )
-                if res and res.status_code == 200:
+                if res is None:
+                    raise requests.RequestException("Danbooru /wiki_pages.json copyright request failed after retries")
+                if res.status_code == 200:
                     data = res.json()
                     if isinstance(data, list):
                         for wiki in data:
@@ -1377,6 +1441,10 @@ class DanbooruClient:
                             for q in chunk:
                                 if q in other_names:
                                     matches_by_query[q].append(title)
+                elif res.status_code in (401, 403, 429) or res.status_code >= 500:
+                    raise requests.RequestException(f"Danbooru /wiki_pages.json HTTP {res.status_code}")
+            except requests.RequestException:
+                raise
             except Exception as e:
                 logger.debug(f"Error resolving Danbooru CJK copyright wiki batch: {e}")
             finally:
@@ -1562,6 +1630,7 @@ class GelbooruClient:
         self.request_delay = max(0.0, float(request_delay))
         self._rate_lock = threading.Lock()
         self._last_request_time = 0.0
+        self._cooldown_until = 0.0
         self.auth_failed = False
         self.auth_error_msg = ""
         self.headers = {
@@ -1570,7 +1639,7 @@ class GelbooruClient:
         }
         self._sessions: List[requests.Session] = []
         self._sessions_lock = threading.Lock()
-        self._tls = threading.local()
+        self._session_pool: queue.Queue = queue.Queue()
 
     def _load_credentials(self):
         try:
@@ -1587,24 +1656,52 @@ class GelbooruClient:
         return bool(self.user_id and self.api_key and not self.auth_failed)
 
     def _get_session(self) -> requests.Session:
-        sess = getattr(self._tls, "session", None)
-        if sess is None:
-            sess = requests.Session()
-            sess.headers.update(self.headers)
-            self._tls.session = sess
-            with self._sessions_lock:
-                self._sessions.append(sess)
+        sess = requests.Session()
+        sess.headers.update(self.headers)
+        with self._sessions_lock:
+            self._sessions.append(sess)
         return sess
 
-    def _wait_for_rate_limit(self):
-        if self.request_delay <= 0.0:
+    def _acquire_session(self) -> requests.Session:
+        try:
+            return self._session_pool.get_nowait()
+        except queue.Empty:
+            return self._get_session()
+
+    def _release_session(self, sess: requests.Session):
+        if sess is not None:
+            self._session_pool.put(sess)
+
+    @staticmethod
+    def _interruptible_sleep(seconds: float, cancel_check=None):
+        deadline = time.monotonic() + max(0.0, seconds)
+        while True:
+            if cancel_check and cancel_check():
+                return
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return
+            time.sleep(min(0.2, rem))
+
+    def _wait_for_rate_limit(self, cancel_check=None):
+        if self.request_delay <= 0.0 and self._cooldown_until <= 0.0:
             return
-        with self._rate_lock:
-            now = time.monotonic()
-            elapsed = now - self._last_request_time
-            if elapsed < self.request_delay:
-                time.sleep(self.request_delay - elapsed)
-            self._last_request_time = time.monotonic()
+        while True:
+            if cancel_check and cancel_check():
+                return
+            with self._rate_lock:
+                now = time.monotonic()
+                cd_rem = self._cooldown_until - now
+                if cd_rem > 0:
+                    sleep_s = min(0.2, cd_rem)
+                else:
+                    elapsed = now - self._last_request_time
+                    if elapsed < self.request_delay:
+                        sleep_s = min(0.2, self.request_delay - elapsed)
+                    else:
+                        self._last_request_time = now
+                        return
+            time.sleep(sleep_s)
 
     def _parse_post(self, post: dict) -> Optional[dict]:
         if not isinstance(post, dict):
@@ -1643,72 +1740,82 @@ class GelbooruClient:
             "limit": "1",
         }
 
-        sess = self._get_session()
-        for attempt in range(max_retries):
-            if cancel_check and cancel_check():
-                return self._TRANSIENT_ERROR
-            if self.auth_failed:
-                return self._TRANSIENT_ERROR
-            self._wait_for_rate_limit()
-            res = None
-            try:
-                res = sess.get(self.BASE_URL, params=params, timeout=12)
-                if res.status_code == 200:
-                    try:
-                        data = res.json()
-                    except Exception:
-                        text_snip = (res.text or "")[:160].lower()
-                        if "api" in text_snip and ("auth" in text_snip or "missing" in text_snip or "invalid" in text_snip):
-                            self.auth_failed = True
-                            self.auth_error_msg = "Gelbooru API credentials rejected (invalid user_id / api_key)"
-                        return self._TRANSIENT_ERROR
-                    if isinstance(data, dict) and data.get("success") is False:
-                        msg = str(data.get("message") or "Gelbooru searcher error").strip()
-                        low_msg = msg.lower()
-                        if any(k in low_msg for k in ("auth", "api", "key", "user_id", "missing", "invalid", "denied")):
-                            self.auth_failed = True
-                            self.auth_error_msg = msg
+        sess = self._acquire_session()
+        try:
+            for attempt in range(max_retries):
+                if cancel_check and cancel_check():
+                    return self._TRANSIENT_ERROR
+                if self.auth_failed:
+                    return self._TRANSIENT_ERROR
+                self._wait_for_rate_limit(cancel_check=cancel_check)
+                if cancel_check and cancel_check():
+                    return self._TRANSIENT_ERROR
+                res = None
+                try:
+                    res = sess.get(self.BASE_URL, params=params, timeout=12)
+                    if res.status_code == 200:
+                        try:
+                            data = res.json()
+                        except Exception:
+                            text_snip = (res.text or "")[:160].lower()
+                            if "api" in text_snip and ("auth" in text_snip or "missing" in text_snip or "invalid" in text_snip):
+                                self.auth_failed = True
+                                self.auth_error_msg = "Gelbooru API credentials rejected (invalid user_id / api_key)"
                             return self._TRANSIENT_ERROR
-                        if attempt < max_retries - 1:
-                            time.sleep(2.0 * (attempt + 1))
-                            continue
+                        if isinstance(data, dict) and data.get("success") is False:
+                            msg = str(data.get("message") or "Gelbooru searcher error").strip()
+                            low_msg = msg.lower()
+                            if any(k in low_msg for k in ("auth", "api", "key", "user_id", "missing", "invalid", "denied")):
+                                self.auth_failed = True
+                                self.auth_error_msg = msg
+                                return self._TRANSIENT_ERROR
+                            if attempt < max_retries - 1:
+                                self._interruptible_sleep(2.0 * (attempt + 1), cancel_check)
+                                continue
+                            return self._TRANSIENT_ERROR
+                        posts = None
+                        if isinstance(data, dict):
+                            posts = data.get("post")
+                        elif isinstance(data, list):
+                            posts = data
+                        if isinstance(posts, list) and posts:
+                            return self._parse_post(posts[0])
+                        return None
+                    elif res.status_code in (401, 403):
+                        self.auth_failed = True
+                        self.auth_error_msg = f"Gelbooru API authentication failed (HTTP {res.status_code})"
                         return self._TRANSIENT_ERROR
-                    posts = None
-                    if isinstance(data, dict):
-                        posts = data.get("post")
-                    elif isinstance(data, list):
-                        posts = data
-                    if isinstance(posts, list) and posts:
-                        return self._parse_post(posts[0])
-                    return None
-                elif res.status_code in (401, 403):
-                    self.auth_failed = True
-                    self.auth_error_msg = f"Gelbooru API authentication failed (HTTP {res.status_code})"
-                    return self._TRANSIENT_ERROR
-                elif res.status_code == 429:
-                    with self._rate_lock:
-                        self.request_delay = min(1.0, max(0.25, self.request_delay * 1.5))
-                    wait_s = min(30.0, 5.0 * (2 ** attempt))
-                    logger.warning(f"Gelbooru HTTP 429 — backing off {wait_s:.0f}s (delay={self.request_delay:.2f}s)")
-                    time.sleep(wait_s)
-                    continue
-                elif res.status_code >= 500:
-                    time.sleep(2.0 * (attempt + 1))
-                    continue
-                else:
-                    return self._TRANSIENT_ERROR
-            except requests.RequestException as e:
-                if attempt < max_retries - 1:
-                    time.sleep(1.5 * (attempt + 1))
-                else:
-                    logger.debug(f"Gelbooru MD5 lookup network error ({clean_md5}): {e}")
-            finally:
-                if res is not None:
-                    try:
-                        res.close()
-                    except Exception:
-                        pass
-        return self._TRANSIENT_ERROR
+                    elif res.status_code == 429:
+                        wait_s = min(30.0, 5.0 * (2 ** attempt))
+                        with self._rate_lock:
+                            now = time.monotonic()
+                            if now >= self._cooldown_until:
+                                self.request_delay = min(1.0, max(0.25, self.request_delay * 1.5))
+                                self._cooldown_until = now + wait_s
+                                logger.warning(f"Gelbooru HTTP 429 — backing off {wait_s:.0f}s (delay={self.request_delay:.2f}s)")
+                        if attempt < max_retries - 1:
+                            self._interruptible_sleep(wait_s, cancel_check)
+                        continue
+                    elif res.status_code >= 500:
+                        if attempt < max_retries - 1:
+                            self._interruptible_sleep(2.0 * (attempt + 1), cancel_check)
+                        continue
+                    else:
+                        return self._TRANSIENT_ERROR
+                except requests.RequestException as e:
+                    if attempt < max_retries - 1:
+                        self._interruptible_sleep(1.5 * (attempt + 1), cancel_check)
+                    else:
+                        logger.debug(f"Gelbooru MD5 lookup network error ({clean_md5}): {e}")
+                finally:
+                    if res is not None:
+                        try:
+                            res.close()
+                        except Exception:
+                            pass
+            return self._TRANSIENT_ERROR
+        finally:
+            self._release_session(sess)
 
     def fetch_post_by_md5(self, md5_hex: str, cancel_check=None, max_retries: int = 3) -> Optional[dict]:
         """Looks up a single exact MD5 hash on Gelbooru JSON API. Returns parsed post dict or None."""
@@ -1758,6 +1865,11 @@ class GelbooruClient:
         return results
 
     def close(self):
+        while True:
+            try:
+                self._session_pool.get_nowait()
+            except queue.Empty:
+                break
         with self._sessions_lock:
             for s in self._sessions:
                 try:

@@ -11,13 +11,16 @@ from PyQt6.QtWidgets import (
     QLabel, QMessageBox, QLineEdit, QHBoxLayout, QWidget, QApplication,
     QProgressBar, QCheckBox, QComboBox, QFileDialog, QSlider, QListWidget,
     QGroupBox, QAbstractItemView, QFrame, QScrollArea, QLayout, QSizePolicy,
-    QStyledItemDelegate, QStyle, QAbstractScrollArea, QStyleOptionViewItem, QToolTip
+    QStyledItemDelegate, QStyle, QAbstractScrollArea, QStyleOptionViewItem, QToolTip,
+    QRadioButton, QButtonGroup
 )
-from PyQt6.QtCore import Qt, QUrl, QTimer, QRectF, QRect, QPoint, QSize, QEvent, QThreadPool, QThread, pyqtSignal, QModelIndex
+from PyQt6.QtCore import Qt, QUrl, QTimer, QRectF, QRect, QPoint, QSize, QEvent, QThreadPool, QThread, pyqtSignal, pyqtSlot, QModelIndex
 from PyQt6.QtGui import QDesktopServices, QPainter, QColor, QPixmap, QImage, QIcon, QPen, QBrush, QPainterPath
 
 from config import AppConfig, DB_FILE
-from utils import format_size, show_in_file_manager
+from utils import format_size, show_in_file_manager, safe_single_shot
+
+_DETACHED_COMPONENT_THREADS = set()
 
 class NaturalSortItem(QListWidgetItem):
     sort_mode = 0 
@@ -165,6 +168,35 @@ class MinimizableDialog(QDialog):
             | Qt.WindowType.WindowMaximizeButtonHint
         )
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+
+    def closeEvent(self, event):
+        self._in_close_event = True
+        try:
+            super().closeEvent(event)
+        finally:
+            try:
+                self._in_close_event = False
+            except RuntimeError:
+                pass
+
+    def reject(self):
+        # When invoked from QDialog.closeEvent (via X button / close()) or while hidden,
+        # finish rejecting cleanly via QDialog.reject() without re-entering close().
+        if (
+            getattr(self, "_in_close_event", False)
+            or getattr(self, "_in_close_reject", False)
+            or not self.isVisible()
+        ):
+            super().reject()
+            return
+        self._in_close_reject = True
+        try:
+            self.close()
+        finally:
+            try:
+                self._in_close_reject = False
+            except RuntimeError:
+                pass
 
     def changeEvent(self, event):
         if event.type() == QEvent.Type.WindowStateChange:
@@ -405,6 +437,9 @@ class SearchHelpDialog(MinimizableDialog):
         btn_close.clicked.connect(self.accept)
         footer.addWidget(btn_close)
         layout.addLayout(footer)
+        for _b in self.findChildren(QPushButton):
+            _b.setAutoDefault(False)
+            _b.setDefault(False)
 
     def apply_example(self, query):
         if self.on_apply_query:
@@ -416,17 +451,23 @@ class SearchHelpDialog(MinimizableDialog):
 
 class _DatasetCountWorker(QThread):
     """
-    Background worker that resolves tagged candidate files and NSFW paths
-    without blocking the GUI thread or calling os.path.exists() 268k+ times.
+    Background worker that resolves Dataset Exporter candidate paths using optional
+    Rating filter (`ALL` / `SFW` / `GENERAL` / `SENSITIVE` / `NSFW`) and optional
+    Danbooru-style Character/Series/Tag query (`char:...`, `series:...`, `-tag`, etc.)
+    without blocking the GUI thread.
     """
-    finished = pyqtSignal(list, set)
+    finished = pyqtSignal(int, list)  # req_id, resolved_paths
 
-    def __init__(self, db_file, initial_paths=None):
+    def __init__(self, req_id, db_file, base_paths, rating_mode="SFW", query_text=""):
         super().__init__()
+        self.req_id = int(req_id)
         self.db_file = db_file
-        self.initial_paths = list(initial_paths or [])
+        self.base_paths = list(base_paths or [])
+        self.rating_mode = (rating_mode or "SFW").upper()
+        self.query_text = (query_text or "").strip()
         self._conn = None
         self._is_cancelled = False
+        self.result_paths = []
 
     def stop(self):
         self._is_cancelled = True
@@ -437,39 +478,117 @@ class _DatasetCountWorker(QThread):
             except Exception:
                 pass
 
+    @staticmethod
+    def resolve_dataset_paths(conn, base_paths, rating_mode="SFW", query_text=""):
+        """Synchronously resolves matching paths for a given scope, rating mode, and query."""
+        from query_parser import (
+            parse_search_query, resolve_matching_paths, SearchQuery,
+            NSFW_ALL_FILTER_TAGS, SENSITIVE_ECCHI_TAGS,
+        )
+        cursor = conn.cursor()
+        rating_mode = (rating_mode or "SFW").upper()
+        query_text = (query_text or "").strip()
+
+        # 1. Determine base universe
+        if base_paths:
+            candidates = list(base_paths)
+        else:
+            cursor.execute("SELECT path FROM file_index")
+            candidates = [r[0] for r in cursor.fetchall()]
+            if not candidates:
+                cursor.execute("SELECT DISTINCT path FROM file_tags WHERE tag_name != '__none__' AND category != 99")
+                candidates = [r[0] for r in cursor.fetchall()]
+
+        if not candidates:
+            return []
+
+        # Fast-path: no rating filter and no query text -> return base paths untouched
+        if rating_mode == "ALL" and not query_text:
+            return candidates
+
+        # 2. Apply query_parser if query_text or standard rating filter is active
+        parsed = parse_search_query(query_text) if query_text else None
+        qp_rating = "SFW" if rating_mode == "GENERAL" else rating_mode
+        if parsed is not None:
+            if rating_mode != "ALL":
+                parsed.rating = qp_rating
+            matched = resolve_matching_paths(conn, parsed, active_rating=qp_rating)
+        else:
+            matched = resolve_matching_paths(conn, SearchQuery(), active_rating=qp_rating)
+
+        # Plain keywords inside query_text match filename OR tag_name
+        if parsed is not None and parsed.keywords:
+            kw_sets = []
+            for kw in parsed.keywords:
+                kw_low = kw.lower()
+                cursor.execute(
+                    "SELECT DISTINCT path FROM file_tags WHERE tag_name = ? OR tag_name LIKE ?",
+                    (kw_low, f"%{kw_low}%"),
+                )
+                tag_hits = {r[0] for r in cursor.fetchall()}
+                fn_hits = {p for p in candidates if kw_low in os.path.basename(p).lower()}
+                kw_sets.append(tag_hits | fn_hits)
+            kw_matched = set.intersection(*kw_sets) if kw_sets else set()
+            matched = kw_matched if matched is None else (matched & kw_matched)
+
+        # File type / size filters from query_text
+        if parsed is not None and (parsed.file_types or parsed.min_size or parsed.max_size):
+            filtered_meta = set()
+            for p in candidates:
+                if matched is not None and p not in matched:
+                    continue
+                if parsed.file_types:
+                    ext = os.path.splitext(p)[1].lower().lstrip(".")
+                    if ext not in parsed.file_types:
+                        continue
+                if parsed.min_size or parsed.max_size:
+                    try:
+                        sz = os.path.getsize(p)
+                    except Exception:
+                        continue
+                    if parsed.min_size and sz < parsed.min_size:
+                        continue
+                    if parsed.max_size and sz > parsed.max_size:
+                        continue
+                filtered_meta.add(p)
+            matched = filtered_meta
+
+        # Strict GENERAL rating = SFW minus Sensitive/Ecchi tags
+        if rating_mode == "GENERAL":
+            sens_ph = ",".join(["?"] * len(SENSITIVE_ECCHI_TAGS))
+            cursor.execute(
+                f"SELECT DISTINCT path FROM file_tags WHERE tag_name IN ({sens_ph})",
+                SENSITIVE_ECCHI_TAGS,
+            )
+            sens_set = {r[0] for r in cursor.fetchall()}
+            nsfw_ph = ",".join(["?"] * len(NSFW_ALL_FILTER_TAGS))
+            cursor.execute(
+                f"SELECT DISTINCT path FROM file_tags WHERE tag_name IN ({nsfw_ph})",
+                NSFW_ALL_FILTER_TAGS,
+            )
+            nsfw_set = {r[0] for r in cursor.fetchall()}
+            if matched is not None:
+                matched = matched - sens_set - nsfw_set
+            else:
+                matched = set(candidates) - sens_set - nsfw_set
+
+        if matched is None:
+            return candidates
+        return [p for p in candidates if p in matched]
+
     def run(self):
-        from query_parser import NSFW_ALL_FILTER_TAGS
-        candidates = []
-        nsfw_set = set()
+        resolved = []
         conn = None
         try:
             conn = sqlite3.connect(self.db_file, timeout=10.0)
             self._conn = conn
-            cursor = conn.cursor()
-
-            if self.initial_paths:
-                candidates = self.initial_paths
-            else:
-                # Fast index semi-join on file_index + idx_file_tags_path instead of 7.7M-row scan
-                cursor.execute(
-                    "SELECT path FROM file_index f WHERE EXISTS ("
-                    "SELECT 1 FROM file_tags t WHERE t.path = f.path AND t.tag_name != '__none__' AND t.category != 99)"
+            if not self._is_cancelled:
+                resolved = self.resolve_dataset_paths(
+                    conn, self.base_paths, self.rating_mode, self.query_text
                 )
-                candidates = [r[0] for r in cursor.fetchall()]
-                if not candidates and not self._is_cancelled:
-                    cursor.execute("SELECT DISTINCT path FROM file_tags WHERE tag_name != '__none__' AND category != 99")
-                    candidates = [r[0] for r in cursor.fetchall()]
-
-            if not self._is_cancelled and candidates:
-                nsfw_placeholders = ','.join(['?'] * len(NSFW_ALL_FILTER_TAGS))
-                cursor.execute(
-                    f"SELECT DISTINCT path FROM file_tags WHERE tag_name IN ({nsfw_placeholders})",
-                    NSFW_ALL_FILTER_TAGS
-                )
-                nsfw_set = {r[0] for r in cursor.fetchall()}
         except Exception:
-            if not candidates:
-                candidates = list(self.initial_paths)
+            if not self._is_cancelled and self.rating_mode == "ALL" and not self.query_text:
+                resolved = list(self.base_paths)
         finally:
             self._conn = None
             if conn is not None:
@@ -477,23 +596,34 @@ class _DatasetCountWorker(QThread):
                 except Exception: pass
 
         if not self._is_cancelled:
-            self.finished.emit(candidates, nsfw_set)
+            self.result_paths = list(resolved)
+            self.finished.emit(self.req_id, resolved)
 
 
 class DatasetExporterDialog(MinimizableDialog):
     """
-    One-Click Dataset Exporter for Kohya_ss / Stable Diffusion LoRA / Colab training.
-    Exports images alongside formatted `.txt` tag caption files.
+    One-Click Dataset Exporter & File Copier for Kohya_ss / Stable Diffusion LoRA / Colab training.
+    Supports Multi-Select scope, 5-level Rating filter, Character/Series/Tag query filter,
+    Images+.txt / Copy Images Only / .txt Only modes, Tag Blacklist, and Cancel.
     """
-    def __init__(self, parent=None, file_paths=None, default_dir="", db_file=DB_FILE):
+    def __init__(self, parent=None, file_paths=None, default_dir="", db_file=DB_FILE,
+                 selected_paths=None, initial_mode="DATASET", initial_rating=None, initial_query=""):
         super().__init__(parent)
         self.db_file = db_file or DB_FILE
-        self.initial_file_paths = list(file_paths or [])
+        self.view_file_paths = list(file_paths or [])
+        self.selected_file_paths = list(selected_paths or [])
+        self.initial_file_paths = list(self.selected_file_paths or self.view_file_paths)
         self.output_dir = default_dir or ""
         self.worker = None
+        self._last_exported_dir = ""
+        self._req_counter = 0
+        self._resolved_paths = []
+        self._candidates_loaded = False
+        self._count_worker = None
+        self._is_closing = False
 
-        self.setWindowTitle("📦 Dataset Exporter for LoRA / Colab (ส่งออกรูปภาพพร้อมไฟล์แท็ก .txt)")
-        self.resize(640, 480)
+        self.setWindowTitle("📦 Dataset Exporter & Training Copy (ส่งออกรูปภาพ / ชุดข้อมูลเทรนโมเดล)")
+        self.resize(700, 620)
         self.setStyleSheet("""
             QDialog { background-color: #121216; color: #e5e7eb; }
             QGroupBox {
@@ -505,58 +635,137 @@ class DatasetExporterDialog(MinimizableDialog):
                 color: #60a5fa;
             }
             QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 5px; }
-            QLineEdit {
+            QLineEdit, QComboBox {
                 background-color: #1e1e2a; color: #f3f4f6;
-                border: 1px solid #374151; border-radius: 6px; padding: 6px;
+                border: 1px solid #374151; border-radius: 6px; padding: 6px 8px;
             }
+            QLineEdit:focus, QComboBox:focus { border: 1px solid #3b82f6; }
             QPushButton {
                 background-color: #252538; color: #f3f4f6;
                 border: 1px solid #3b82f6; border-radius: 6px;
                 padding: 7px 14px; font-weight: bold;
             }
             QPushButton:hover { background-color: #3b82f6; color: white; }
+            QPushButton:disabled { background-color: #1a1a22; border-color: #2d2d36; color: #64748b; }
         """)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 16, 16, 16)
-        layout.setSpacing(12)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
 
-        lbl_title = QLabel("📦 Export AI Dataset (รูปภาพ + ไฟล์ Caption .txt สำหรับเทรน LoRA / Colab)")
+        lbl_title = QLabel("📦 Export AI Dataset / Copy Training Images (ไม่แก้ไขไฟล์ต้นฉบับในคลัง)")
         lbl_title.setStyleSheet("font-size: 15px; font-weight: bold; color: #38bdf8;")
         layout.addWidget(lbl_title)
 
-        # Scope & Options Group
-        opt_group = QGroupBox("⚙️ ตั้งค่าการส่งออก (Export Options)")
+        # --- Group 1: Source Scope & Filter Conditions ---
+        filter_group = QGroupBox("🎯 แหล่งที่มาและเงื่อนไขคัดกรอง (Scope && Filter Conditions)")
+        flt_layout = QVBoxLayout(filter_group)
+        flt_layout.setSpacing(8)
+
+        self.scope_group = QButtonGroup(self)
+        self.rb_scope_selected = QRadioButton(f"☑️ เฉพาะภาพที่เลือก ({len(self.selected_file_paths):,} ไฟล์)")
+        self.rb_scope_view = QRadioButton(
+            f"🔎 ภาพทั้งหมดในหน้าปัจจุบัน ({len(self.view_file_paths):,} ไฟล์)"
+            if self.view_file_paths else "📚 ภาพทั้งหมดในคลัง (Entire Library)"
+        )
+        self.scope_group.addButton(self.rb_scope_selected)
+        self.scope_group.addButton(self.rb_scope_view)
+
+        scope_row = QHBoxLayout()
+        scope_row.setSpacing(14)
+        if self.selected_file_paths:
+            self.rb_scope_selected.setChecked(True)
+            scope_row.addWidget(self.rb_scope_selected)
+            if self.view_file_paths and len(self.view_file_paths) != len(self.selected_file_paths):
+                scope_row.addWidget(self.rb_scope_view)
+        else:
+            self.rb_scope_view.setChecked(True)
+            self.rb_scope_selected.setVisible(False)
+            scope_row.addWidget(self.rb_scope_view)
+        scope_row.addStretch()
+        flt_layout.addLayout(scope_row)
+
+        self.rb_scope_selected.toggled.connect(self._schedule_count_refresh)
+        self.rb_scope_view.toggled.connect(self._schedule_count_refresh)
+
+        rating_row = QHBoxLayout()
+        lbl_rat = QLabel("ระดับความปลอดภัย (Rating):")
+        lbl_rat.setFixedWidth(165)
+        rating_row.addWidget(lbl_rat)
+        self.combo_rating = QComboBox()
+        self.combo_rating.addItem("🛡️ SFW Only (General + Sensitive — ปลอดภัยสำหรับ Colab)", "SFW")
+        self.combo_rating.addItem("🟢 General Only (ใสสะอาด 100%)", "GENERAL")
+        self.combo_rating.addItem("🟡 Sensitive / Ecchi Only", "SENSITIVE")
+        self.combo_rating.addItem("🔞 NSFW Only (18+ / Questionable + Explicit)", "NSFW")
+        self.combo_rating.addItem("🌐 All Ratings (ไม่กรองเรท)", "ALL")
+        default_rat = (initial_rating or ("ALL" if self.selected_file_paths else "SFW")).upper()
+        r_idx = self.combo_rating.findData(default_rat)
+        self.combo_rating.setCurrentIndex(r_idx if r_idx >= 0 else 0)
+        self.combo_rating.currentIndexChanged.connect(self._schedule_count_refresh)
+        rating_row.addWidget(self.combo_rating, 1)
+        flt_layout.addLayout(rating_row)
+
+        query_row = QHBoxLayout()
+        lbl_q = QLabel("กรองตัวละคร / ซีรีส์ / แท็ก:")
+        lbl_q.setFixedWidth(165)
+        query_row.addWidget(lbl_q)
+        self.input_filter_query = QLineEdit(initial_query or "")
+        self.input_filter_query.setPlaceholderText("เช่น char:hatsune_miku, series:blue_archive solo -monochrome (เว้นว่าง = ไม่กรองเพิ่ม)")
+        self.input_filter_query.textChanged.connect(self._schedule_count_refresh)
+        query_row.addWidget(self.input_filter_query, 1)
+        flt_layout.addLayout(query_row)
+
+        self.lbl_count = QLabel("⏳ กำลังคำนวณจำนวนไฟล์ที่พร้อมส่งออก...")
+        self.lbl_count.setStyleSheet("color: #34d399; font-weight: bold; font-size: 13px; padding-top: 2px;")
+        flt_layout.addWidget(self.lbl_count)
+
+        layout.addWidget(filter_group)
+
+        # --- Group 2: Export Mode & Caption Options ---
+        opt_group = QGroupBox("⚙️ รูปแบบการส่งออกและการตั้งค่าแท็ก (Export && Caption Options)")
         opt_layout = QVBoxLayout(opt_group)
+        opt_layout.setSpacing(8)
 
-        self.lbl_count = QLabel("")
-        self.lbl_count.setStyleSheet("color: #34d399; font-weight: bold;")
-        opt_layout.addWidget(self.lbl_count)
-
-        self.chk_sfw_only = QCheckBox("🛡️ คัดเฉพาะภาพปลอดภัย (SFW Only - ป้องกันภาพ 18+ หลุดเข้า Google Colab)")
-        self.chk_sfw_only.setChecked(True)
-        self.chk_sfw_only.toggled.connect(self._update_target_count)
-        opt_layout.addWidget(self.chk_sfw_only)
+        mode_row = QHBoxLayout()
+        lbl_mode = QLabel("รูปแบบการส่งออก:")
+        lbl_mode.setFixedWidth(165)
+        mode_row.addWidget(lbl_mode)
+        self.combo_export_mode = QComboBox()
+        self.combo_export_mode.addItem("📦 Images + .txt Captions (ชุดข้อมูลเทรน LoRA / Kohya_ss)", "DATASET")
+        self.combo_export_mode.addItem("🖼️ Copy Images Only (คัดลอกเฉพาะไฟล์ภาพ ไม่สร้าง .txt)", "COPY_ONLY")
+        self.combo_export_mode.addItem("📝 .txt Captions Only (สร้างเฉพาะไฟล์แท็กข้างไฟล์เดิม)", "TXT_ONLY")
+        m_idx = self.combo_export_mode.findData((initial_mode or "DATASET").upper())
+        self.combo_export_mode.setCurrentIndex(m_idx if m_idx >= 0 else 0)
+        self.combo_export_mode.currentIndexChanged.connect(self._on_export_mode_changed)
+        mode_row.addWidget(self.combo_export_mode, 1)
+        opt_layout.addLayout(mode_row)
 
         self.chk_spaces = QCheckBox("🔤 แปลง _ เป็นเว้นวรรค (เช่น hatsune_miku -> hatsune miku สำหรับ Kohya_ss)")
         self.chk_spaces.setChecked(True)
         opt_layout.addWidget(self.chk_spaces)
 
-        self.chk_copy_img = QCheckBox("🖼️ คัดลอกไฟล์รูปภาพไปยังโฟลเดอร์ปลายทางพร้อมไฟล์ .txt")
-        self.chk_copy_img.setChecked(True)
-        opt_layout.addWidget(self.chk_copy_img)
-
-        # Trigger word / prefix
         prefix_row = QHBoxLayout()
-        prefix_row.addWidget(QLabel("Trigger Words (คั่นด้วย ,):"))
+        lbl_pre = QLabel("Trigger Words (คั่นด้วย ,):")
+        lbl_pre.setFixedWidth(165)
+        prefix_row.addWidget(lbl_pre)
         self.input_prefix = QLineEdit()
-        self.input_prefix.setPlaceholderText("เช่น masterpiece, best quality, 1girl (เว้นว่างได้)")
+        self.input_prefix.setPlaceholderText("เช่น miku_lora, masterpiece, best quality (เว้นว่างได้)")
         prefix_row.addWidget(self.input_prefix, 1)
         opt_layout.addLayout(prefix_row)
 
-        # Confidence threshold
+        excl_row = QHBoxLayout()
+        lbl_excl = QLabel("ตัดแท็กที่ไม่เอา (Blacklist):")
+        lbl_excl.setFixedWidth(165)
+        excl_row.addWidget(lbl_excl)
+        self.input_exclude_tags = QLineEdit()
+        self.input_exclude_tags.setPlaceholderText("เช่น watermark, signature, monochrome, comic, speech_bubble (เว้นว่างได้)")
+        excl_row.addWidget(self.input_exclude_tags, 1)
+        opt_layout.addLayout(excl_row)
+
         thresh_row = QHBoxLayout()
-        thresh_row.addWidget(QLabel("ความมั่นใจแท็กขั้นต่ำ (Min Confidence):"))
+        lbl_conf = QLabel("ความมั่นใจแท็กขั้นต่ำ:")
+        lbl_conf.setFixedWidth(165)
+        thresh_row.addWidget(lbl_conf)
         self.slider_conf = QSlider(Qt.Orientation.Horizontal)
         self.slider_conf.setRange(20, 85)
         self.slider_conf.setValue(35)
@@ -567,140 +776,234 @@ class DatasetExporterDialog(MinimizableDialog):
         thresh_row.addWidget(self.lbl_conf_val)
         opt_layout.addLayout(thresh_row)
 
-        # Output dir
         dir_row = QHBoxLayout()
-        dir_row.addWidget(QLabel("โฟลเดอร์ปลายทาง:"))
+        lbl_dir = QLabel("โฟลเดอร์ปลายทาง:")
+        lbl_dir.setFixedWidth(165)
+        dir_row.addWidget(lbl_dir)
         self.input_dir = QLineEdit(self.output_dir)
+        self.input_dir.setPlaceholderText("เลือกโฟลเดอร์สำหรับบันทึกภาพ / Dataset...")
         dir_row.addWidget(self.input_dir, 1)
-        btn_browse = QPushButton("📂 เลือกโฟลเดอร์...")
-        btn_browse.clicked.connect(self.browse_dir)
-        dir_row.addWidget(btn_browse)
+        self.btn_browse = QPushButton("📂 เลือกโฟลเดอร์...")
+        self.btn_browse.clicked.connect(self.browse_dir)
+        dir_row.addWidget(self.btn_browse)
         opt_layout.addLayout(dir_row)
 
         layout.addWidget(opt_group)
 
-        # Progress
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         layout.addWidget(self.progress_bar)
 
-        self.lbl_status = QLabel("พร้อมส่งออก Dataset...")
+        self.lbl_status = QLabel("พร้อมส่งออกข้อมูล...")
         self.lbl_status.setStyleSheet("color: #9ca3af;")
         layout.addWidget(self.lbl_status)
 
-        # Buttons
         btn_row = QHBoxLayout()
-        self.btn_export = QPushButton("🚀 เริ่มส่งออก Dataset (Start Export)")
-        self.btn_export.setStyleSheet("background-color: #059669; color: white; padding: 8px 18px;")
+        self.btn_export = QPushButton("🚀 เริ่มส่งออก Dataset (Images + .txt)")
+        self.btn_export.setStyleSheet("background-color: #059669; border-color: #10b981; color: white; padding: 8px 18px;")
         self.btn_export.clicked.connect(self.start_export)
         btn_row.addWidget(self.btn_export)
+
+        self.btn_cancel = QPushButton("🛑 หยุด (Cancel)")
+        self.btn_cancel.setStyleSheet(
+            "QPushButton { background-color: #991b1b; border-color: #ef4444; color: white; padding: 8px 14px; }"
+            "QPushButton:hover { background-color: #dc2626; }"
+            "QPushButton:disabled { background-color: #1a1a22; border-color: #2d2d36; color: #64748b; }"
+        )
+        self.btn_cancel.setEnabled(False)
+        self.btn_cancel.clicked.connect(self.cancel_export)
+        btn_row.addWidget(self.btn_cancel)
+
+        self.btn_open_out = QPushButton("📂 เปิดโฟลเดอร์ปลายทาง")
+        self.btn_open_out.setVisible(False)
+        self.btn_open_out.clicked.connect(self._open_output_folder)
+        btn_row.addWidget(self.btn_open_out)
+
         btn_row.addStretch()
         btn_close = QPushButton("ปิด (Close)")
         btn_close.clicked.connect(self.close)
         btn_row.addWidget(btn_close)
         layout.addLayout(btn_row)
 
-        self._all_candidates = []
-        self._nsfw_set = set()
-        self._resolved_paths = []
-        self._candidates_loaded = False
-        self._count_worker = None
+        self._filter_debounce = QTimer(self)
+        self._filter_debounce.setSingleShot(True)
+        self._filter_debounce.setInterval(200)
+        self._filter_debounce.timeout.connect(self._start_async_count)
 
-        if 1 <= len(self.initial_file_paths) <= 500:
-            self._resolve_small_batch_sync()
+        self._on_export_mode_changed()
+        for _b in self.findChildren(QPushButton):
+            _b.setAutoDefault(False)
+            _b.setDefault(False)
+        safe_single_shot(0, self, self._start_async_count)
+
+    def _active_base_paths(self):
+        if self.selected_file_paths and self.rb_scope_selected.isChecked():
+            return self.selected_file_paths
+        return self.view_file_paths
+
+    def _on_export_mode_changed(self):
+        mode = self.combo_export_mode.currentData() or "DATASET"
+        uses_captions = (mode != "COPY_ONLY")
+        needs_dir = (mode != "TXT_ONLY")
+        self.chk_spaces.setEnabled(uses_captions)
+        self.input_prefix.setEnabled(uses_captions)
+        self.input_exclude_tags.setEnabled(uses_captions)
+        self.slider_conf.setEnabled(uses_captions)
+        self.input_dir.setEnabled(needs_dir)
+        self.btn_browse.setEnabled(needs_dir)
+        if mode == "COPY_ONLY":
+            self.btn_export.setText("📁 เริ่มคัดลอกไฟล์ภาพ (Copy Images)")
+        elif mode == "TXT_ONLY":
+            self.btn_export.setText("📝 เริ่มสร้างไฟล์แท็ก (.txt Only)")
         else:
-            self.lbl_count.setText("⏳ กำลังคำนวณจำนวนไฟล์ที่พร้อมส่งออก...")
-            QTimer.singleShot(0, self._start_async_count)
+            self.btn_export.setText("🚀 เริ่มส่งออก Dataset (Images + .txt)")
 
-    def _resolve_small_batch_sync(self):
-        """Fast (< 2 ms) indexed lookup when exporting a specific folder or small selection."""
-        from query_parser import NSFW_ALL_FILTER_TAGS
-        self._all_candidates = list(self.initial_file_paths)
-        conn = None
-        try:
-            conn = sqlite3.connect(self.db_file, timeout=5.0)
-            cursor = conn.cursor()
-            path_ph = ','.join(['?'] * len(self._all_candidates))
-            nsfw_ph = ','.join(['?'] * len(NSFW_ALL_FILTER_TAGS))
-            cursor.execute(
-                f"SELECT DISTINCT path FROM file_tags WHERE path IN ({path_ph}) AND tag_name IN ({nsfw_ph})",
-                tuple(self._all_candidates) + tuple(NSFW_ALL_FILTER_TAGS)
-            )
-            self._nsfw_set = {r[0] for r in cursor.fetchall()}
-        except Exception:
-            self._nsfw_set = set()
-        finally:
-            if conn is not None:
-                try: conn.close()
-                except Exception: pass
-        self._candidates_loaded = True
-        self._apply_filter_from_cache()
+    def _schedule_count_refresh(self):
+        self._candidates_loaded = False
+        self._resolved_paths = []
+        self.lbl_count.setText("⏳ กำลังคำนวณจำนวนไฟล์ที่ตรงเงื่อนไข...")
+        self._filter_debounce.start()
 
     def _start_async_count(self):
-        if self._candidates_loaded or not self.isVisible() and self._count_worker is not None:
-            return
         self._stop_count_worker()
-        self._count_worker = _DatasetCountWorker(self.db_file, self.initial_file_paths)
+        self._req_counter += 1
+        req_id = self._req_counter
+        base_paths = self._active_base_paths()
+        rating_mode = self.combo_rating.currentData() or "SFW"
+        query_text = self.input_filter_query.text().strip()
+
+        if base_paths and rating_mode == "ALL" and not query_text:
+            self._on_candidates_loaded(req_id, list(base_paths))
+            return
+
+        self._count_worker = _DatasetCountWorker(
+            req_id, self.db_file, base_paths, rating_mode=rating_mode, query_text=query_text
+        )
         self._count_worker.finished.connect(self._on_candidates_loaded)
         self._count_worker.start()
 
-    def _on_candidates_loaded(self, candidates, nsfw_set):
-        self._all_candidates = candidates
-        self._nsfw_set = nsfw_set
+    @pyqtSlot(int, list)
+    def _on_candidates_loaded(self, req_id, resolved_paths):
+        if req_id != self._req_counter:
+            return
+        self._resolved_paths = list(resolved_paths or [])
         self._candidates_loaded = True
-        self._apply_filter_from_cache()
-
-    def _apply_filter_from_cache(self):
-        if self.chk_sfw_only.isChecked() and self._nsfw_set:
-            nsfw = self._nsfw_set
-            self._resolved_paths = [p for p in self._all_candidates if p not in nsfw]
+        base_paths = self._active_base_paths()
+        if base_paths:
+            self.lbl_count.setText(
+                f"📊 ตรงตามเงื่อนไขพร้อมส่งออก: {len(self._resolved_paths):,} / {len(base_paths):,} ไฟล์"
+            )
         else:
-            self._resolved_paths = list(self._all_candidates)
-        self.lbl_count.setText(f"📊 จำนวนไฟล์ที่จะส่งออก: {len(self._resolved_paths):,} ไฟล์")
-
-    def _update_target_count(self):
-        if self._candidates_loaded:
-            self._apply_filter_from_cache()
-        elif self._count_worker is None or not self._count_worker.isRunning():
-            self._start_async_count()
+            self.lbl_count.setText(f"📊 ตรงตามเงื่อนไขพร้อมส่งออก: {len(self._resolved_paths):,} ไฟล์")
 
     def _stop_count_worker(self):
         w = self._count_worker
+        self._count_worker = None
         if w is not None:
+            try:
+                w.finished.disconnect(self._on_candidates_loaded)
+            except Exception:
+                pass
             if w.isRunning():
                 w.stop()
-                w.wait(300)
-            self._count_worker = None
+                if not w.wait(300):
+                    try:
+                        w.setParent(None)
+                    except Exception:
+                        pass
+                    _DETACHED_COMPONENT_THREADS.add(w)
+                    try:
+                        w.finished.connect(
+                            lambda t=w: (_DETACHED_COMPONENT_THREADS.discard(t), t.deleteLater())
+                        )
+                    except Exception:
+                        pass
+
+    def _cleanup_export_workers(self):
+        self._is_closing = True
+        if hasattr(self, "_filter_debounce"):
+            self._filter_debounce.stop()
+        self._stop_count_worker()
+        if self.worker is not None:
+            try:
+                self.worker.signals.progress.disconnect(self.on_progress)
+            except Exception:
+                pass
+            try:
+                self.worker.signals.finished.disconnect(self.on_finished)
+            except Exception:
+                pass
+            try:
+                self.worker.stop()
+            except Exception:
+                pass
 
     def closeEvent(self, event):
-        self._stop_count_worker()
+        self._cleanup_export_workers()
         super().closeEvent(event)
 
     def reject(self):
-        self._stop_count_worker()
+        self._cleanup_export_workers()
         super().reject()
 
     def browse_dir(self):
-        d = QFileDialog.getExistingDirectory(self, "เลือกโฟลเดอร์สำหรับบันทึก Dataset", self.input_dir.text())
+        d = QFileDialog.getExistingDirectory(self, "เลือกโฟลเดอร์สำหรับบันทึกภาพ / Dataset", self.input_dir.text())
         if d:
             self.input_dir.setText(d)
 
+    def _open_output_folder(self):
+        target = self._last_exported_dir or self.input_dir.text().strip()
+        if target and os.path.isdir(target):
+            QDesktopServices.openUrl(QUrl.fromLocalFile(target))
+
+    def cancel_export(self):
+        if self.worker is not None:
+            self.worker.stop()
+            self.btn_cancel.setEnabled(False)
+            self.lbl_status.setText("🛑 กำลังหยุดการส่งออก...")
+
     def start_export(self):
+        mode = self.combo_export_mode.currentData() or "DATASET"
+        copy_images = (mode in ("DATASET", "COPY_ONLY"))
+        write_captions = (mode in ("DATASET", "TXT_ONLY"))
+
         out_dir = self.input_dir.text().strip()
-        if not out_dir:
-            QMessageBox.warning(self, "แจ้งเตือน", "กรุณาเลือกโฟลเดอร์ปลายทางสำหรับส่งออก Dataset")
+        if copy_images and not out_dir:
+            QMessageBox.warning(self, "แจ้งเตือน", "กรุณาเลือกโฟลเดอร์ปลายทางสำหรับบันทึกไฟล์")
             return
-        if not self._candidates_loaded and self._count_worker is not None and self._count_worker.isRunning():
-            self._count_worker.wait(3000)
+        if hasattr(self, "_filter_debounce"):
+            self._filter_debounce.stop()
+        if not self._candidates_loaded:
+            cw = self._count_worker
+            if cw is not None and cw.isRunning() and cw.wait(4000):
+                self._resolved_paths = list(getattr(cw, "result_paths", []))
+                self._candidates_loaded = True
+            else:
+                self._stop_count_worker()
+                conn = sqlite3.connect(self.db_file, timeout=10.0)
+                try:
+                    self._resolved_paths = _DatasetCountWorker.resolve_dataset_paths(
+                        conn,
+                        self._active_base_paths(),
+                        rating_mode=self.combo_rating.currentData() or "SFW",
+                        query_text=self.input_filter_query.text().strip(),
+                    )
+                    self._candidates_loaded = True
+                finally:
+                    conn.close()
         if not self._resolved_paths:
             QMessageBox.warning(self, "แจ้งเตือน", "ไม่พบไฟล์ที่ตรงตามเงื่อนไขสำหรับส่งออก")
             return
 
         from workers import DatasetExportWorker
         self.btn_export.setEnabled(False)
+        self.btn_cancel.setEnabled(True)
+        self.btn_open_out.setVisible(False)
         self.progress_bar.setValue(0)
-        self.lbl_status.setText("⏳ กำลังส่งออกไฟล์รูปภาพและ .txt captions...")
+        self.lbl_status.setText(
+            "⏳ กำลังคัดลอกไฟล์รูปภาพ..." if mode == "COPY_ONLY" else "⏳ กำลังส่งออกไฟล์รูปภาพและ .txt captions..."
+        )
 
         self.worker = DatasetExportWorker(
             file_paths=self._resolved_paths,
@@ -709,22 +1012,47 @@ class DatasetExporterDialog(MinimizableDialog):
             min_confidence=self.slider_conf.value() / 100.0,
             format_spaces=self.chk_spaces.isChecked(),
             prefix_tags=self.input_prefix.text().strip(),
-            copy_images=self.chk_copy_img.isChecked()
+            copy_images=copy_images,
+            write_captions=write_captions,
+            exclude_tags=self.input_exclude_tags.text().strip(),
         )
         self.worker.signals.progress.connect(self.on_progress)
         self.worker.signals.finished.connect(self.on_finished)
         QThreadPool.globalInstance().start(self.worker)
 
+    @pyqtSlot(int, int, str)
     def on_progress(self, cur, tot, fname):
+        if getattr(self, "_is_closing", False):
+            return
         pct = int((cur / tot) * 100) if tot > 0 else 0
         self.progress_bar.setValue(pct)
-        self.lbl_status.setText(f"กำลังส่งออก ({cur:,}/{tot:,}): {fname}")
+        self.lbl_status.setText(f"กำลังดำเนินการ ({cur:,}/{tot:,}): {fname}")
 
+    @pyqtSlot(int, str)
     def on_finished(self, count, out_dir):
+        if getattr(self, "_is_closing", False):
+            return
+        was_cancelled = bool(self.worker and self.worker.was_cancelled)
+        self.worker = None
         self.btn_export.setEnabled(True)
-        self.progress_bar.setValue(100)
-        self.lbl_status.setText(f"✅ ส่งออกสำเร็จทั้งหมด {count:,} ไฟล์ ไปยัง {out_dir}")
-        QMessageBox.information(self, "ส่งออก Dataset สำเร็จ", f"ส่งออกรูปภาพพร้อมไฟล์แท็ก .txt จำนวน {count:,} ชุด เรียบร้อยแล้ว!")
+        self.btn_cancel.setEnabled(False)
+        self._last_exported_dir = out_dir or ""
+        if out_dir and os.path.isdir(out_dir):
+            self.btn_open_out.setVisible(True)
+
+        if was_cancelled:
+            self.lbl_status.setText(f"🛑 หยุดการส่งออกแล้ว (ดำเนินการไปแล้ว {count:,} ไฟล์)")
+            QMessageBox.information(
+                self, "หยุดการส่งออกแล้ว",
+                f"หยุดการทำงานแล้ว (คัดลอก/ส่งออกไปแล้ว {count:,} ไฟล์)"
+            )
+        else:
+            self.progress_bar.setValue(100)
+            self.lbl_status.setText(f"✅ เสร็จสมบูรณ์ทั้งหมด {count:,} ไฟล์ ไปยัง {out_dir}")
+            QMessageBox.information(
+                self, "ส่งออกข้อมูลสำเร็จ",
+                f"ดำเนินการส่งออก/คัดลอกจำนวน {count:,} ไฟล์ เรียบร้อยแล้ว!\n(ไฟล์ต้นฉบับในคลังเดิมไม่ถูกแก้ไข)"
+            )
 
 
 class DuplicateFinderDialog(MinimizableDialog):
@@ -738,6 +1066,9 @@ class DuplicateFinderDialog(MinimizableDialog):
         self.db_file = db_file or DB_FILE
         self.worker = None
         self.duplicate_groups = []
+        self.deleted_paths = []
+        self.affected_artists = set()
+        self._is_closing = False
 
         self.setWindowTitle("🔍 Duplicate & Similar Artwork Finder (ค้นหาภาพซ้ำด้วย Perceptual dHash)")
         self.resize(820, 620)
@@ -819,6 +1150,9 @@ class DuplicateFinderDialog(MinimizableDialog):
         btn_close.clicked.connect(self.close)
         footer.addWidget(btn_close)
         layout.addLayout(footer)
+        for _b in self.findChildren(QPushButton):
+            _b.setAutoDefault(False)
+            _b.setDefault(False)
 
     def start_scan(self):
         from workers import DuplicateScannerWorker
@@ -837,12 +1171,18 @@ class DuplicateFinderDialog(MinimizableDialog):
         self.worker.signals.finished.connect(self.on_finished)
         QThreadPool.globalInstance().start(self.worker)
 
+    @pyqtSlot(int, int, str)
     def on_progress(self, cur, tot, fname):
+        if getattr(self, "_is_closing", False):
+            return
         pct = int((cur / tot) * 100) if tot > 0 else 0
         self.progress_bar.setValue(pct)
         self.lbl_status.setText(f"กำลังตรวจสอบ ({cur:,}/{tot:,}): {fname}")
 
+    @pyqtSlot(list)
     def on_finished(self, groups):
+        if getattr(self, "_is_closing", False):
+            return
         self.btn_scan.setEnabled(True)
         self.progress_bar.setValue(100)
         self.duplicate_groups = groups or []
@@ -918,22 +1258,69 @@ class DuplicateFinderDialog(MinimizableDialog):
                         cursor.execute("DELETE FROM file_index WHERE path = ?", (p,))
                         cursor.execute("DELETE FROM file_thumbnails WHERE path = ?", (p,))
                         cursor.execute("DELETE FROM file_tags WHERE path = ?", (p,))
+                        self.deleted_paths.append(p)
+                        parent_dir = os.path.dirname(p)
+                        aid = os.path.basename(parent_dir)
+                        if aid:
+                            self.affected_artists.add(aid)
                         row = self.list_results.row(it)
                         self.list_results.takeItem(row)
                         deleted += 1
                     except Exception:
                         pass
+            # Refresh affected folder counts & invalidate covers in thumbnails
+            if self.affected_artists:
+                from config import ALL_MEDIA_EXT
+                for aid in self.affected_artists:
+                    try:
+                        # Find parent folder from deleted paths matching this aid
+                        sample = next((dp for dp in self.deleted_paths if os.path.basename(os.path.dirname(dp)) == aid), None)
+                        pdir = os.path.dirname(sample) if sample else None
+                        if pdir and os.path.isdir(pdir):
+                            st = os.stat(pdir)
+                            cnt = sum(
+                                1 for e in os.scandir(pdir)
+                                if not e.name.startswith('.') and os.path.splitext(e.name)[1].lower() in ALL_MEDIA_EXT
+                            )
+                            cursor.execute(
+                                "UPDATE thumbnails SET image_data = NULL, file_count = ?, folder_mtime = ? WHERE artist_id = ?",
+                                (cnt, st.st_mtime, aid),
+                            )
+                    except Exception:
+                        pass
             conn.commit()
+            if deleted > 0:
+                from database import invalidate_tag_stats_cache
+                invalidate_tag_stats_cache(self.db_file)
         finally:
             if conn is not None:
                 try: conn.close()
                 except Exception: pass
         self.lbl_status.setText(f"🗑️ ลบไฟล์ซ้ำเรียบร้อยแล้ว {deleted} ไฟล์")
 
+    def _cleanup_dup_worker(self):
+        self._is_closing = True
+        if self.worker is not None:
+            try:
+                self.worker.signals.progress.disconnect(self.on_progress)
+            except Exception:
+                pass
+            try:
+                self.worker.signals.finished.disconnect(self.on_finished)
+            except Exception:
+                pass
+            try:
+                self.worker.stop()
+            except Exception:
+                pass
+
     def closeEvent(self, event):
-        if self.worker:
-            self.worker.stop()
+        self._cleanup_dup_worker()
         super().closeEvent(event)
+
+    def reject(self):
+        self._cleanup_dup_worker()
+        super().reject()
 
 
 class FlowLayout(QLayout):
@@ -1250,7 +1637,8 @@ class QuickInspectorPanel(QFrame):
 
         # Tags & Rating from DB
         tags = get_file_tags(active_db, file_path) if file_path else {}
-        rating = (tags or {}).get("rating")
+        has_rating = any(cat in (5, 9) for _, cat, _ in (tags or {}).get("all", []))
+        rating = (tags or {}).get("rating") if has_rating else None
         is_fav = bool((tags or {}).get("is_favorite"))
 
         if rating:
@@ -1408,6 +1796,9 @@ class RelocateLibraryDialog(MinimizableDialog):
         btns.addWidget(btn_cancel)
         btns.addWidget(self.btn_apply)
         layout.addLayout(btns)
+        for _b in self.findChildren(QPushButton):
+            _b.setAutoDefault(False)
+            _b.setDefault(False)
 
     def _browse_new_path(self):
         folder = QFileDialog.getExistingDirectory(self, "เลือกโฟลเดอร์คลังรูปภาพใหม่")
@@ -1465,7 +1856,7 @@ class ThumbnailItemDelegate(QStyledItemDelegate):
         s = self.thumb_size
         return QSize(s + 16, s + 56)
 
-    def paint(self, painter: QPainter, option, index):
+    def paint(self, painter: QPainter, option, index, is_checked: bool = False, show_checkbox: bool = False):
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
@@ -1480,7 +1871,11 @@ class ThumbnailItemDelegate(QStyledItemDelegate):
         # Card background & hover/selection highlight
         path = QPainterPath()
         path.addRoundedRect(QRectF(card), 8.0, 8.0)
-        if is_selected:
+        if is_checked:
+            painter.fillPath(path, QBrush(QColor("#172554")))
+            painter.setPen(QPen(QColor("#3b82f6"), 2.0))
+            painter.drawPath(path)
+        elif is_selected:
             painter.fillPath(path, QBrush(QColor("#1e3a8a")))
             painter.setPen(QPen(QColor("#60a5fa"), 1.5))
             painter.drawPath(path)
@@ -1522,6 +1917,31 @@ class ThumbnailItemDelegate(QStyledItemDelegate):
             painter.drawPixmap(target_rect, pm)
             painter.restore()
 
+        # Multi-Select Checkbox Badge (top-right corner so it NEVER collides with top-left GIF/Play badges)
+        if is_checked or show_checkbox:
+            cb_size = 22
+            cb_rect = QRectF(card.right() - cb_size - 7, card.top() + 8, cb_size, cb_size)
+            cb_path = QPainterPath()
+            cb_path.addRoundedRect(cb_rect, 6.0, 6.0)
+            if is_checked:
+                painter.fillPath(cb_path, QBrush(QColor("#2563eb")))
+                painter.setPen(QPen(QColor("#93c5fd"), 1.5))
+                painter.drawPath(cb_path)
+                chk_pen = QPen(QColor("#ffffff"), 2.3)
+                chk_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                chk_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+                painter.setPen(chk_pen)
+                x0, y0 = cb_rect.left(), cb_rect.top()
+                chk = QPainterPath()
+                chk.moveTo(x0 + 5.5, y0 + 11.5)
+                chk.lineTo(x0 + 9.5, y0 + 15.5)
+                chk.lineTo(x0 + 16.8, y0 + 6.8)
+                painter.drawPath(chk)
+            else:
+                painter.fillPath(cb_path, QBrush(QColor(15, 23, 42, 180)))
+                painter.setPen(QPen(QColor(226, 232, 240, 210), 1.5))
+                painter.drawPath(cb_path)
+
         # Title area (always visible directly beneath thumbnail, clean 2-line wrapping with zero overflow)
         text = index.data(Qt.ItemDataRole.DisplayRole) or ""
         text_top = img_rect.bottom() + 4
@@ -1530,7 +1950,7 @@ class ThumbnailItemDelegate(QStyledItemDelegate):
 
         painter.save()
         painter.setClipRect(text_rect)
-        painter.setPen(QColor("#ffffff" if is_selected else "#e5e7eb"))
+        painter.setPen(QColor("#ffffff" if (is_selected or is_checked) else "#e5e7eb"))
         fm = option.fontMetrics
         max_w = text_rect.width()
         line_h = fm.height()
@@ -1577,6 +1997,7 @@ class VirtualGridView(QAbstractScrollArea):
     clicked = pyqtSignal(QModelIndex)
     doubleClicked = pyqtSignal(QModelIndex)
     zoom_wheel_requested = pyqtSignal(int)
+    selection_changed = pyqtSignal(int)
 
     def __init__(self, parent=None, thumb_size=180):
         super().__init__(parent)
@@ -1588,6 +2009,10 @@ class VirtualGridView(QAbstractScrollArea):
         self._pad = 10
         self._current_row = -1
         self._hover_row = -1
+        self._multi_select_enabled = False
+        self._select_mode = False
+        self._selected_rows = set()
+        self._selection_anchor = -1
         self._delegate = ThumbnailItemDelegate(self, thumb_size=self._thumb_size)
 
         self.setFrameShape(QFrame.Shape.NoFrame)
@@ -1601,7 +2026,7 @@ class VirtualGridView(QAbstractScrollArea):
     # --- QListView drop-in compatibility API ---
     def setModel(self, model):
         if self._model is not None:
-            for sig_name in ("modelReset", "layoutChanged", "rowsInserted", "rowsRemoved", "dataChanged"):
+            for sig_name in ("modelReset", "layoutAboutToBeChanged", "layoutChanged", "rowsInserted", "rowsRemoved", "dataChanged"):
                 try:
                     getattr(self._model, sig_name).disconnect()
                 except Exception:
@@ -1609,14 +2034,94 @@ class VirtualGridView(QAbstractScrollArea):
         self._model = model
         self._current_row = -1
         self._hover_row = -1
+        self._selected_rows.clear()
+        self._selection_anchor = -1
+        self._pending_layout_selected_ids = None
+        self._pending_layout_anchor_id = None
         if self._model is not None:
-            self._model.modelReset.connect(self._on_model_structure_changed)
-            self._model.layoutChanged.connect(self._on_model_structure_changed)
+            self._model.modelReset.connect(self._on_model_reset)
+            self._model.layoutAboutToBeChanged.connect(self._on_model_layout_about_to_change)
+            self._model.layoutChanged.connect(self._on_model_layout_changed)
             self._model.rowsInserted.connect(self._on_model_structure_changed)
             self._model.rowsRemoved.connect(self._on_model_structure_changed)
             self._model.dataChanged.connect(self._on_model_data_changed)
         self._update_scrollbar()
         self.viewport().update()
+
+    # --- Multi-Select API ---
+    def set_multi_select_enabled(self, enabled: bool):
+        self._multi_select_enabled = bool(enabled)
+        if not self._multi_select_enabled:
+            self._select_mode = False
+            if self._selected_rows:
+                self._selected_rows.clear()
+                self._selection_anchor = -1
+                self.selection_changed.emit(0)
+        self.viewport().update()
+
+    def set_select_mode(self, active: bool):
+        if not self._multi_select_enabled:
+            return
+        self._select_mode = bool(active)
+        self.viewport().update()
+
+    def is_select_mode(self) -> bool:
+        return bool(self._select_mode)
+
+    def selected_rows(self):
+        total = self._row_count()
+        return sorted(r for r in self._selected_rows if 0 <= r < total)
+
+    def selected_paths(self):
+        if self._model is None:
+            return []
+        paths = []
+        for r in self.selected_rows():
+            item = self._model.get_item_data(r)
+            if item and item.get('id'):
+                paths.append(item['id'])
+        return paths
+
+    def selected_count(self) -> int:
+        return len(self._selected_rows)
+
+    def select_all(self):
+        if not self._multi_select_enabled:
+            return
+        total = self._row_count()
+        self._selected_rows = set(range(total))
+        if total > 0 and self._selection_anchor < 0:
+            self._selection_anchor = 0
+        self.viewport().update()
+        self.selection_changed.emit(len(self._selected_rows))
+
+    def clear_selection(self):
+        changed = bool(self._selected_rows)
+        self._selected_rows.clear()
+        self._selection_anchor = -1
+        self.viewport().update()
+        if changed:
+            self.selection_changed.emit(0)
+
+    def invert_selection(self):
+        if not self._multi_select_enabled:
+            return
+        total = self._row_count()
+        all_rows = set(range(total))
+        self._selected_rows = all_rows - self._selected_rows
+        self.viewport().update()
+        self.selection_changed.emit(len(self._selected_rows))
+
+    def _on_model_reset(self, *_args):
+        had_sel = bool(self._selected_rows)
+        self._selected_rows.clear()
+        self._selection_anchor = -1
+        self._current_row = -1
+        self._hover_row = -1
+        self._update_scrollbar()
+        self.viewport().update()
+        if had_sel:
+            self.selection_changed.emit(0)
 
     def model(self):
         return self._model
@@ -1778,12 +2283,46 @@ class VirtualGridView(QAbstractScrollArea):
                 return self._model.index(idx, 0)
         return QModelIndex()
 
+    def _on_model_layout_about_to_change(self, *_args):
+        if self._model is not None and self._selected_rows:
+            self._pending_layout_selected_ids = set(self.selected_paths())
+            anchor_item = self._model.get_item_data(self._selection_anchor) if self._selection_anchor >= 0 else None
+            self._pending_layout_anchor_id = anchor_item.get('id') if anchor_item else None
+        else:
+            self._pending_layout_selected_ids = None
+            self._pending_layout_anchor_id = None
+
+    def _on_model_layout_changed(self, *_args):
+        if self._model is not None and self._pending_layout_selected_ids is not None:
+            new_rows = set()
+            if hasattr(self._model, "get_row_by_id"):
+                for pid in self._pending_layout_selected_ids:
+                    r = self._model.get_row_by_id(pid)
+                    if r >= 0:
+                        new_rows.add(r)
+                if self._pending_layout_anchor_id:
+                    self._selection_anchor = self._model.get_row_by_id(self._pending_layout_anchor_id)
+                else:
+                    self._selection_anchor = -1
+            before = len(self._selected_rows)
+            self._selected_rows = new_rows
+            self._pending_layout_selected_ids = None
+            self._pending_layout_anchor_id = None
+            if len(self._selected_rows) != before:
+                self.selection_changed.emit(len(self._selected_rows))
+        self._on_model_structure_changed()
+
     def _on_model_structure_changed(self, *_args):
         total = self._row_count()
         if self._current_row >= total:
             self._current_row = -1
         if self._hover_row >= total:
             self._hover_row = -1
+        if self._selected_rows:
+            before = len(self._selected_rows)
+            self._selected_rows = {r for r in self._selected_rows if 0 <= r < total}
+            if len(self._selected_rows) != before:
+                self.selection_changed.emit(len(self._selected_rows))
         self._update_scrollbar()
         self.viewport().update()
 
@@ -1820,6 +2359,7 @@ class VirtualGridView(QAbstractScrollArea):
         base_opt.font = self.font()
         base_opt.fontMetrics = self.fontMetrics()
 
+        has_any_sel = bool(self._selected_rows)
         for gr in range(first_row, last_row + 1):
             start_i = gr * cols
             end_i = min(total, start_i + cols)
@@ -1836,7 +2376,11 @@ class VirtualGridView(QAbstractScrollArea):
                     state |= QStyle.StateFlag.State_MouseOver
                 opt.state = state
                 idx = self._model.index(i, 0)
-                self._delegate.paint(painter, opt, idx)
+                is_checked = self._multi_select_enabled and (i in self._selected_rows)
+                show_cb = self._multi_select_enabled and (
+                    self._select_mode or has_any_sel or (i == self._hover_row)
+                )
+                self._delegate.paint(painter, opt, idx, is_checked=is_checked, show_checkbox=show_cb)
 
     def viewportEvent(self, event):
         if event.type() == QEvent.Type.ToolTip and self._model is not None:
@@ -1864,14 +2408,57 @@ class VirtualGridView(QAbstractScrollArea):
             self.viewport().update()
         super().leaveEvent(event)
 
+    def _is_point_in_checkbox(self, row: int, pos: QPoint) -> bool:
+        if not self._multi_select_enabled or row < 0:
+            return False
+        cols = self._columns()
+        scroll_y = self.verticalScrollBar().value()
+        rect = self._item_rect(row, cols, scroll_y)
+        card = rect.adjusted(3, 3, -3, -3)
+        cb_hit = QRect(card.right() - 32, card.top() + 4, 30, 30)
+        return cb_hit.contains(pos)
+
     def mousePressEvent(self, event):
         pos = event.position().toPoint()
         idx = self.indexAt(pos)
         if idx.isValid():
-            self._current_row = idx.row()
-            self.viewport().update()
+            row = idx.row()
+            self._current_row = row
+            mods = event.modifiers()
             if event.button() == Qt.MouseButton.LeftButton:
+                if self._multi_select_enabled:
+                    is_ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+                    is_shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+                    hit_cb = self._is_point_in_checkbox(row, pos)
+                    if is_shift:
+                        anchor = self._selection_anchor if self._selection_anchor >= 0 else 0
+                        lo, hi = min(anchor, row), max(anchor, row)
+                        if not is_ctrl:
+                            self._selected_rows = set(range(lo, hi + 1))
+                        else:
+                            self._selected_rows.update(range(lo, hi + 1))
+                        self.viewport().update()
+                        self.selection_changed.emit(len(self._selected_rows))
+                    elif is_ctrl or self._select_mode or hit_cb:
+                        if row in self._selected_rows:
+                            self._selected_rows.discard(row)
+                        else:
+                            self._selected_rows.add(row)
+                        self._selection_anchor = row
+                        self.viewport().update()
+                        self.selection_changed.emit(len(self._selected_rows))
+                    else:
+                        had_sel = bool(self._selected_rows)
+                        if had_sel:
+                            self._selected_rows.clear()
+                            self.selection_changed.emit(0)
+                        self._selection_anchor = row
+                        self.viewport().update()
+                else:
+                    self.viewport().update()
                 self.clicked.emit(idx)
+            elif event.button() == Qt.MouseButton.RightButton:
+                self.viewport().update()
         super().mousePressEvent(event)
 
     def mouseDoubleClickEvent(self, event):
@@ -1879,7 +2466,19 @@ class VirtualGridView(QAbstractScrollArea):
             pos = event.position().toPoint()
             idx = self.indexAt(pos)
             if idx.isValid():
-                self._current_row = idx.row()
+                row = idx.row()
+                if self._multi_select_enabled and (self._select_mode or self._is_point_in_checkbox(row, pos)):
+                    self._current_row = row
+                    if row in self._selected_rows:
+                        self._selected_rows.discard(row)
+                    else:
+                        self._selected_rows.add(row)
+                    self._selection_anchor = row
+                    self.viewport().update()
+                    self.selection_changed.emit(len(self._selected_rows))
+                    event.accept()
+                    return
+                self._current_row = row
                 self.viewport().update()
                 self.doubleClicked.emit(idx)
         super().mouseDoubleClickEvent(event)
@@ -1906,6 +2505,14 @@ class VirtualGridView(QAbstractScrollArea):
             super().keyPressEvent(event)
             return
         key = event.key()
+        mods = event.modifiers()
+        if self._multi_select_enabled:
+            if key == Qt.Key.Key_A and (mods & Qt.KeyboardModifier.ControlModifier):
+                self.select_all()
+                return
+            if key == Qt.Key.Key_Escape and self._selected_rows:
+                self.clear_selection()
+                return
         cols = self._columns()
         cur = self._current_row
         new_row = cur

@@ -13,6 +13,17 @@ from components import MinimizableDialog
 from config import load_app_config, update_app_config
 
 
+_SHARED_DOWNLOAD_POOL = None
+
+
+def _get_shared_download_pool():
+    global _SHARED_DOWNLOAD_POOL
+    if _SHARED_DOWNLOAD_POOL is None:
+        _SHARED_DOWNLOAD_POOL = QThreadPool()
+        _SHARED_DOWNLOAD_POOL.setMaxThreadCount(1)
+    return _SHARED_DOWNLOAD_POOL
+
+
 def parse_batch_download_targets(raw_text: str, default_mode: str = "ILLUST"):
     """
     Parse a multi-line / comma-separated list of Pixiv URLs or numeric IDs into an
@@ -36,6 +47,10 @@ def parse_batch_download_targets(raw_text: str, default_mode: str = "ILLUST"):
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
+        # Strip inline '# comment' before tokenizing so numbers inside comments are never queued
+        line = re.sub(r"\s+#.*$", "", line).strip()
+        if not line:
+            continue
         for token in re.split(r"[\s,]+", line):
             tok = token.strip()
             if not tok or tok.startswith("#"):
@@ -44,6 +59,9 @@ def parse_batch_download_targets(raw_text: str, default_mode: str = "ILLUST"):
             target_id = None
 
             low = tok.lower()
+            m_bm = re.search(r"users/(\d+)", tok, re.IGNORECASE) if ("users/" in low and "bookmark" in low) else None
+            m_il = re.search(r"(?:artworks/|illust_id=)(\d+)", tok, re.IGNORECASE)
+            m_ar = re.search(r"(?:users/|member(?:_illust)?\.php\?(?:.*&)?id=)(\d+)", tok, re.IGNORECASE)
             if low.startswith("artist:"):
                 m = re.search(r"(\d+)", tok)
                 if m:
@@ -56,18 +74,12 @@ def parse_batch_download_targets(raw_text: str, default_mode: str = "ILLUST"):
                 m = re.search(r"(\d+)", tok)
                 if m:
                     mode, target_id = "BOOKMARK", m.group(1)
-            elif "artworks/" in low or "illust_id=" in low:
-                m = re.search(r"(?:artworks/|illust_id=)(\d+)", tok, re.IGNORECASE)
-                if m:
-                    mode, target_id = "ILLUST", m.group(1)
-            elif "users/" in low and "bookmark" in low:
-                m = re.search(r"users/(\d+)", tok, re.IGNORECASE)
-                if m:
-                    mode, target_id = "BOOKMARK", m.group(1)
-            elif "users/" in low or "member.php" in low:
-                m = re.search(r"(?:users/|id=)(\d+)", tok, re.IGNORECASE)
-                if m:
-                    mode, target_id = "ARTIST", m.group(1)
+            elif m_bm:
+                mode, target_id = "BOOKMARK", m_bm.group(1)
+            elif m_il:
+                mode, target_id = "ILLUST", m_il.group(1)
+            elif m_ar:
+                mode, target_id = "ARTIST", m_ar.group(1)
             elif tok.isdigit():
                 mode, target_id = fallback, tok
             else:
@@ -95,8 +107,23 @@ class PixivDownloadDialog(MinimizableDialog):
             self.setWindowIcon(QIcon(icon_path))
 
         self.parent_app = parent
-        self.output_dir = default_dir
+        if (
+            parent is not None
+            and getattr(parent, "current_folder", "")
+            and default_dir
+            and os.path.normcase(os.path.normpath(default_dir))
+            == os.path.normcase(os.path.normpath(parent.current_folder))
+        ):
+            self.output_dir = parent.current_folder
+        else:
+            self.output_dir = default_dir
         self.worker = None
+        self._confirming_close = False
+
+        # Session tracking so partial/cancelled/safety-stopped downloads still sync to the library
+        self._session_downloaded_count = 0
+        self._session_affected_artists = set()
+        self._library_needs_refresh = False
 
         # Batch Queue state
         self.batch_queue = []
@@ -440,6 +467,9 @@ class PixivDownloadDialog(MinimizableDialog):
         self.rb_bookmark.toggled.connect(self.update_ui_state)
         self.update_ui_state()
         self._refresh_queue_badge()
+        for _b in self.findChildren(QPushButton):
+            _b.setAutoDefault(False)
+            _b.setDefault(False)
 
     def _on_tab_changed(self, idx):
         if idx == 1:
@@ -552,6 +582,13 @@ class PixivDownloadDialog(MinimizableDialog):
     def browse_output_dir(self):
         dir_path = QFileDialog.getExistingDirectory(self, "Select Output Directory", self.output_dir)
         if dir_path:
+            if (
+                self.parent_app is not None
+                and getattr(self.parent_app, "current_folder", "")
+                and os.path.normcase(os.path.normpath(dir_path))
+                == os.path.normcase(os.path.normpath(self.parent_app.current_folder))
+            ):
+                dir_path = self.parent_app.current_folder
             self.output_dir = dir_path
             self.dir_input.setText(dir_path)
 
@@ -567,9 +604,7 @@ class PixivDownloadDialog(MinimizableDialog):
         return None
 
     def _get_pool(self):
-        if self.parent_app is not None and hasattr(self.parent_app, "bg_pool"):
-            return self.parent_app.bg_pool
-        return QThreadPool.globalInstance()
+        return _get_shared_download_pool()
 
     def start_download(self):
         if self.worker is not None or self._batch_timer.isActive():
@@ -597,31 +632,29 @@ class PixivDownloadDialog(MinimizableDialog):
         raw_id = self.id_input.text().strip()
 
         target_id = None
-        if "artworks/" in raw_id or "illust_id=" in raw_id:
-            m = re.search(r'(?:artworks/|illust_id=)(\d+)', raw_id)
-            if m:
-                target_id = m.group(1)
-                self.rb_illust.setChecked(True)
-        elif "users/" in raw_id and "bookmark" in raw_id.lower():
-            m = re.search(r'users/(\d+)', raw_id)
-            if m:
-                target_id = m.group(1)
-                self.rb_bookmark.setChecked(True)
-        elif "users/" in raw_id:
-            m = re.search(r'users/(\d+)', raw_id)
-            if m:
-                target_id = m.group(1)
-                if not self.rb_bookmark.isChecked():
-                    self.rb_artist.setChecked(True)
+        m_bm = re.search(r'users/(\d+)', raw_id, re.IGNORECASE) if ("users/" in raw_id.lower() and "bookmark" in raw_id.lower()) else None
+        m_il = re.search(r'(?:artworks/|illust_id=)(\d+)', raw_id, re.IGNORECASE)
+        m_ar = re.search(r'(?:users/|member(?:_illust)?\.php\?(?:.*&)?id=)(\d+)', raw_id, re.IGNORECASE)
+        if m_bm:
+            target_id = m_bm.group(1)
+            self.rb_bookmark.setChecked(True)
+        elif m_il:
+            target_id = m_il.group(1)
+            self.rb_illust.setChecked(True)
+        elif m_ar:
+            target_id = m_ar.group(1)
+            if not self.rb_bookmark.isChecked():
+                self.rb_artist.setChecked(True)
         elif raw_id.isdigit():
             target_id = raw_id
         else:
             digits = re.findall(r'\d+', raw_id)
             if digits:
                 target_id = digits[0]
-            else:
-                QMessageBox.warning(self, "Validation Error", "Please enter a valid numeric Pixiv ID or Pixiv URL.")
-                return
+
+        if not target_id or not target_id.isdigit():
+            QMessageBox.warning(self, "Validation Error", "Please enter a valid numeric Pixiv ID or Pixiv URL.")
+            return
 
         self.id_input.setText(target_id)
 
@@ -681,6 +714,7 @@ class PixivDownloadDialog(MinimizableDialog):
         )
         self.worker.signals.log.connect(self.add_log)
         self.worker.signals.progress.connect(self.update_progress)
+        self.worker.signals.file_saved.connect(self._on_file_saved)
         self.worker.signals.finished.connect(self.download_finished)
         self._get_pool().start(self.worker)
 
@@ -729,8 +763,15 @@ class PixivDownloadDialog(MinimizableDialog):
         )
         self.worker.signals.log.connect(self.add_log)
         self.worker.signals.progress.connect(self.update_progress)
+        self.worker.signals.file_saved.connect(self._on_file_saved)
         self.worker.signals.finished.connect(self.download_finished)
         self._get_pool().start(self.worker)
+
+    def _on_file_saved(self, filepath, artist_id, artist_name):
+        self._session_downloaded_count += 1
+        if artist_id:
+            self._session_affected_artists.add(str(artist_id))
+        self._library_needs_refresh = True
 
     def _disconnect_worker(self):
         if self.worker:
@@ -738,19 +779,31 @@ class PixivDownloadDialog(MinimizableDialog):
             except Exception: pass
             try: self.worker.signals.progress.disconnect(self.update_progress)
             except Exception: pass
+            try: self.worker.signals.file_saved.disconnect(self._on_file_saved)
+            except Exception: pass
             try: self.worker.signals.finished.disconnect(self.download_finished)
             except Exception: pass
         self.worker = None
 
     def _refresh_parent_library(self):
-        if self.parent_app:
-            try:
+        if not self.parent_app:
+            return
+        affected = set(self._session_affected_artists)
+        self._session_affected_artists.clear()
+        self._library_needs_refresh = False
+        try:
+            if hasattr(self.parent_app, "sync_after_download"):
+                self.parent_app.sync_after_download(
+                    affected_artist_ids=affected,
+                    output_dir=self.output_dir,
+                )
+            else:
                 self.parent_app.current_view_mode = None
                 self.parent_app.folders_model.update_data([])
                 self.parent_app.folder_item_map.clear()
                 self.parent_app.refresh_view()
-            except Exception as e:
-                logging.error(f"Error refreshing parent app: {e}")
+        except Exception as e:
+            logging.error(f"Error refreshing parent app: {e}")
 
     def _finish_batch_queue(self):
         total_q = len(self.batch_queue)
@@ -787,7 +840,7 @@ class PixivDownloadDialog(MinimizableDialog):
                 self, "Batch Complete",
                 f"ดาวน์โหลด Batch Queue เสร็จสิ้น!\n\n✅ สำเร็จ: {self.batch_succeeded}\n❌ ล้มเหลว: {self.batch_failed}"
             )
-        if self.batch_succeeded > 0:
+        if self.batch_succeeded > 0 or self._library_needs_refresh:
             self._refresh_parent_library()
 
     def cancel_download(self):
@@ -859,6 +912,10 @@ class PixivDownloadDialog(MinimizableDialog):
         self.set_inputs_enabled(True)
         self.btn_start.setEnabled(True)
         self.btn_cancel.setEnabled(False)
+        if getattr(self, "_confirming_close", False):
+            if self._library_needs_refresh:
+                self._refresh_parent_library()
+            return
         if success:
             self.status_label.setText("Status: Finished Successfully")
             self.progress_bar.setValue(self.progress_bar.maximum())
@@ -883,14 +940,24 @@ class PixivDownloadDialog(MinimizableDialog):
             else:
                 self.status_label.setText("Status: Failed/Stopped")
                 QMessageBox.critical(self, "Error", f"Download failed: {message}")
+            if self._library_needs_refresh:
+                self._refresh_parent_library()
 
     def closeEvent(self, event):
         if self.worker or self._batch_timer.isActive():
-            reply = QMessageBox.question(
-                self, "Exit Confirmation",
-                "A download is currently running. Do you want to stop it and exit?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-            )
+            was_timer_active = self._batch_timer.isActive()
+            remaining_ms = self._batch_timer.remainingTime() if was_timer_active else -1
+            if was_timer_active:
+                self._batch_timer.stop()
+            self._confirming_close = True
+            try:
+                reply = QMessageBox.question(
+                    self, "Exit Confirmation",
+                    "A download is currently running. Do you want to stop it and exit?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+                )
+            finally:
+                self._confirming_close = False
             if reply == QMessageBox.StandardButton.Yes:
                 self.batch_cancelled = True
                 self._batch_timer.stop()
@@ -900,8 +967,14 @@ class PixivDownloadDialog(MinimizableDialog):
                     except Exception:
                         pass
                 self._disconnect_worker()
-                event.accept()
+                if self._library_needs_refresh:
+                    self._refresh_parent_library()
+                super().closeEvent(event)
             else:
+                if was_timer_active and remaining_ms > 0 and not self.batch_cancelled:
+                    self._batch_timer.start(remaining_ms)
                 event.ignore()
         else:
-            event.accept()
+            if self._library_needs_refresh:
+                self._refresh_parent_library()
+            super().closeEvent(event)

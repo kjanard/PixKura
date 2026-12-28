@@ -1182,6 +1182,1349 @@ class TestUIDialogs(unittest.TestCase):
             bat_txt = f.read()
         self.assertIn("splash_launcher.py", bat_txt)
 
+    def test_v35_virtual_grid_multi_select_and_sort_preservation(self):
+        """Verify VirtualGridView multi-select interactions, sort preservation, and checkbox rendering."""
+        from PyQt6.QtCore import Qt, QRect, QPoint, QPointF
+        from PyQt6.QtGui import QImage, QPainter, QMouseEvent, QKeyEvent
+        from PyQt6.QtWidgets import QStyleOptionViewItem
+        from components import VirtualGridView, ThumbnailItemDelegate
+        from models import ThumbnailListModel
+
+        view = VirtualGridView(thumb_size=140)
+        view.resize(700, 400)
+        items = [
+            {"id": f"C:/fake/art_{i:02d}.png", "name": f"art_{i:02d}.png", "type": "FILE", "count": i * 100}
+            for i in range(6)
+        ]
+        model = ThumbnailListModel(items)
+        view.setModel(model)
+
+        # Disabled by default (e.g., Folders view)
+        view.select_all()
+        self.assertEqual(view.selected_count(), 0)
+
+        # Enable multi-select
+        view.set_multi_select_enabled(True)
+        counts = []
+        view.selection_changed.connect(counts.append)
+
+        # Select Mode single-click toggles item
+        view.set_select_mode(True)
+        self.assertTrue(view.is_select_mode())
+        r0_rect = view._item_rect(0, view._columns(), 0)
+        c0 = QPointF(r0_rect.center())
+        ev0 = QMouseEvent(
+            QMouseEvent.Type.MouseButtonPress, c0, c0,
+            Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier
+        )
+        view.mousePressEvent(ev0)
+        self.assertEqual(view.selected_rows(), [0])
+
+        # Shift+Click row 3 selects range 0..3
+        r3_rect = view._item_rect(3, view._columns(), 0)
+        c3 = QPointF(r3_rect.center())
+        ev3 = QMouseEvent(
+            QMouseEvent.Type.MouseButtonPress, c3, c3,
+            Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ShiftModifier
+        )
+        view.mousePressEvent(ev3)
+        self.assertEqual(view.selected_rows(), [0, 1, 2, 3])
+
+        # Ctrl+Click row 1 unselects row 1 -> [0, 2, 3]
+        r1_rect = view._item_rect(1, view._columns(), 0)
+        c1 = QPointF(r1_rect.center())
+        ev1 = QMouseEvent(
+            QMouseEvent.Type.MouseButtonPress, c1, c1,
+            Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ControlModifier
+        )
+        view.mousePressEvent(ev1)
+        self.assertEqual(view.selected_rows(), [0, 2, 3])
+        expected_ids = {"C:/fake/art_00.png", "C:/fake/art_02.png", "C:/fake/art_03.png"}
+        self.assertEqual(set(view.selected_paths()), expected_ids)
+
+        # Sort Name (Z-A) -> exact same files must remain selected!
+        model.sort(1)
+        self.assertEqual(set(view.selected_paths()), expected_ids)
+
+        # Invert selection -> the other 3 files
+        view.invert_selection()
+        self.assertEqual(view.selected_count(), 3)
+        self.assertEqual(
+            set(view.selected_paths()),
+            {"C:/fake/art_01.png", "C:/fake/art_04.png", "C:/fake/art_05.png"}
+        )
+
+        # Ctrl+A selects all 6
+        ev_all = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier)
+        view.keyPressEvent(ev_all)
+        self.assertEqual(view.selected_count(), 6)
+
+        # Esc clears selection
+        ev_esc = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier)
+        view.keyPressEvent(ev_esc)
+        self.assertEqual(view.selected_count(), 0)
+
+        # Model reset clears selection
+        view.select_all()
+        self.assertEqual(view.selected_count(), 6)
+        model.update_data([])
+        self.assertEqual(view.selected_count(), 0)
+
+        # Delegate checkbox painting must succeed cleanly
+        delegate = ThumbnailItemDelegate(thumb_size=140)
+        mdl2 = ThumbnailListModel([{"id": "x.png", "name": "x.png", "type": "FILE"}])
+        canvas = QImage(200, 220, QImage.Format.Format_ARGB32)
+        painter = QPainter(canvas)
+        opt = QStyleOptionViewItem()
+        opt.rect = QRect(0, 0, 160, 200)
+        delegate.paint(painter, opt, mdl2.index(0, 0), is_checked=True, show_checkbox=True)
+        delegate.paint(painter, opt, mdl2.index(0, 0), is_checked=False, show_checkbox=True)
+        painter.end()
+
+    def test_v35_dataset_export_copy_only_exclude_tags_and_cancel(self):
+        """Verify Copy-Only (no .txt, non-destructive), exclude_tags stripping, and Cancel support."""
+        import tempfile
+        import shutil
+        import sqlite3
+        from PIL import Image
+        from database import DatabaseSetup
+        from workers import DatasetExportWorker
+
+        temp_dir = tempfile.mkdtemp()
+        try:
+            src_dir = os.path.join(temp_dir, "vault")
+            os.makedirs(src_dir, exist_ok=True)
+            img1 = os.path.join(src_dir, "001_miku.png")
+            img2 = os.path.join(src_dir, "002_miku.png")
+            Image.new("RGB", (64, 64), (10, 120, 200)).save(img1)
+            Image.new("RGB", (64, 64), (200, 120, 10)).save(img2)
+            with open(img1, "rb") as f:
+                orig_bytes = f.read()
+
+            db_path = os.path.join(temp_dir, "export_v35.db")
+            DatabaseSetup(db_path)
+            conn = sqlite3.connect(db_path)
+            cur = conn.cursor()
+            cur.executemany(
+                "INSERT INTO file_tags (path, tag_name, category, confidence) VALUES (?, ?, ?, ?)",
+                [
+                    (img1, "hatsune_miku", 4, 0.99),
+                    (img1, "vocaloid", 3, 0.98),
+                    (img1, "solo", 0, 0.95),
+                    (img1, "monochrome", 0, 0.92),
+                    (img1, "english_watermark", 0, 0.91),
+                    (img1, "general", 9, 0.99),
+                ],
+            )
+            conn.commit()
+            conn.close()
+
+            # 1. Copy Images Only (no .txt created, byte-identical original preserved)
+            copy_dir = os.path.join(temp_dir, "copy_only")
+            w_copy = DatasetExportWorker(
+                file_paths=[img1, img2],
+                output_dir=copy_dir,
+                db_file=db_path,
+                copy_images=True,
+                write_captions=False,
+            )
+            done_copy = []
+            w_copy.signals.finished.connect(lambda c, d: done_copy.append((c, d)))
+            w_copy.run()
+            self.assertEqual(done_copy, [(2, copy_dir)])
+            self.assertTrue(os.path.exists(os.path.join(copy_dir, "001_miku.png")))
+            self.assertTrue(os.path.exists(os.path.join(copy_dir, "002_miku.png")))
+            self.assertFalse(os.path.exists(os.path.join(copy_dir, "001_miku.txt")))
+            with open(img1, "rb") as f:
+                self.assertEqual(f.read(), orig_bytes)
+
+            # 2. Dataset Export with exclude_tags (matches both space and underscore variants)
+            ds_dir = os.path.join(temp_dir, "dataset_out")
+            w_ds = DatasetExportWorker(
+                file_paths=[img1],
+                output_dir=ds_dir,
+                db_file=db_path,
+                prefix_tags="miku_lora, solo",
+                exclude_tags="monochrome, english watermark",
+                format_spaces=True,
+                copy_images=True,
+                write_captions=True,
+            )
+            w_ds.run()
+            txt_path = os.path.join(ds_dir, "001_miku.txt")
+            self.assertTrue(os.path.exists(txt_path))
+            with open(txt_path, "r", encoding="utf-8") as f:
+                cap = f.read()
+            self.assertIn("miku_lora", cap)
+            self.assertIn("hatsune miku", cap)
+            self.assertNotIn("monochrome", cap)
+            self.assertNotIn("english watermark", cap)
+            # Duplicate "solo" from prefix + DB must appear only once
+            self.assertEqual(cap.split(", ").count("solo"), 1)
+
+            # 3. Cancel support
+            cancel_dir = os.path.join(temp_dir, "cancel_out")
+            w_cancel = DatasetExportWorker(
+                file_paths=[img1, img2],
+                output_dir=cancel_dir,
+                db_file=db_path,
+                copy_images=True,
+                write_captions=False,
+            )
+            w_cancel.stop()
+            done_cancel = []
+            w_cancel.signals.finished.connect(lambda c, d: done_cancel.append((c, d)))
+            w_cancel.run()
+            self.assertTrue(w_cancel.was_cancelled)
+            self.assertEqual(done_cancel[0][0], 0)
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def test_v35_dataset_exporter_5_ratings_query_and_scope(self):
+        """Verify 5-level Rating Filter, Character/Series query filter, and Scope/Mode UI in DatasetExporterDialog."""
+        import tempfile
+        import shutil
+        import sqlite3
+        from database import DatabaseSetup
+        from components import _DatasetCountWorker, DatasetExporterDialog
+
+        temp_dir = tempfile.mkdtemp()
+        try:
+            db_path = os.path.join(temp_dir, "ratings_v35.db")
+            DatabaseSetup(db_path)
+            p_miku_gen = os.path.join(temp_dir, "miku_gen.png")
+            p_miku_sens = os.path.join(temp_dir, "miku_sens.png")
+            p_miku_nsfw = os.path.join(temp_dir, "miku_nsfw.png")
+            p_hutao_gen = os.path.join(temp_dir, "hutao_gen.png")
+            all_paths = [p_miku_gen, p_miku_sens, p_miku_nsfw, p_hutao_gen]
+
+            conn = sqlite3.connect(db_path)
+            cur = conn.cursor()
+            for p in all_paths:
+                cur.execute(
+                    "INSERT INTO file_index (path, filename, parent_folder, mtime, size) VALUES (?, ?, ?, ?, ?)",
+                    (p, os.path.basename(p), temp_dir, 100.0, 2048),
+                )
+            cur.executemany(
+                "INSERT INTO file_tags (path, tag_name, category, confidence) VALUES (?, ?, ?, ?)",
+                [
+                    (p_miku_gen, "hatsune_miku", 4, 0.99),
+                    (p_miku_gen, "vocaloid", 3, 0.98),
+                    (p_miku_gen, "general", 9, 0.99),
+                    (p_miku_gen, "solo", 0, 0.95),
+
+                    (p_miku_sens, "hatsune_miku", 4, 0.99),
+                    (p_miku_sens, "sensitive", 9, 0.95),
+                    (p_miku_sens, "swimsuit", 0, 0.94),
+
+                    (p_miku_nsfw, "hatsune_miku", 4, 0.99),
+                    (p_miku_nsfw, "explicit", 9, 0.99),
+                    (p_miku_nsfw, "nude", 0, 0.98),
+
+                    (p_hutao_gen, "hu_tao_(genshin_impact)", 4, 0.99),
+                    (p_hutao_gen, "genshin_impact", 3, 0.98),
+                    (p_hutao_gen, "general", 9, 0.99),
+                ],
+            )
+            conn.commit()
+
+            # Check all 5 rating modes
+            self.assertEqual(set(_DatasetCountWorker.resolve_dataset_paths(conn, all_paths, "ALL", "")), set(all_paths))
+            self.assertEqual(set(_DatasetCountWorker.resolve_dataset_paths(conn, all_paths, "SFW", "")), {p_miku_gen, p_miku_sens, p_hutao_gen})
+            self.assertEqual(set(_DatasetCountWorker.resolve_dataset_paths(conn, all_paths, "GENERAL", "")), {p_miku_gen, p_hutao_gen})
+            self.assertEqual(set(_DatasetCountWorker.resolve_dataset_paths(conn, all_paths, "SENSITIVE", "")), {p_miku_sens})
+            self.assertEqual(set(_DatasetCountWorker.resolve_dataset_paths(conn, all_paths, "NSFW", "")), {p_miku_nsfw})
+
+            # Combined Character + Rating + Negative tag filter
+            self.assertEqual(
+                set(_DatasetCountWorker.resolve_dataset_paths(conn, all_paths, "SFW", "char:hatsune_miku -swimsuit")),
+                {p_miku_gen},
+            )
+            self.assertEqual(
+                set(_DatasetCountWorker.resolve_dataset_paths(conn, all_paths, "ALL", "series:genshin_impact")),
+                {p_hutao_gen},
+            )
+            conn.close()
+
+            # Verify DatasetExporterDialog UI state in COPY_ONLY & DATASET modes
+            dlg = DatasetExporterDialog(
+                file_paths=all_paths,
+                selected_paths=[p_miku_gen, p_miku_sens],
+                db_file=db_path,
+                initial_mode="COPY_ONLY",
+                initial_rating="ALL",
+            )
+            self.assertTrue(dlg.rb_scope_selected.isEnabled())
+            self.assertTrue(dlg.rb_scope_selected.isChecked())
+            self.assertEqual(dlg.combo_export_mode.currentData(), "COPY_ONLY")
+            self.assertFalse(dlg.slider_conf.isEnabled())
+            self.assertFalse(dlg.input_prefix.isEnabled())
+            self.assertFalse(dlg.input_exclude_tags.isEnabled())
+            self.assertTrue(dlg.input_dir.isEnabled())
+
+            # Switch to TXT_ONLY -> caption enabled, output dir disabled
+            idx_txt = dlg.combo_export_mode.findData("TXT_ONLY")
+            dlg.combo_export_mode.setCurrentIndex(idx_txt)
+            self.assertTrue(dlg.slider_conf.isEnabled())
+            self.assertTrue(dlg.input_exclude_tags.isEnabled())
+            self.assertFalse(dlg.input_dir.isEnabled())
+            dlg.close()
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def test_v35_batch_favorite_and_selection_bar_wiring(self):
+        """Verify batch set_files_favorite and PixivManagerApp selection_bar / btn_select_mode visibility."""
+        import tempfile
+        import shutil
+        from unittest.mock import patch
+        from database import DatabaseSetup, set_files_favorite, is_file_favorite
+        from main import PixivManagerApp
+
+        temp_dir = tempfile.mkdtemp()
+        try:
+            db_path = os.path.join(temp_dir, "fav_v35.db")
+            DatabaseSetup(db_path)
+            p1, p2 = os.path.join(temp_dir, "a.png"), os.path.join(temp_dir, "b.png")
+            cnt = set_files_favorite(db_path, [p1, p2, p1], fav_state=True)
+            self.assertEqual(cnt, 2)
+            self.assertTrue(is_file_favorite(db_path, p1))
+            self.assertTrue(is_file_favorite(db_path, p2))
+            set_files_favorite(db_path, [p1], fav_state=False)
+            self.assertFalse(is_file_favorite(db_path, p1))
+            self.assertTrue(is_file_favorite(db_path, p2))
+
+            with patch.object(PixivManagerApp, "load_config", lambda self: None):
+                win = PixivManagerApp()
+            try:
+                # Initially on Folders -> btn_select_mode hidden, selection_bar hidden
+                self.assertFalse(win.btn_select_mode.isVisibleTo(win))
+                self.assertFalse(win.selection_bar.isVisibleTo(win))
+                self.assertFalse(win.list_folders._multi_select_enabled)
+                self.assertTrue(win.list_files._multi_select_enabled)
+                self.assertTrue(win.list_detail._multi_select_enabled)
+
+                # Switch to page_files and populate mock items
+                win.stacked_widget.setCurrentWidget(win.page_files)
+                win.files_model.update_data([
+                    {"id": p1, "name": "a.png", "type": "FILE"},
+                    {"id": p2, "name": "b.png", "type": "FILE"},
+                ])
+                win._sync_selection_ui_for_current_page()
+                self.assertTrue(win.btn_select_mode.isVisibleTo(win))
+                self.assertFalse(win.selection_bar.isVisibleTo(win))
+
+                # Select all -> selection_bar appears and action buttons enable
+                win.select_all_current_view()
+                self.assertTrue(win.selection_bar.isVisibleTo(win))
+                self.assertIn("2", win.lbl_selection_count.text())
+                self.assertTrue(win.btn_sel_copy.isEnabled())
+                self.assertTrue(win.btn_sel_export.isEnabled())
+                self.assertTrue(win.btn_sel_fav.isEnabled())
+
+                # Clear selection via window-level Escape shortcut -> selection_bar hides without killing workers
+                win.handle_escape_shortcut()
+                self.assertEqual(win.list_files.selected_count(), 0)
+                self.assertFalse(win.selection_bar.isVisibleTo(win))
+
+                # Second Escape when Select Mode is on turns off Select Mode
+                win.btn_select_mode.setChecked(True)
+                self.assertTrue(win.selection_bar.isVisibleTo(win))
+                win.handle_escape_shortcut()
+                self.assertFalse(win.btn_select_mode.isChecked())
+                self.assertFalse(win.selection_bar.isVisibleTo(win))
+            finally:
+                win.close()
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def test_v35_download_db_thumbnails_upsert_and_live_library_sync(self):
+        """Verify downloader upserts thumbnails+file_index, syncs even on cancel/safety-stop, and FolderCacheScanner handles add/modify/delete live."""
+        import tempfile
+        import shutil
+        import sqlite3
+        from unittest.mock import patch, MagicMock
+        from PIL import Image
+        from database import DatabaseSetup
+        from workers import PixivDownloaderWorker, FolderCacheScanner, StreamScanner
+        from download_dialog import PixivDownloadDialog
+        from main import PixivManagerApp
+
+        temp_dir = tempfile.mkdtemp()
+        try:
+            lib_root = os.path.join(temp_dir, "PixivLib")
+            os.makedirs(lib_root, exist_ok=True)
+            db_path = os.path.join(temp_dir, "sync_test.db")
+            DatabaseSetup(db_path)
+
+            # 1. PixivDownloaderWorker.register_file_in_db must upsert artists, file_index, AND thumbnails + emit file_saved
+            art_dir = os.path.join(lib_root, "777888")
+            os.makedirs(art_dir, exist_ok=True)
+            img_path = os.path.join(art_dir, "12345678_p0 - Sky.png")
+            Image.new("RGB", (64, 64), (50, 120, 220)).save(img_path)
+
+            w = PixivDownloaderWorker("ILLUST", "12345678", lib_root + "/", db_file=db_path)
+            saved_events = []
+            w.signals.file_saved.connect(lambda p, a, n: saved_events.append((p, a, n)))
+            w.register_file_in_db(img_path, "777888", "SkyArtist")
+
+            self.assertEqual(w.downloaded_files_count, 1)
+            self.assertIn("777888", w.affected_artists)
+            self.assertEqual(len(saved_events), 1)
+
+            conn = sqlite3.connect(db_path)
+            t_row = conn.execute("SELECT file_count, folder_mtime, image_data FROM thumbnails WHERE artist_id='777888'").fetchone()
+            a_row = conn.execute("SELECT name FROM artists WHERE artist_id='777888'").fetchone()
+            fi_cnt = conn.execute("SELECT COUNT(*) FROM file_index WHERE parent_folder=?", (art_dir,)).fetchone()[0]
+            conn.close()
+            self.assertIsNotNone(t_row)
+            self.assertEqual(t_row[0], 1)
+            self.assertGreater(t_row[1], 0.0)
+            self.assertIsNone(t_row[2])
+            self.assertEqual(a_row[0], "SkyArtist")
+            self.assertEqual(fi_cnt, 1)
+
+            # 2. StreamScanner finds the file even when root uses forward slashes vs backslashes
+            found_files = []
+            sc = StreamScanner(lib_root.replace("\\", "/") + "/", db_path, gen_id=1, use_cache=True)
+            sc.signals.scan_batch.connect(lambda g, b: found_files.extend(b))
+            sc.run()
+            self.assertEqual(len(found_files), 1)
+            self.assertEqual(found_files[0][0], img_path)
+
+            # 3. PixivDownloadDialog calls parent.sync_after_download even when Cancelled after partial download
+            fake_parent = MagicMock()
+            fake_parent.sync_after_download = MagicMock()
+            dlg = PixivDownloadDialog(parent=None, default_dir=lib_root)
+            dlg.parent_app = fake_parent
+            try:
+                dlg._on_file_saved(img_path, "777888", "SkyArtist")
+                with patch("download_dialog.QMessageBox.information"):
+                    dlg.download_finished(False, "Download cancelled by user.")
+                fake_parent.sync_after_download.assert_called_once()
+                call_kwargs = fake_parent.sync_after_download.call_args.kwargs
+                self.assertIn("777888", call_kwargs["affected_artist_ids"])
+            finally:
+                dlg.close()
+
+            # 4. FolderCacheScanner emits folders_removed when a cached folder is deleted on disk
+            conn = sqlite3.connect(db_path)
+            conn.execute("INSERT INTO thumbnails (artist_id, image_data, folder_mtime, file_count, folder_ctime) VALUES ('999000', NULL, 100.0, 1, 100.0)")
+            conn.commit()
+            conn.close()
+
+            removed_lists = []
+            fcs = FolderCacheScanner(lib_root, db_path, gen_id=1)
+            fcs.signals.folders_removed.connect(lambda g, ids: removed_lists.append(ids))
+            fcs.run()
+            self.assertTrue(any("999000" in lst for lst in removed_lists))
+
+            # 5. PixivManagerApp.sync_after_download live-patches new artist folder without wiping existing folders
+            with patch.object(PixivManagerApp, "load_config", lambda self: None):
+                win = PixivManagerApp()
+            try:
+                orig_conn = win.main_db_conn
+                win.main_db_conn = sqlite3.connect(db_path, check_same_thread=False)
+                win.current_folder = lib_root
+                win.folders_model.update_data([{"id": "111", "name": "Old (111)", "type": "FOLDER", "count": 5, "mtime": 1.0, "ctime": 1.0}])
+                win.folder_item_map = {"111": win.folders_model._data[0]}
+                with patch.object(win, "refresh_character_filters"), patch.object(win, "_queue_priority_missing_cover") as mock_cov:
+                    win.sync_after_download(affected_artist_ids={"777888"}, output_dir=lib_root)
+                self.assertIn("111", win.folder_item_map)
+                self.assertIn("777888", win.folder_item_map)
+                self.assertEqual(win.folder_item_map["777888"]["count"], 1)
+                self.assertEqual(win.folder_item_map["777888"]["name"], "SkyArtist (777888)")
+                mock_cov.assert_called_once_with("777888")
+
+                # Verify handle_folders_removed removes deleted folder from model live
+                win.handle_folders_removed(win.scan_gen_id, ["111"])
+                self.assertNotIn("111", win.folder_item_map)
+                self.assertEqual(win.folders_model.rowCount(), 1)
+                win.main_db_conn.close()
+                win.main_db_conn = orig_conn
+            finally:
+                win.close()
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def test_v35_project_wide_audit_fixes(self):
+        """Regression tests for project-wide audit fixes across DB, query parser, scanner, config delta, and dialogs."""
+        import tempfile
+        import shutil
+        import sqlite3
+        from unittest.mock import patch
+        from database import DatabaseSetup, relocate_library_paths, clear_all_ai_tags
+        from query_parser import parse_search_query, resolve_matching_paths
+        from workers import FolderCacheScanner
+        from config import update_app_config, load_app_config
+        from main import PixivManagerApp
+        from components import MinimizableDialog
+        from download_dialog import PixivDownloadDialog
+
+        temp_dir = tempfile.mkdtemp(prefix="pixkura_audit_")
+        try:
+            # 1. FolderCacheScanner deleting folder '123' must NOT touch sibling '1234' in file_index
+            lib_root = os.path.join(temp_dir, "Lib")
+            os.makedirs(os.path.join(lib_root, "1234"), exist_ok=True)
+            db_path = os.path.join(temp_dir, "audit.db")
+            DatabaseSetup(db_path)
+            p_123 = os.path.join(lib_root, "123", "a.png")
+            p_1234 = os.path.join(lib_root, "1234", "b.png")
+            with open(p_1234, "wb") as f:
+                f.write(b"\x89PNG\r\n\x1a\n")
+            conn = sqlite3.connect(db_path)
+            conn.executemany(
+                "INSERT INTO thumbnails (artist_id, image_data, folder_mtime, file_count, folder_ctime) VALUES (?, NULL, 1.0, 1, 1.0)",
+                [("123",), ("1234",)],
+            )
+            conn.executemany(
+                "INSERT INTO file_index (path, filename, parent_folder, mtime, size, ctime) VALUES (?, ?, ?, 1.0, 100, 1.0)",
+                [(p_123, "a.png", os.path.join(lib_root, "123")), (p_1234, "b.png", os.path.join(lib_root, "1234"))],
+            )
+            conn.commit()
+            conn.close()
+
+            FolderCacheScanner(lib_root, db_path, gen_id=1).run()
+            conn = sqlite3.connect(db_path)
+            remaining = {r[0] for r in conn.execute("SELECT path FROM file_index").fetchall()}
+            conn.close()
+            self.assertNotIn(p_123, remaining)
+            self.assertIn(p_1234, remaining)
+
+            # 2. relocate_library_paths single-pass subpath & mixed-slash relocation (no double prefixing!)
+            db_rel = os.path.join(temp_dir, "reloc_sub.db")
+            DatabaseSetup(db_rel)
+            conn = sqlite3.connect(db_rel)
+            conn.executemany(
+                "INSERT INTO file_index (path, filename, parent_folder, mtime, size, ctime) VALUES (?, ?, ?, 1.0, 10, 1.0)",
+                [
+                    ("D:/Art/1001/a.png", "a.png", "D:/Art/1001"),
+                    ("D:\\Art\\1002\\b.png", "b.png", "D:\\Art\\1002"),
+                    ("D:/Art\\1004\\d.png", "d.png", "D:/Art\\1004"),
+                    ("D:/Art_Other/1003/c.png", "c.png", "D:/Art_Other/1003"),
+                ],
+            )
+            conn.commit()
+            conn.close()
+            relocate_library_paths(db_rel, "D:/Art", "D:/Art/Pixiv")
+            conn = sqlite3.connect(db_rel)
+            rel_paths = {r[0] for r in conn.execute("SELECT path FROM file_index").fetchall()}
+            conn.close()
+            self.assertIn("D:/Art/Pixiv/1001/a.png", rel_paths)
+            self.assertIn("D:\\Art\\Pixiv\\1002\\b.png", rel_paths)
+            self.assertIn("D:/Art/Pixiv\\1004\\d.png", rel_paths)
+            self.assertIn("D:/Art_Other/1003/c.png", rel_paths)
+
+            # 3. clear_all_ai_tags handles trailing slashes and mixed '/' vs '\\'
+            db_clr = os.path.join(temp_dir, "clr.db")
+            DatabaseSetup(db_clr)
+            conn = sqlite3.connect(db_clr)
+            conn.executemany(
+                "INSERT INTO file_tags (path, tag_name, category, confidence) VALUES (?, ?, ?, 0.99)",
+                [
+                    ("D:/Pixiv/1/a.png", "solo", 0),
+                    ("D:\\Pixiv\\2\\b.png", "solo", 0),
+                    ("D:/Pixiv/1/a.png", "favorite", 10),
+                    ("D:/Other/3/c.png", "solo", 0),
+                ],
+            )
+            conn.commit()
+            conn.close()
+            deleted_cnt = clear_all_ai_tags(db_clr, preserve_user_tags=True, root_path="D:\\Pixiv\\")
+            self.assertEqual(deleted_cnt, 2)
+            conn = sqlite3.connect(db_clr)
+            left_tags = {(r[0], r[1]) for r in conn.execute("SELECT path, tag_name FROM file_tags").fetchall()}
+            conn.close()
+            self.assertEqual(left_tags, {("D:/Pixiv/1/a.png", "favorite"), ("D:/Other/3/c.png", "solo")})
+
+            # 4. query_parser: -series:, series:a OR series:b, -is:fav (keeps untagged!), and literal '_' escaping
+            q_neg_s = parse_search_query("-series:touhou")
+            self.assertEqual(q_neg_s.include_series, [])
+            self.assertIn("touhou", q_neg_s.exclude_tags)
+
+            q_or_s = parse_search_query("series:touhou OR series:vocaloid")
+            self.assertEqual(q_or_s.include_series, [])
+            self.assertEqual(q_or_s.or_tag_groups, [["touhou", "vocaloid"]])
+
+            q_sz0 = parse_search_query("size:>0")
+            self.assertEqual(q_sz0.min_size, 0)
+
+            db_qp = os.path.join(temp_dir, "qp.db")
+            DatabaseSetup(db_qp)
+            conn = sqlite3.connect(db_qp)
+            conn.executemany(
+                "INSERT INTO file_index (path, filename, parent_folder, mtime, size, ctime) VALUES (?, ?, ?, 1.0, 10, 1.0)",
+                [
+                    ("C:/v/fav.png", "fav.png", "C:/v"),
+                    ("C:/v/untagged.png", "untagged.png", "C:/v"),
+                    ("C:/v/raiden_exact.png", "raiden_exact.png", "C:/v"),
+                    ("C:/v/raiden_fake.png", "raiden_fake.png", "C:/v"),
+                ],
+            )
+            conn.executemany(
+                "INSERT INTO file_tags (path, tag_name, category, confidence) VALUES (?, ?, ?, 0.99)",
+                [
+                    ("C:/v/fav.png", "favorite", 10),
+                    ("C:/v/raiden_exact.png", "raiden_shogun", 4),
+                    ("C:/v/raiden_fake.png", "raidenXshogun", 4),
+                ],
+            )
+            conn.commit()
+            not_fav = resolve_matching_paths(conn, parse_search_query("-is:fav"))
+            self.assertIn("C:/v/untagged.png", not_fav)
+            self.assertNotIn("C:/v/fav.png", not_fav)
+            char_res = resolve_matching_paths(conn, parse_search_query("char:raiden_shogun"))
+            self.assertEqual(char_res, {"C:/v/raiden_exact.png"})
+            conn.close()
+
+            # 5. PixivManagerApp.save_config() persists ONLY delta keys without reverting dialog-saved credentials
+            cfg_path = os.path.join(temp_dir, "cfg.json")
+            update_app_config({"last_folder": "D:/Old", "thumb_size": 160}, config_path=cfg_path)
+            with patch.object(PixivManagerApp, "load_config", lambda self: None):
+                win = PixivManagerApp()
+            try:
+                win.config = {"last_folder": "D:/Old", "thumb_size": 160, "pixiv_cookie": ""}
+                update_app_config({"pixiv_cookie": "NEW_SECRET_COOKIE", "gelbooru_api_key": "NEW_GEL_KEY"}, config_path=cfg_path)
+                with patch("main.update_app_config", side_effect=lambda upd: update_app_config(upd, config_path=cfg_path)):
+                    win.config["thumb_size"] = 200
+                    win.save_config()
+                reloaded = load_app_config(config_path=cfg_path)
+                self.assertEqual(reloaded.get("thumb_size"), 200)
+                self.assertEqual(reloaded.get("pixiv_cookie"), "NEW_SECRET_COOKIE")
+                self.assertEqual(reloaded.get("gelbooru_api_key"), "NEW_GEL_KEY")
+
+                # char_filter extraction with nested parentheses
+                win.char_filter.addItem(
+                    "Raiden Shogun (Genshin Impact) (raiden_shogun_(genshin_impact))",
+                    "raiden_shogun_(genshin_impact)",
+                )
+                win.char_filter.setCurrentIndex(0)
+                win.char_filter.setEditText("Raiden Shogun (Genshin Impact) (raiden_shogun_(genshin_impact))")
+                self.assertEqual(win._get_selected_character_filter(), "raiden_shogun_(genshin_impact)")
+            finally:
+                win.close()
+
+            # 6. MinimizableDialog.reject() invokes closeEvent (Escape never bypasses cleanup)
+            dlg = PixivDownloadDialog(default_dir=temp_dir)
+            closed_flags = []
+            orig_ce = dlg.closeEvent
+            def _wrapped_ce(ev):
+                closed_flags.append(True)
+                orig_ce(ev)
+            dlg.closeEvent = _wrapped_ce
+            dlg.show()
+            dlg.reject()
+            self.assertEqual(closed_flags, [True])
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def test_v35_all_minimizable_dialogs_exec_close_and_reject(self):
+        """Verify EVERY MinimizableDialog subclass exits modal exec() cleanly on .reject() and .close(), and preserves exit confirmations."""
+        import tempfile
+        import shutil
+        from types import SimpleNamespace
+        from PIL import Image
+        from PyQt6.QtCore import QTimer
+        from PyQt6.QtWidgets import QDialog, QMessageBox
+        from database import DatabaseSetup
+        from components import (
+            SearchHelpDialog, RelocateLibraryDialog, DatasetExporterDialog, DuplicateFinderDialog
+        )
+        from download_dialog import PixivDownloadDialog
+        from ai_tag_dialog import AiTagDialog
+        from dashboard_dialog import DashboardDialog
+        from lightbox_viewer import LightboxViewerDialog
+
+        temp_dir = tempfile.mkdtemp(prefix="pixkura_exec_close_")
+        try:
+            db_path = os.path.join(temp_dir, "exec_test.db")
+            DatabaseSetup(db_path)
+            img_path = os.path.join(temp_dir, "sample.png")
+            Image.new("RGB", (64, 64), (100, 150, 220)).save(img_path)
+
+            empty_analytics = {
+                "total_files": 0, "total_size_bytes": 0, "total_folders": 0,
+                "tagged_files": 0, "untagged_files": 0, "favorite_count": 0,
+                "original_count": 0, "rating_breakdown": {"general": 0, "sensitive": 0, "questionable": 0, "explicit": 0, "unrated": 0},
+                "file_types": {}, "top_characters": [], "top_series": [], "top_artists": [],
+                "top_tags": [], "custom_tags": [], "scan_coverage_pct": 0.0,
+            }
+
+            def run_modal_check(label, make_dlg, action_name, post_exec_check=None):
+                dlg = make_dlg()
+                timed_out = []
+
+                def _failsafe():
+                    timed_out.append(label)
+                    try:
+                        QDialog.reject(dlg)
+                    except RuntimeError:
+                        pass
+
+                failsafe = QTimer()
+                failsafe.setSingleShot(True)
+                failsafe.timeout.connect(_failsafe)
+                failsafe.start(2000)
+
+                def _fire():
+                    try:
+                        getattr(dlg, action_name)()
+                    except RuntimeError:
+                        pass
+
+                QTimer.singleShot(25, _fire)
+                res = dlg.exec()
+                failsafe.stop()
+                self.assertEqual(timed_out, [], f"{label} ({action_name}) hung inside exec()!")
+                self.assertEqual(res, QDialog.DialogCode.Rejected, f"{label} ({action_name}) did not return Rejected")
+                if post_exec_check is not None:
+                    post_exec_check(dlg)
+
+            with (
+                patch("ai_tag_dialog.DB_FILE", db_path),
+                patch("ai_tag_dialog.load_app_config", return_value={}),
+                patch("ai_tag_dialog.update_app_config", return_value={}),
+                patch("download_dialog.load_app_config", return_value={}),
+                patch("download_dialog.update_app_config", return_value={}),
+                patch("dashboard_dialog.get_dashboard_analytics", return_value=empty_analytics),
+            ):
+                factories = [
+                    ("SearchHelpDialog", lambda: SearchHelpDialog(), None),
+                    ("RelocateLibraryDialog", lambda: RelocateLibraryDialog(current_root=temp_dir, db_file=db_path),
+                     lambda d: self.assertIsNone(d.new_root_selected)),
+                    ("DatasetExporterDialog", lambda: DatasetExporterDialog(file_paths=[], db_file=db_path), None),
+                    ("DuplicateFinderDialog", lambda: DuplicateFinderDialog(root_path=temp_dir, db_file=db_path),
+                     lambda d: self.assertEqual(d.deleted_paths, [])),
+                    ("PixivDownloadDialog", lambda: PixivDownloadDialog(default_dir=temp_dir), None),
+                    ("AiTagDialog", lambda: AiTagDialog(initial_root_path=temp_dir), None),
+                    ("DashboardDialog", lambda: DashboardDialog(db_file=db_path), None),
+                    ("LightboxViewerDialog", lambda: LightboxViewerDialog([img_path], current_index=0), None),
+                ]
+                for label, factory, post_cb in factories:
+                    for action in ("reject", "close"):
+                        run_modal_check(label, factory, action, post_exec_check=post_cb)
+
+                # Active worker confirmation: No keeps dialog open (and AiTagDialog stopwatch running!), Yes closes cleanly
+                dl_dlg = PixivDownloadDialog(default_dir=temp_dir)
+                dl_stopped = []
+                dl_dlg.worker = SimpleNamespace(
+                    stop=lambda: dl_stopped.append(True),
+                    signals=SimpleNamespace(
+                        log=SimpleNamespace(disconnect=lambda *a: None),
+                        progress=SimpleNamespace(disconnect=lambda *a: None),
+                        file_saved=SimpleNamespace(disconnect=lambda *a: None),
+                        finished=SimpleNamespace(disconnect=lambda *a: None),
+                    ),
+                )
+                dl_timed_out = []
+                dl_fs = QTimer()
+                dl_fs.setSingleShot(True)
+                dl_fs.timeout.connect(lambda: (dl_timed_out.append(True), QDialog.reject(dl_dlg)))
+                dl_fs.start(2000)
+
+                dl_steps = []
+                def _dl_seq():
+                    # First attempt: user clicks No -> dialog must stay visible!
+                    with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
+                        dl_dlg.reject()
+                    dl_steps.append(("after_no_visible", dl_dlg.isVisible()))
+                    # Second attempt: user clicks Yes -> worker stops & exec() exits cleanly!
+                    with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+                        dl_dlg.reject()
+                    dl_steps.append(("after_yes_stopped", bool(dl_stopped)))
+
+                QTimer.singleShot(25, _dl_seq)
+                dl_res = dl_dlg.exec()
+                dl_fs.stop()
+                self.assertEqual(dl_timed_out, [])
+                self.assertEqual(dl_res, QDialog.DialogCode.Rejected)
+                self.assertEqual(dl_steps, [("after_no_visible", True), ("after_yes_stopped", True)])
+
+                ai_dlg = AiTagDialog(initial_root_path=temp_dir)
+                ai_stopped = []
+                ai_dlg.timer_stopwatch.start(1000)
+                ai_dlg.worker = SimpleNamespace(
+                    running=True,
+                    stop=lambda: ai_stopped.append(True),
+                    signals=SimpleNamespace(
+                        progress=SimpleNamespace(disconnect=lambda *a: None),
+                        item_tagged=SimpleNamespace(disconnect=lambda *a: None),
+                        log=SimpleNamespace(disconnect=lambda *a: None),
+                        finished=SimpleNamespace(disconnect=lambda *a: None),
+                        paused=SimpleNamespace(disconnect=lambda *a: None),
+                    ),
+                )
+                ai_timed_out = []
+                ai_fs = QTimer()
+                ai_fs.setSingleShot(True)
+                ai_fs.timeout.connect(lambda: (ai_timed_out.append(True), QDialog.reject(ai_dlg)))
+                ai_fs.start(2000)
+
+                ai_steps = []
+                def _ai_seq():
+                    with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
+                        ai_dlg.reject()
+                    ai_steps.append(("after_no_visible", ai_dlg.isVisible()))
+                    ai_steps.append(("after_no_timer_active", ai_dlg.timer_stopwatch.isActive()))
+                    with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+                        ai_dlg.reject()
+                    ai_steps.append(("after_yes_stopped", bool(ai_stopped)))
+
+                QTimer.singleShot(25, _ai_seq)
+                ai_res = ai_dlg.exec()
+                ai_fs.stop()
+                self.assertEqual(ai_timed_out, [])
+                self.assertEqual(ai_res, QDialog.DialogCode.Rejected)
+                self.assertEqual(
+                    ai_steps,
+                    [("after_no_visible", True), ("after_no_timer_active", True), ("after_yes_stopped", True)],
+                )
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def test_v35_stream_scanner_preserves_hybrid_slash_tags(self):
+        """Verify StreamScanner with backslash root preserves hybrid-slash file_index keys and file_tags rows."""
+        import tempfile
+        import shutil
+        import sqlite3
+        from PIL import Image
+        from database import DatabaseSetup
+        from workers import StreamScanner
+
+        temp_dir = tempfile.mkdtemp(prefix="pixkura_hybrid_scan_")
+        try:
+            db_path = os.path.join(temp_dir, "hybrid.db")
+            DatabaseSetup(db_path)
+            lib_dir = os.path.join(temp_dir, "Lib")
+            art_dir = os.path.join(lib_dir, "123")
+            os.makedirs(art_dir, exist_ok=True)
+            img_real = os.path.join(art_dir, "img.png")
+            Image.new("RGB", (32, 32), (80, 120, 200)).save(img_real)
+            st = os.stat(img_real)
+
+            hybrid_root = lib_dir.replace("\\", "/")
+            hybrid_path = f"{hybrid_root}\\123\\img.png"
+            hybrid_parent = f"{hybrid_root}\\123"
+
+            conn = sqlite3.connect(db_path)
+            conn.execute(
+                "INSERT INTO file_index (path, filename, parent_folder, mtime, size, ctime) VALUES (?, ?, ?, ?, ?, ?)",
+                (hybrid_path, "img.png", hybrid_parent, st.st_mtime, st.st_size, st.st_ctime),
+            )
+            conn.execute(
+                "INSERT INTO file_tags (path, tag_name, category, confidence) VALUES (?, 'hatsune_miku', 4, 0.99)",
+                (hybrid_path,),
+            )
+            conn.commit()
+            conn.close()
+
+            scanner = StreamScanner(
+                root=lib_dir.replace("/", "\\"),
+                db_file=db_path,
+                gen_id=1,
+                use_cache=False,
+                sync_disk=True,
+            )
+            scanner.run()
+
+            conn = sqlite3.connect(db_path)
+            fi_rows = conn.execute("SELECT path FROM file_index").fetchall()
+            ft_rows = conn.execute("SELECT path, tag_name FROM file_tags").fetchall()
+            conn.close()
+
+            self.assertEqual(fi_rows, [(hybrid_path,)])
+            self.assertEqual(ft_rows, [(hybrid_path, "hatsune_miku")])
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def test_v35_dataset_export_mixed_extension_no_txt_overwrite(self):
+        """Verify DatasetExportWorker never overwrites existing .png or .txt files across mixed extensions."""
+        import tempfile
+        import shutil
+        import sqlite3
+        from PIL import Image
+        from database import DatabaseSetup
+        from workers import DatasetExportWorker
+
+        temp_dir = tempfile.mkdtemp(prefix="pixkura_export_mix_")
+        try:
+            db_path = os.path.join(temp_dir, "mix.db")
+            DatabaseSetup(db_path)
+
+            src_a = os.path.join(temp_dir, "src_a")
+            src_b = os.path.join(temp_dir, "src_b")
+            dst_dir = os.path.join(temp_dir, "dst")
+            os.makedirs(src_a, exist_ok=True)
+            os.makedirs(src_b, exist_ok=True)
+            os.makedirs(dst_dir, exist_ok=True)
+
+            p_jpg = os.path.join(src_a, "art_1.jpg")
+            p_png = os.path.join(src_b, "art.png")
+            Image.new("RGB", (24, 24), (255, 0, 0)).save(p_jpg)
+            Image.new("RGB", (24, 24), (0, 255, 0)).save(p_png)
+
+            existing_png = os.path.join(dst_dir, "art.png")
+            Image.new("RGB", (24, 24), (0, 0, 255)).save(existing_png)
+            with open(existing_png, "rb") as f:
+                orig_existing_bytes = f.read()
+
+            conn = sqlite3.connect(db_path)
+            conn.executemany(
+                "INSERT INTO file_tags (path, tag_name, category, confidence) VALUES (?, ?, 0, 0.95)",
+                [(p_jpg, "tag_from_jpg"), (p_png, "tag_from_png")],
+            )
+            conn.commit()
+            conn.close()
+
+            worker = DatasetExportWorker(
+                file_paths=[p_jpg, p_png],
+                output_dir=dst_dir,
+                db_file=db_path,
+                copy_images=True,
+                write_captions=True,
+            )
+            worker.run()
+
+            # Pre-existing art.png must remain untouched
+            with open(existing_png, "rb") as f:
+                self.assertEqual(f.read(), orig_existing_bytes)
+
+            self.assertTrue(os.path.exists(os.path.join(dst_dir, "art_1.jpg")))
+            self.assertTrue(os.path.exists(os.path.join(dst_dir, "art_1.txt")))
+            self.assertTrue(os.path.exists(os.path.join(dst_dir, "art_2.png")))
+            self.assertTrue(os.path.exists(os.path.join(dst_dir, "art_2.txt")))
+
+            with open(os.path.join(dst_dir, "art_1.txt"), "r", encoding="utf-8") as f:
+                self.assertIn("tag from jpg", f.read())
+            with open(os.path.join(dst_dir, "art_2.txt"), "r", encoding="utf-8") as f:
+                self.assertIn("tag from png", f.read())
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def test_v35_round2_full_project_audit_regressions(self):
+        """Comprehensive regression tests for all Round-2 full-project audit fixes."""
+        import tempfile
+        import shutil
+        import sqlite3
+        import threading
+        import numpy as np
+        import requests
+        from PIL import Image
+        from unittest.mock import MagicMock, patch
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtTest import QTest
+        from models import ThumbnailListModel
+        from download_dialog import parse_batch_download_targets
+        from database import (
+            DatabaseSetup, build_path_prefix_ranges, relocate_library_paths,
+            get_all_characters, invalidate_tag_stats_cache, add_custom_file_tag
+        )
+        from query_parser import parse_search_query, resolve_matching_paths
+        from danbooru_api import GelbooruClient, DanbooruClient
+        from tagger import WD14Tagger
+        from utils import make_thumbnail_rgb, detect_drive_media_type, get_all_drive_media_types
+        import utils as _utils_mod
+        from lightbox_viewer import LightboxViewerDialog
+        from dashboard_dialog import DashboardDialog, _quote_query_token
+
+        temp_dir = tempfile.mkdtemp(prefix="pixkura_r2_audit_")
+        try:
+            # 1. models.py: superscript digits in natural_keys & sort(mode, order) signature
+            mdl = ThumbnailListModel([
+                {"id": "1", "name": "Persona 3²", "type": "FILE"},
+                {"id": "2", "name": "100²", "type": "FILE"},
+                {"id": "3", "name": "10", "type": "FILE"},
+            ])
+            mdl.sort(0, Qt.SortOrder.AscendingOrder)
+            self.assertEqual([it["id"] for it in mdl._data], ["3", "2", "1"])
+
+            # 2. download_dialog.py: URLs containing 'artworks/', inline comments, member_illust.php
+            raw_urls = """
+            https://www.pixiv.net/en/users/12345/artworks/genshin # fav 2024
+            https://www.pixiv.net/en/users/67890/bookmarks/artworks/
+            https://www.pixiv.net/member_illust.php?id=987654
+            """
+            parsed_urls = parse_batch_download_targets(raw_urls, default_mode="ILLUST")
+            self.assertEqual(
+                parsed_urls,
+                [("ARTIST", "12345"), ("BOOKMARK", "67890"), ("ARTIST", "987654")],
+            )
+
+            # 3. database.py: emoji upper bound in build_path_prefix_ranges + drive-root relocate without hybrid slash
+            ranges = build_path_prefix_ranges(r"D:\Pixiv\123")
+            emoji_path = "D:\\Pixiv\\123\\🔞art.png"
+            self.assertTrue(any(lo <= emoji_path < hi for lo, hi in ranges))
+
+            db_rel = os.path.join(temp_dir, "rel_root.db")
+            DatabaseSetup(db_rel)
+            conn = sqlite3.connect(db_rel)
+            conn.execute(
+                "INSERT INTO file_index (path, filename, parent_folder, mtime, size, ctime) VALUES (?, ?, ?, 1.0, 10, 1.0)",
+                ("D:\\123\\img.png", "img.png", "D:\\"),
+            )
+            conn.commit()
+            conn.close()
+            relocate_library_paths(db_rel, "D:\\", "E:\\Pixiv")
+            conn = sqlite3.connect(db_rel)
+            rel_row = conn.execute("SELECT path, parent_folder FROM file_index").fetchone()
+            conn.close()
+            self.assertEqual(rel_row, ("E:\\Pixiv\\123\\img.png", "E:\\Pixiv"))
+
+            # Concurrent cache read/invalidate stress test (no KeyError / RuntimeError)
+            errs = []
+            def _reader():
+                try:
+                    for _ in range(30):
+                        get_all_characters(db_rel, min_count=1)
+                except Exception as e:
+                    errs.append(e)
+            def _invalidator():
+                try:
+                    for _ in range(30):
+                        invalidate_tag_stats_cache(db_rel)
+                except Exception as e:
+                    errs.append(e)
+            threads = [threading.Thread(target=_reader), threading.Thread(target=_invalidator)]
+            for t in threads: t.start()
+            for t in threads: t.join()
+            self.assertEqual(errs, [])
+
+            # 4. query_parser.py: hybrid artist paths, '_' escape, artist OR, negation in OR, -char vs general, wildcard -, rating:all
+            db_qp = os.path.join(temp_dir, "qp_r2.db")
+            DatabaseSetup(db_qp)
+            conn = sqlite3.connect(db_qp)
+            conn.executemany(
+                "INSERT INTO artists (artist_id, name) VALUES (?, ?)",
+                [("art_1", "Alpha_Artist"), ("art_2", "Beta Artist")],
+            )
+            conn.executemany(
+                "INSERT INTO file_index (path, filename, parent_folder, mtime, size, ctime) VALUES (?, ?, ?, 1.0, 10, 1.0)",
+                [
+                    ("F:/Vault/art_1\\img1.png", "img1.png", "F:/Vault/art_1"),
+                    ("F:/Vault/art_2\\img2.png", "img2.png", "F:/Vault/art_2"),
+                    ("F:/Vault/art_9\\sakura_tree.png", "sakura_tree.png", "F:/Vault/art_9"),
+                    ("F:/Vault/art_9\\sakura_char.png", "sakura_char.png", "F:/Vault/art_9"),
+                    ("F:/Vault/art_9\\swim.png", "swim.png", "F:/Vault/art_9"),
+                ],
+            )
+            conn.executemany(
+                "INSERT INTO file_tags (path, tag_name, category, confidence) VALUES (?, ?, ?, 0.99)",
+                [
+                    ("F:/Vault/art_9\\sakura_tree.png", "sakura", 0),
+                    ("F:/Vault/art_9\\sakura_char.png", "sakura", 4),
+                    ("F:/Vault/art_9\\swim.png", "blue_swimsuit", 0),
+                ],
+            )
+            conn.commit()
+            res_art = resolve_matching_paths(conn, parse_search_query("artist:art_1"))
+            self.assertEqual(res_art, {"F:/Vault/art_1\\img1.png"})
+            res_or_art = resolve_matching_paths(conn, parse_search_query("artist:art_1 OR artist:art_2"))
+            self.assertEqual(res_or_art, {"F:/Vault/art_1\\img1.png", "F:/Vault/art_2\\img2.png"})
+            res_excl_char = resolve_matching_paths(conn, parse_search_query("-char:sakura"))
+            self.assertIn("F:/Vault/art_9\\sakura_tree.png", res_excl_char)
+            self.assertNotIn("F:/Vault/art_9\\sakura_char.png", res_excl_char)
+            res_wild_excl = resolve_matching_paths(conn, parse_search_query("-*swimsuit*"))
+            self.assertNotIn("F:/Vault/art_9\\swim.png", res_wild_excl)
+            q_or_not = parse_search_query("solo OR NOT glasses")
+            self.assertEqual(q_or_not.or_tag_groups, [])
+            self.assertIn("glasses", q_or_not.exclude_tags)
+            self.assertEqual(parse_search_query("rating:all").rating, "ALL")
+            conn.close()
+
+            # 5. danbooru_api.py: GelbooruClient reuses bounded session pool; DanbooruClient raises on 403
+            gc = GelbooruClient(user_id="123", api_key="abc", request_delay=0.0)
+            try:
+                fake_resp = MagicMock()
+                fake_resp.status_code = 200
+                fake_resp.json.return_value = {"post": []}
+                with patch("requests.Session.get", return_value=fake_resp):
+                    for wave in range(5):
+                        gc.fetch_posts_by_md5s([f"{wave:032x}", f"{wave+10:032x}", f"{wave+20:032x}"], max_workers=3)
+                self.assertLessEqual(len(gc._sessions), 3)
+            finally:
+                gc.close()
+
+            dc = DanbooruClient(username="u", api_key="k", delay=0.2)
+            resp_403 = MagicMock()
+            resp_403.status_code = 403
+            with patch.object(dc, "_request_with_retry", return_value=resp_403):
+                with self.assertRaises(requests.RequestException):
+                    dc.fetch_posts_by_pixiv_ids(["12345"])
+
+            # 6. tagger.py: corrupt file ERROR placeholder returns None; all-NaN probs returns None
+            corrupt_img = os.path.join(temp_dir, "corrupt.png")
+            with open(corrupt_img, "wb") as f:
+                f.write(b"not a real png")
+            t_inst = WD14Tagger.__new__(WD14Tagger)
+            t_inst.is_ensemble = False
+            t_inst.rating_indices = [0]
+            t_inst.tags_data = [{"index": 0, "id": 0, "name": "general", "category": 5, "count": 1, "ips": []}]
+            t_inst.min_char_threshold = 0.0
+            t_inst.min_gen_threshold = 0.0
+            t_inst.rec_char_threshold = 0.5
+            t_inst.rec_gen_threshold = 0.35
+            t_inst.strict_char_threshold = 0.85
+            t_inst.strict_gen_threshold = 0.45
+            t_inst.default_input_size = 448
+            t_inst.input_shape = [1, 448, 448, 3]
+            self.assertIsNone(t_inst.prepare_media_tensor(corrupt_img))
+            self.assertIsNone(t_inst._extract_tags_from_probs(np.array([np.nan, np.nan], dtype=np.float32), 0.5, 0.35))
+
+            # 7. utils.py: make_thumbnail_rgb does not mutate RGB image; detect_drive_media_type doesn't poison get_all_drive_media_types
+            big_rgb = Image.new("RGB", (1000, 800), (10, 20, 30))
+            thumb_rgb = make_thumbnail_rgb(big_rgb, (240, 240))
+            self.assertEqual(big_rgb.size, (1000, 800))
+            self.assertLessEqual(thumb_rgb.size[0], 240)
+            with _utils_mod._DRIVE_CACHE_LOCK:
+                _utils_mod._DRIVE_MEDIA_CACHE.clear()
+                _utils_mod._DRIVE_CACHE_TIME = 0.0
+                _utils_mod._DRIVE_ALL_SCANNED_TIME = 0.0
+            with patch("utils.get_drive_media_type_win32", return_value="SSD"):
+                detect_drive_media_type("C:\\dummy")
+                all_drives = get_all_drive_media_types(force_refresh=False)
+                self.assertGreaterEqual(len(all_drives), 1)
+                self.assertGreater(_utils_mod._DRIVE_ALL_SCANNED_TIME, 0.0)
+
+            # 8. lightbox_viewer.py: Enter in input_custom_tag must NOT toggle Favorite; unscanned custom-tagged shows NOT SCANNED
+            db_lb = os.path.join(temp_dir, "lb_r2.db")
+            DatabaseSetup(db_lb)
+            img_lb = os.path.join(temp_dir, "lb.png")
+            Image.new("RGB", (80, 80), (100, 120, 180)).save(img_lb)
+            add_custom_file_tag(db_lb, img_lb, "my_tag")
+            with patch("lightbox_viewer.DB_FILE", db_lb), patch("database.DB_FILE", db_lb):
+                lb = LightboxViewerDialog([img_lb], current_index=0)
+                try:
+                    lb.db_file = db_lb
+                    lb.load_metadata(img_lb)
+                    self.assertIn("NOT SCANNED", lb.lbl_rating_badge.text())
+                    fav_before = lb.btn_favorite.text()
+                    lb.input_custom_tag.setFocus()
+                    lb.input_custom_tag.setText("second_tag")
+                    QTest.keyClick(lb.input_custom_tag, Qt.Key.Key_Return)
+                    self.assertEqual(lb.btn_favorite.text(), fav_before)
+                finally:
+                    lb.close()
+
+            # 9. dashboard_dialog.py: _quote_query_token + Enter in search box does NOT open DuplicateFinderDialog + accept() calls _cleanup()
+            self.assertEqual(_quote_query_token("artist:My Artist"), '"artist:My Artist"')
+            self.assertEqual(_quote_query_token("char:jeanne_d'arc"), '"char:jeanne_d\'arc"')
+            empty_data = {
+                "total_files": 0, "total_size_bytes": 0, "total_folders": 0,
+                "tagged_files": 0, "untagged_files": 0, "favorite_count": 0,
+                "original_count": 0, "rating_breakdown": {"general": 0, "sensitive": 0, "questionable": 0, "explicit": 0},
+                "ext_breakdown": [], "media_breakdown": {"images": (0, 0), "gifs": (0, 0), "videos": (0, 0), "ugoira": (0, 0)},
+                "top_characters": [], "top_series": [], "top_artists": [], "top_tags": [], "custom_tags": [],
+            }
+            with patch("dashboard_dialog.get_dashboard_analytics", return_value=empty_data):
+                dd = DashboardDialog(db_file=db_lb)
+                try:
+                    dd.on_data_loaded(empty_data)
+                    with patch.object(dd, "open_duplicate_finder") as mock_dup:
+                        dd.search_chars_input.setFocus()
+                        QTest.keyClick(dd.search_chars_input, Qt.Key.Key_Return)
+                        self.assertFalse(mock_dup.called)
+                    with patch.object(dd, "_cleanup", wraps=dd._cleanup) as mock_clean:
+                        dd.accept()
+                        self.assertTrue(mock_clean.called)
+                finally:
+                    dd.close()
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def test_v35_round3_critical_data_safety_and_ui_regressions(self):
+        """Regression tests for Round-3 critical data safety, dialog auto-default, SFW lock, and cover-loop fixes."""
+        import tempfile
+        import shutil
+        import sqlite3
+        from unittest.mock import patch
+        from PIL import Image
+        from PyQt6.QtCore import Qt, QPointF
+        from PyQt6.QtGui import QMouseEvent
+        from PyQt6.QtWidgets import QLineEdit
+        from PyQt6.QtTest import QTest
+        from database import DatabaseSetup, add_custom_file_tag
+        from workers import FolderCacheScanner, StreamScanner, DuplicateScannerWorker
+        from components import (
+            DatasetExporterDialog, _DatasetCountWorker, QuickInspectorPanel, VirtualGridView
+        )
+        from download_dialog import PixivDownloadDialog
+        from models import ThumbnailListModel
+        from main import PixivManagerApp
+
+        temp_dir = tempfile.mkdtemp(prefix="pixkura_r3_audit_")
+        try:
+            db_path = os.path.join(temp_dir, "r3.db")
+            DatabaseSetup(db_path)
+
+            missing_root = os.path.join(temp_dir, "DOES_NOT_EXIST_DRIVE")
+            existing_file = os.path.join(temp_dir, "keep_me.png")
+            Image.new("RGB", (32, 32), (80, 140, 200)).save(existing_file)
+            corrupt_file = os.path.join(temp_dir, "broken.png")
+            with open(corrupt_file, "wb") as f:
+                f.write(b"not a valid png image")
+            nsfw_file = os.path.join(temp_dir, "nsfw_sample.png")
+            Image.new("RGB", (32, 32), (200, 50, 50)).save(nsfw_file)
+
+            conn = sqlite3.connect(db_path)
+            conn.execute(
+                "INSERT INTO thumbnails (artist_id, image_data, folder_mtime, file_count, folder_ctime) VALUES ('100', NULL, 1.0, 1, 1.0)"
+            )
+            conn.execute(
+                "INSERT INTO file_index (path, filename, parent_folder, mtime, size, ctime) VALUES (?, ?, ?, 1.0, 100, 1.0)",
+                (os.path.join(missing_root, "100", "a.png"), "a.png", os.path.join(missing_root, "100")),
+            )
+            conn.execute(
+                "INSERT INTO file_tags (path, tag_name, category, confidence) VALUES (?, 'hatsune_miku', 4, 0.99)",
+                (os.path.join(missing_root, "100", "a.png"),),
+            )
+            conn.executemany(
+                "INSERT INTO file_index (path, filename, parent_folder, mtime, size, ctime) VALUES (?, ?, ?, 1.0, 100, 1.0)",
+                [
+                    (existing_file, "keep_me.png", temp_dir),
+                    (corrupt_file, "broken.png", temp_dir),
+                    (nsfw_file, "nsfw_sample.png", temp_dir),
+                ],
+            )
+            conn.executemany(
+                "INSERT INTO file_tags (path, tag_name, category, confidence) VALUES (?, ?, ?, 0.99)",
+                [
+                    (existing_file, "general", 9),
+                    (nsfw_file, "explicit", 9),
+                ],
+            )
+            conn.commit()
+            conn.close()
+
+            # 1. FolderCacheScanner and StreamScanner with missing root must NOT delete DB rows
+            FolderCacheScanner(missing_root, db_path, gen_id=1).run()
+            StreamScanner(missing_root, db_path, gen_id=1, use_cache=False, sync_disk=True).run()
+            conn = sqlite3.connect(db_path)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM thumbnails WHERE artist_id='100'").fetchone()[0], 1)
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM file_index WHERE path=?", (os.path.join(missing_root, "100", "a.png"),)).fetchone()[0],
+                1,
+            )
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM file_tags WHERE path=?", (os.path.join(missing_root, "100", "a.png"),)).fetchone()[0],
+                1,
+            )
+            conn.close()
+
+            # 2. StreamScanner stopped mid-scan leaves conn.in_transaction == False
+            sc = StreamScanner(temp_dir, db_path, gen_id=1, use_cache=False, sync_disk=True)
+            sc.stop()
+            sc.run()
+            c_check = sqlite3.connect(db_path)
+            self.assertFalse(c_check.in_transaction)
+            c_check.close()
+
+            # 3. DuplicateScannerWorker skips 'ERROR' corrupt files (never writes dHash 0000000000000000)
+            dup_w = DuplicateScannerWorker(root_path=temp_dir, db_file=db_path, max_hamming_distance=0)
+            dup_w.run()
+            conn = sqlite3.connect(db_path)
+            bad_hash = conn.execute("SELECT dhash FROM file_index WHERE path=?", (corrupt_file,)).fetchone()
+            conn.close()
+            self.assertIsNone(bad_hash[0] if bad_hash else None)
+
+            # 4. DatasetExporterDialog: ALL -> SFW clears stale _resolved_paths; rating:nsfw cannot bypass SFW; Enter does not open QFileDialog
+            conn = sqlite3.connect(db_path)
+            sfw_res = _DatasetCountWorker.resolve_dataset_paths(
+                conn, [existing_file, nsfw_file], rating_mode="SFW", query_text="rating:nsfw"
+            )
+            conn.close()
+            self.assertEqual(sfw_res, [existing_file])
+
+            exp_dlg = DatasetExporterDialog(
+                file_paths=[existing_file, nsfw_file],
+                db_file=db_path,
+                initial_mode="DATASET",
+                initial_rating="ALL",
+            )
+            try:
+                exp_dlg._resolved_paths = [existing_file, nsfw_file]
+                exp_dlg._candidates_loaded = True
+                idx_sfw = exp_dlg.combo_rating.findData("SFW")
+                exp_dlg.combo_rating.setCurrentIndex(idx_sfw)
+                self.assertEqual(exp_dlg._resolved_paths, [])
+                self.assertFalse(exp_dlg._candidates_loaded)
+                with patch("components.QFileDialog.getExistingDirectory") as mock_fd:
+                    exp_dlg.input_filter_query.setFocus()
+                    QTest.keyClick(exp_dlg.input_filter_query, Qt.Key.Key_Return)
+                    self.assertFalse(mock_fd.called)
+            finally:
+                exp_dlg.close()
+
+            # 5. PixivDownloadDialog: Enter in cookie_input does NOT toggle btn_toggle_cookie
+            with patch("download_dialog.load_app_config", return_value={}):
+                dl_dlg = PixivDownloadDialog(default_dir=temp_dir)
+                try:
+                    self.assertEqual(dl_dlg.cookie_input.echoMode(), QLineEdit.EchoMode.Password)
+                    dl_dlg.cookie_input.setFocus()
+                    QTest.keyClick(dl_dlg.cookie_input, Qt.Key.Key_Return)
+                    self.assertEqual(dl_dlg.cookie_input.echoMode(), QLineEdit.EchoMode.Password)
+                    self.assertFalse(dl_dlg.btn_toggle_cookie.isChecked())
+                finally:
+                    dl_dlg.close()
+
+            # 6. QuickInspectorPanel: unscanned custom-tagged image does NOT show 'SFW (General)'
+            unscanned_img = os.path.join(temp_dir, "unscanned_custom.png")
+            Image.new("RGB", (32, 32), (120, 120, 120)).save(unscanned_img)
+            add_custom_file_tag(db_path, unscanned_img, "wip")
+            insp = QuickInspectorPanel(db_file=db_path)
+            insp.inspect_file(unscanned_img, db_file=db_path)
+            self.assertFalse(insp.lbl_rating.isVisibleTo(insp))
+            self.assertNotIn("SFW", insp.lbl_rating.text())
+
+            # 7. VirtualGridView: rapid double-click on checkbox toggles selection instead of emitting doubleClicked
+            gv = VirtualGridView(thumb_size=120)
+            gv.resize(400, 400)
+            gv.set_multi_select_enabled(True)
+            mdl = ThumbnailListModel([{"id": existing_file, "name": "keep_me.png", "type": "FILE"}])
+            gv.setModel(mdl)
+            dbl_hits = []
+            gv.doubleClicked.connect(lambda idx: dbl_hits.append(idx.row()))
+            rect0 = gv._item_rect(0, gv._columns(), 0)
+            card0 = rect0.adjusted(3, 3, -3, -3)
+            cb_pt = QPointF(card0.right() - 12, card0.top() + 14)
+            ev = QMouseEvent(
+                QMouseEvent.Type.MouseButtonDblClick, cb_pt, cb_pt,
+                Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+            )
+            gv.mouseDoubleClickEvent(ev)
+            self.assertEqual(dbl_hits, [])
+            self.assertIn(0, gv._selected_rows)
+
+            # 8. PixivManagerApp: SFW Lock cannot be bypassed by rating:nsfw; handle_cover_generated(None) never re-queues
+            with patch.object(PixivManagerApp, "load_config", lambda self: None):
+                win = PixivManagerApp()
+            try:
+                win.current_folder = temp_dir
+                win.btn_sfw_lock.blockSignals(True)
+                win.btn_sfw_lock.setChecked(True)
+                win.btn_sfw_lock.blockSignals(False)
+                win.rb_all.blockSignals(True)
+                win.rb_all.setChecked(True)
+                win.rb_all.blockSignals(False)
+                win.search_input.setText("rating:nsfw")
+                captured = {}
+                def _cap_scan(*args, **kwargs):
+                    captured.update(kwargs)
+                with patch.object(win, "start_scan_all_files", side_effect=_cap_scan):
+                    win.perform_search()
+                self.assertEqual(captured.get("rating_filter"), "SFW")
+                self.assertEqual(captured["parsed_query"].rating, "SFW")
+
+                win.folder_item_map["555"] = {
+                    "id": "555", "name": "555", "type": "FOLDER", "count": 3,
+                    "mtime": 1.0, "ctime": 1.0, "grid_blob": None, "icon_loaded": False,
+                }
+                win.folder_queue.clear()
+                win.handle_cover_generated(win.scan_gen_id, "555", "555", None, 3, 1.0, 1.0)
+                self.assertNotIn("555", win.folder_queue)
+            finally:
+                win.close()
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
 if __name__ == "__main__":
     unittest.main()
 

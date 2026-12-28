@@ -88,17 +88,20 @@ def get_thread_local_conn(db_file, timeout=30.0):
 
     if conn is not None:
         try:
-            conn.rollback()
+            if not conn.in_transaction:
+                conn.execute("SELECT 1")
             return conn
-        except sqlite3.ProgrammingError:
-            # Connection was closed underneath us (e.g. close_all_thread_local_conns)
+        except sqlite3.Error:
+            # Connection was closed or interrupted underneath us (e.g. close_all_thread_local_conns)
             with _conn_lock:
                 if _conns_by_thread.get(key) is conn:
                     del _conns_by_thread[key]
                 _all_thread_conns.discard(conn)
+            try:
+                conn.close()
+            except Exception:
+                pass
             conn = None
-        except Exception:
-            return conn
 
     conn = sqlite3.connect(db_file, timeout=timeout, check_same_thread=False)
     try:
@@ -110,6 +113,12 @@ def get_thread_local_conn(db_file, timeout=30.0):
     except Exception:
         pass
     with _conn_lock:
+        if _shutting_down:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise sqlite3.OperationalError("Application is shutting down")
         _conns_by_thread[key] = conn
         _all_thread_conns.add(conn)
         if len(_conns_by_thread) == _CONN_WARN_THRESHOLD:
@@ -117,6 +126,25 @@ def get_thread_local_conn(db_file, timeout=30.0):
                 f"[get_thread_local_conn] {_CONN_WARN_THRESHOLD} cached SQLite connections - possible connection leak"
             )
     return conn
+
+
+def close_current_thread_conn(db_file):
+    """Closes and removes the current OS thread's cached SQLite connection (safe for ephemeral threads)."""
+    key = (threading.get_ident(), db_file)
+    with _conn_lock:
+        conn = _conns_by_thread.pop(key, None)
+        if conn is not None:
+            _all_thread_conns.discard(conn)
+    if conn is not None:
+        try:
+            if conn.in_transaction:
+                conn.rollback()
+        except Exception:
+            pass
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 def close_all_thread_local_conns(shutting_down=False):
@@ -187,6 +215,7 @@ def convert_frames_to_mp4(pil_frames, durations, mp4_filepath):
                 frame_repeats.append(min(rep, 300))
 
         os.makedirs(os.path.dirname(os.path.abspath(mp4_filepath)), exist_ok=True)
+        tmp_mp4 = None
         fd, tmp_mp4 = tempfile.mkstemp(suffix=".mp4")
         os.close(fd)
 
@@ -245,6 +274,12 @@ def convert_frames_to_mp4(pil_frames, durations, mp4_filepath):
             return False
     except Exception as e:
         logging.error(f"Error converting Ugoira frames to MP4: {e}")
+        _tmp = locals().get("tmp_mp4")
+        if _tmp and os.path.exists(_tmp):
+            try:
+                os.remove(_tmp)
+            except OSError:
+                pass
         return False
 
 
@@ -362,12 +397,14 @@ class WorkerSignals(QObject):
     scan_batch = pyqtSignal(int, list)
     scan_finished = pyqtSignal(int, int)
     folder_updated = pyqtSignal(int, str, str, object, int, float, float)
+    folders_removed = pyqtSignal(int, list)
 
 class FolderCacheScanner(QRunnable):
-    def __init__(self, root, db_file, gen_id, force_full=False):
+    def __init__(self, root, db_file, gen_id, force_full=False, deep_check=False):
         super().__init__()
         self.root = root; self.db_file = db_file; self.gen_id = gen_id 
         self.force_full = force_full
+        self.deep_check = bool(deep_check)
         self.signals = WorkerSignals(); self.running = True
 
     @pyqtSlot()
@@ -424,34 +461,84 @@ class FolderCacheScanner(QRunnable):
 
             if not self.running: return
 
-            # Phase 2: ตรวจสอบโฟลเดอร์จริงบนฮาร์ดดิสก์ และตรวจนับไฟล์ภายในทุกโฟลเดอร์ (ไส้ใน)
-            _safe_emit(self.signals.api_log, "📂 กำลังตรวจสอบการเปลี่ยนแปลงและนับไฟล์ในทุกโฟลเดอร์...")
+            # Phase 2: ตรวจสอบโฟลเดอร์จริงบนฮาร์ดดิสก์ (Fast stat check ใน <0.05s และสแกนไส้ในเฉพาะโฟลเดอร์ใหม่/เปลี่ยนแปลง หรือเมื่อ deep_check=True)
+            _safe_emit(self.signals.api_log, "📂 กำลังตรวจสอบการเปลี่ยนแปลงของโฟลเดอร์และไฟล์...")
 
+            if not self.root or not os.path.isdir(self.root):
+                logging.error(f"Root directory inaccessible or missing in FolderCacheScanner: {self.root}")
+                _safe_emit(self.signals.api_log, f"⚠️ ไม่สามารถเข้าถึงโฟลเดอร์คลังไฟล์ได้: {self.root} (ข้ามการลบข้อมูลเพื่อความปลอดภัย)")
+                _safe_emit(self.signals.scan_finished, self.gen_id, len(db_folders_info))
+                return
+
+            root_clean = self.root.rstrip('/\\') if self.root and len(self.root) > 3 else self.root
+            real_folder_entries = []
+            scan_ok = False
             try:
                 with os.scandir(self.root) as it:
-                    real_folders = [f.name for f in it if f.is_dir() and not f.name.startswith('.')]
+                    for f in it:
+                        if f.is_dir() and not f.name.startswith('.'):
+                            try:
+                                fst = f.stat()
+                                real_folder_entries.append((f.name, fst.st_mtime, fst.st_ctime))
+                            except Exception:
+                                real_folder_entries.append((f.name, 0.0, 0.0))
+                scan_ok = True
             except Exception as e:
                 logging.error(f"Error scanning root dir: {e}")
-                real_folders = []
 
+            if not scan_ok:
+                _safe_emit(self.signals.api_log, f"⚠️ อ่านโฟลเดอร์คลังไฟล์ไม่สำเร็จ: {self.root} (ข้ามการลบข้อมูลเพื่อความปลอดภัย)")
+                _safe_emit(self.signals.scan_finished, self.gen_id, len(db_folders_info))
+                return
+
+            real_folders = [x[0] for x in real_folder_entries]
             real_folders_set = set(real_folders)
 
             # จัดการลบโฟลเดอร์ที่ถูกลบออกจากตาราง thumbnails, file_index, file_thumbnails และ file_tags ทันที
             deleted_aids = [aid for aid in db_folders_info.keys() if aid not in real_folders_set]
             if deleted_aids:
+                from database import build_path_prefix_ranges
                 try:
                     for i in range(0, len(deleted_aids), 500):
                         chunk = [(a,) for a in deleted_aids[i:i+500]]
                         cursor.executemany("DELETE FROM thumbnails WHERE artist_id = ?", chunk)
-                        parent_patterns = [(os.path.join(self.root, a[0]) + '%',) for a in chunk]
-                        cursor.executemany("DELETE FROM file_index WHERE parent_folder LIKE ?", parent_patterns)
-                        for a in chunk:
-                            prefix = os.path.join(self.root, a[0]) + os.sep
-                            prefix_upper = prefix + "\uffff"
-                            cursor.execute("DELETE FROM file_thumbnails WHERE path >= ? AND path < ?", (prefix, prefix_upper))
-                            cursor.execute("DELETE FROM file_tags WHERE path >= ? AND path < ?", (prefix, prefix_upper))
+                        for (aid_val,) in chunk:
+                            folder_full = os.path.join(root_clean, aid_val)
+                            pf_exact_variants = {folder_full, folder_full.replace('\\', '/'), folder_full.replace('/', '\\')}
+                            for pf_var in pf_exact_variants:
+                                cursor.execute("DELETE FROM file_index WHERE parent_folder = ?", (pf_var,))
+                            for p_lo, p_hi in build_path_prefix_ranges(folder_full):
+                                cursor.execute(
+                                    "DELETE FROM file_index WHERE parent_folder >= ? AND parent_folder < ?",
+                                    (p_lo, p_hi)
+                                )
+                                cursor.execute("DELETE FROM file_thumbnails WHERE path >= ? AND path < ?", (p_lo, p_hi))
+                                cursor.execute("DELETE FROM file_tags WHERE path >= ? AND path < ?", (p_lo, p_hi))
                     conn.commit()
-                except Exception as e: logging.error(f"Error deleting missing folders: {e}")
+                except Exception as e:
+                    logging.error(f"Error deleting missing folders: {e}")
+                    try:
+                        if conn.in_transaction:
+                            conn.rollback()
+                    except Exception:
+                        pass
+                _safe_emit(self.signals.folders_removed, self.gen_id, deleted_aids)
+
+            # Fast single SQL check to detect any folder whose file_index count drifted from thumbnails.file_count
+            file_index_counts = {}
+            if not self.force_full and not self.deep_check:
+                try:
+                    from database import build_path_prefix_ranges
+                    for p_lo, p_hi in build_path_prefix_ranges(self.root):
+                        for pf, cnt in cursor.execute(
+                            "SELECT parent_folder, COUNT(*) FROM file_index WHERE parent_folder >= ? AND parent_folder < ? GROUP BY parent_folder",
+                            (p_lo, p_hi)
+                        ):
+                            if pf:
+                                bname = os.path.basename(pf)
+                                file_index_counts[bname] = file_index_counts.get(bname, 0) + cnt
+                except Exception:
+                    file_index_counts = {}
 
             new_folders_batch = []
             modified_folders = 0
@@ -459,11 +546,29 @@ class FolderCacheScanner(QRunnable):
             file_index_inserts = []
             thumbnails_updates = []
 
-            for folder_name in real_folders:
+            for folder_name, actual_mtime, actual_ctime in real_folder_entries:
                 if not self.running: break
-                dir_path = os.path.join(self.root, folder_name)
+                dir_path = os.path.join(root_clean, folder_name)
 
-                # สแกนไฟล์มีเดียภายในโฟลเดอร์นี้
+                # Fast-path skip: if folder exists in DB, mtime unchanged, cover exists, and file_index count matches -> skip opening subdir!
+                if (
+                    not self.force_full
+                    and not self.deep_check
+                    and folder_name in db_folders_info
+                ):
+                    stored_info = db_folders_info[folder_name]
+                    stored_fcount = stored_info['fcount']
+                    stored_mtime = stored_info['mtime']
+                    grid_blob = stored_info['grid_blob']
+                    fi_cnt = file_index_counts.get(folder_name, 0) if file_index_counts else stored_fcount
+                    if (
+                        abs(actual_mtime - stored_mtime) <= 1.0
+                        and (grid_blob is not None or stored_fcount == 0)
+                        and fi_cnt == stored_fcount
+                    ):
+                        continue
+
+                # สแกนไฟล์มีเดียภายในโฟลเดอร์นี้ (เฉพาะโฟลเดอร์ใหม่, มีการเปลี่ยนแปลง, ปกหาย, หรือ deep_check)
                 media_files = []
                 try:
                     with os.scandir(dir_path) as it:
@@ -476,14 +581,6 @@ class FolderCacheScanner(QRunnable):
                     continue
 
                 actual_fcount = len(media_files)
-                try:
-                    st = os.stat(dir_path)
-                    actual_mtime = st.st_mtime
-                    actual_ctime = st.st_ctime
-                except Exception:
-                    actual_mtime = 0.0
-                    actual_ctime = 0.0
-
                 dname = f"{known_names[folder_name]} ({folder_name})" if folder_name in known_names else folder_name
 
                 # กรณี A: เป็นโฟลเดอร์ใหม่ (ไม่เคยอยู่ใน DB)
@@ -513,17 +610,19 @@ class FolderCacheScanner(QRunnable):
                     count_changed = (actual_fcount != stored_fcount)
                     mtime_changed = (abs(actual_mtime - stored_mtime) > 1.0)
                     cover_missing = (grid_blob is None and actual_fcount > 0)
+                    fi_drifted = (bool(file_index_counts) and file_index_counts.get(folder_name, 0) != actual_fcount)
 
-                    if count_changed or mtime_changed or cover_missing:
+                    if count_changed or mtime_changed or cover_missing or fi_drifted:
                         modified_folders += 1
 
                         # อัปเดตข้อมูลตาราง thumbnails (ถ้า count เปลี่ยน หรือปกหาย ให้เคลียร์ image_data เพื่อให้ ThumbnailGeneratorWorker เจนปกใหม่)
                         new_blob = None if (count_changed or cover_missing) else grid_blob
                         thumbnails_updates.append((folder_name, new_blob, actual_mtime, actual_fcount, actual_ctime))
 
-                        # อัปเดตตาราง file_index ให้ตรงกับไฟล์จริง
+                        # อัปเดตตาราง file_index ให้ตรงกับไฟล์จริง (ลบทั้งรูปแบบ / และ \ เพื่อไม่ให้เกิดแถวซ้ำ)
                         try:
-                            cursor.execute("DELETE FROM file_index WHERE parent_folder = ?", (dir_path,))
+                            dir_variants = {dir_path, os.path.normpath(dir_path), dir_path.replace('\\', '/')}
+                            cursor.executemany("DELETE FROM file_index WHERE parent_folder = ?", [(dv,) for dv in dir_variants])
                             for entry in media_files:
                                 try:
                                     est = entry.stat()
@@ -536,8 +635,8 @@ class FolderCacheScanner(QRunnable):
                         # ส่งสัญญาณแจ้ง UI ให้อัปเดตจำนวนไฟล์และคิวเจนปกทันที (ส่ง new_blob เพื่อไม่ให้โฟลเดอร์ที่มีปกอยู่แล้วถูกส่งเข้าคิวเจนซ้ำ)
                         _safe_emit(self.signals.folder_updated, self.gen_id, folder_name, dname, new_blob, actual_fcount, actual_mtime, actual_ctime)
 
-                # Batch save to DB (use ON CONFLICT so a freshly generated cover from ThumbnailGeneratorWorker is NEVER overwritten back to NULL!)
-                if len(thumbnails_updates) >= 500:
+                # Commit in small chunks (50 folders / 200 files) so switching tabs early never loses synced progress
+                if len(thumbnails_updates) >= 50:
                     cursor.executemany(
                         """
                         INSERT INTO thumbnails (artist_id, image_data, folder_mtime, file_count, folder_ctime)
@@ -560,7 +659,7 @@ class FolderCacheScanner(QRunnable):
                     conn.commit()
                     thumbnails_updates = []
 
-                if len(file_index_inserts) >= 1000:
+                if len(file_index_inserts) >= 200:
                     cursor.executemany("INSERT OR REPLACE INTO file_index (path, filename, parent_folder, mtime, size, ctime) VALUES (?, ?, ?, ?, ?, ?)", file_index_inserts)
                     conn.commit()
                     file_index_inserts = []
@@ -600,8 +699,17 @@ class FolderCacheScanner(QRunnable):
         except Exception as e:
             if not _shutting_down and self.running and "closed database" not in str(e).lower() and "interrupted" not in str(e).lower():
                 logging.error(f"Error in FolderCacheScanner: {e}")
+            try:
+                if conn is not None and conn.in_transaction:
+                    conn.rollback()
+            except Exception:
+                pass
         finally:
-            pass
+            try:
+                if conn is not None and conn.in_transaction:
+                    conn.rollback()
+            except Exception:
+                pass
         
     def stop(self): self.running = False
 
@@ -760,7 +868,12 @@ class ThumbnailGeneratorWorker(QRunnable):
         sample_pool = random.sample(files, min(len(files), 8))
         valid_imgs = []
         for f in sample_pool:
-            img, _ = load_media_thumbnail(os.path.join(path, f))
+            img, ftype = load_media_thumbnail(os.path.join(path, f))
+            if ftype == 'ERROR':
+                if img is not None:
+                    try: img.close()
+                    except Exception: pass
+                continue
             if img:
                 valid_imgs.append(img)
                 if len(valid_imgs) >= 4:
@@ -770,24 +883,29 @@ class ThumbnailGeneratorWorker(QRunnable):
 
         canvas = Image.new('RGB', (240, 240), (18, 18, 22))
         n = len(valid_imgs)
-        if n == 1:
-            img_rgb = make_thumbnail_rgb(valid_imgs[0], (240, 240))
-            canvas.paste(ImageOps.fit(img_rgb, (240, 240), Image.Resampling.LANCZOS), (0, 0))
-        elif n == 2:
-            slots = [((0, 0), (119, 240)), ((121, 0), (119, 240))]
-            for img, (pos, sz) in zip(valid_imgs, slots):
-                img_rgb = make_thumbnail_rgb(img, (240, 240))
-                canvas.paste(ImageOps.fit(img_rgb, sz, Image.Resampling.LANCZOS), pos)
-        elif n == 3:
-            slots = [((0, 0), (119, 240)), ((121, 0), (119, 119)), ((121, 121), (119, 119))]
-            for img, (pos, sz) in zip(valid_imgs, slots):
-                img_rgb = make_thumbnail_rgb(img, (240, 240))
-                canvas.paste(ImageOps.fit(img_rgb, sz, Image.Resampling.LANCZOS), pos)
-        else:
-            slots = [((0, 0), (119, 119)), ((121, 0), (119, 119)), ((0, 121), (119, 119)), ((121, 121), (119, 119))]
-            for img, (pos, sz) in zip(valid_imgs[:4], slots):
-                img_rgb = make_thumbnail_rgb(img, (160, 160))
-                canvas.paste(ImageOps.fit(img_rgb, sz, Image.Resampling.LANCZOS), pos)
+        try:
+            if n == 1:
+                img_rgb = make_thumbnail_rgb(valid_imgs[0], (240, 240))
+                canvas.paste(ImageOps.fit(img_rgb, (240, 240), Image.Resampling.LANCZOS), (0, 0))
+            elif n == 2:
+                slots = [((0, 0), (119, 240)), ((121, 0), (119, 240))]
+                for img, (pos, sz) in zip(valid_imgs, slots):
+                    img_rgb = make_thumbnail_rgb(img, (240, 240))
+                    canvas.paste(ImageOps.fit(img_rgb, sz, Image.Resampling.LANCZOS), pos)
+            elif n == 3:
+                slots = [((0, 0), (119, 240)), ((121, 0), (119, 119)), ((121, 121), (119, 119))]
+                for img, (pos, sz) in zip(valid_imgs, slots):
+                    img_rgb = make_thumbnail_rgb(img, (240, 240))
+                    canvas.paste(ImageOps.fit(img_rgb, sz, Image.Resampling.LANCZOS), pos)
+            else:
+                slots = [((0, 0), (119, 119)), ((121, 0), (119, 119)), ((0, 121), (119, 119)), ((121, 121), (119, 119))]
+                for img, (pos, sz) in zip(valid_imgs[:4], slots):
+                    img_rgb = make_thumbnail_rgb(img, (160, 160))
+                    canvas.paste(ImageOps.fit(img_rgb, sz, Image.Resampling.LANCZOS), pos)
+        finally:
+            for img in valid_imgs:
+                try: img.close()
+                except Exception: pass
         return canvas
 
 class ImageLoaderWorker(QRunnable):
@@ -820,33 +938,34 @@ class ImageLoaderWorker(QRunnable):
         except Exception as e:
             logging.debug(f"[workers.py] SQLite Read Error for {self.path}: {e}")
 
-        # 2. If not found in cache, generate it from disk (images only)
+        # 2. If not found in cache, generate it from disk (images, GIFs, Ugoira, and single-frame video)
         if qimg is None or qimg.isNull():
-            if ext in (EXT_VID | EXT_GIF | EXT_ZIP):
-                pass # Skip generating heavy video/animation thumbnails on foreground thread pool
-            else:
-                try:
-                    pil_img, _ = load_media_thumbnail(self.path)
-                    if pil_img:
-                        thumb_img = make_thumbnail_rgb(pil_img, (240, 240))
-                        bio = io.BytesIO()
-                        thumb_img.save(bio, 'JPEG', quality=80)
-                        blob = bio.getvalue()
+            pil_img = None
+            try:
+                pil_img, loaded_ftype = load_media_thumbnail(self.path)
+                if pil_img is not None:
+                    thumb_img = make_thumbnail_rgb(pil_img, (240, 240))
+                    bio = io.BytesIO()
+                    thumb_img.save(bio, 'JPEG', quality=80)
+                    blob = bio.getvalue()
+                    qimg = QImage()
+                    qimg.loadFromData(blob)
 
-                        bio_load = io.BytesIO(blob)
-                        qimg = QImage()
-                        qimg.loadFromData(bio_load.getvalue())
-
-                    # Try to save back to SQLite cache
-                    try:
-                        conn = get_thread_local_conn(self.db_file, timeout=10.0)
-                        cursor = conn.cursor()
-                        cursor.execute("INSERT OR REPLACE INTO file_thumbnails (path, image_data) VALUES (?, ?)", (self.path, blob))
-                        conn.commit()
-                    except Exception as e:
-                        logging.debug(f"[workers.py] SQLite Write Error for {self.path}: {e}")
-                except Exception as e:
-                    logging.debug(f"[workers.py] Thumbnail Generation Error for {self.path}: {e}")
+                    # Never permanently cache transient 'ERROR' placeholders into SQLite
+                    if blob and loaded_ftype != 'ERROR':
+                        try:
+                            conn = get_thread_local_conn(self.db_file, timeout=10.0)
+                            cursor = conn.cursor()
+                            cursor.execute("INSERT OR REPLACE INTO file_thumbnails (path, image_data) VALUES (?, ?)", (self.path, blob))
+                            conn.commit()
+                        except Exception as e:
+                            logging.debug(f"[workers.py] SQLite Write Error for {self.path}: {e}")
+            except Exception as e:
+                logging.debug(f"[workers.py] Thumbnail Generation Error for {self.path}: {e}")
+            finally:
+                if pil_img is not None:
+                    try: pil_img.close()
+                    except Exception: pass
 
         # 3. Emit the loaded thumbnail
         if qimg and not qimg.isNull():
@@ -1005,45 +1124,40 @@ class StreamScanner(QRunnable):
         if not self.running:
             return
 
-        # 1. Fetch all files currently in DB under this root
+        # 1. Fetch all files currently in DB under this root (handles drive roots, trailing slashes, emoji, and / vs \)
         db_files = {} # path -> (size, mtime, ctime)
         root_has_index = False
         try:
-            search_prefix = self.root + os.sep
-            search_prefix_upper = self.root + os.sep + "\uffff"
-            try:
-                cursor.execute("SELECT path, size, mtime, ctime FROM file_index WHERE path >= ? AND path < ?", (search_prefix, search_prefix_upper))
-                rows = cursor.fetchall()
-                root_has_index = len(rows) > 0
+            from database import build_path_prefix_ranges
+            for search_prefix, search_prefix_upper in build_path_prefix_ranges(self.root):
+                try:
+                    cursor.execute("SELECT path, size, mtime, ctime FROM file_index WHERE path >= ? AND path < ?", (search_prefix, search_prefix_upper))
+                    rows = cursor.fetchall()
+                except sqlite3.OperationalError:
+                    cursor.execute("SELECT path, size, mtime FROM file_index WHERE path >= ? AND path < ?", (search_prefix, search_prefix_upper))
+                    rows = cursor.fetchall()
+                if rows:
+                    root_has_index = True
                 for row in rows:
                     if not self.running:
                         return
                     if self.matched_tag_paths is not None and row[0] not in self.matched_tag_paths:
                         continue
                     db_files[row[0]] = (row[1], row[2], row[3] if len(row) > 3 and row[3] is not None else 0.0)
-            except sqlite3.OperationalError:
-                cursor.execute("SELECT path, size, mtime FROM file_index WHERE path >= ? AND path < ?", (search_prefix, search_prefix_upper))
-                rows = cursor.fetchall()
-                root_has_index = len(rows) > 0
-                for row in rows:
-                    if not self.running:
-                        return
-                    if self.matched_tag_paths is not None and row[0] not in self.matched_tag_paths:
-                        continue
-                    db_files[row[0]] = (row[1], row[2], 0.0)
-        except Exception as e:
+        except Exception:
             pass
 
         if not self.running:
             return
 
+        db_norm_map = {os.path.normcase(os.path.normpath(p)): p for p in db_files.keys()}
         seen_on_disk = set()
         new_or_updated = []
         ui_batch = []; batch_size = 500
         emitted_count = 0
 
-        # If using cache, immediately send the existing DB entries to the UI
-        if self.use_cache:
+        # If using cache and NOT performing a full sync_disk rescan, immediately send cached DB entries
+        if self.use_cache and not self.sync_disk:
             db_list = []
             for path, (size, mtime, ctime) in db_files.items():
                 if not self.running:
@@ -1069,104 +1183,125 @@ class StreamScanner(QRunnable):
             _safe_emit(self.signals.api_log, f"โหลดรายการเสร็จสิ้น พบไฟล์ทั้งหมด {emitted_count:,} ไฟล์")
             return
 
-        # 2. Walk directory to find additions and modifications
-        for r, d, f in os.walk(self.root):
-            if not self.running: break
-            d[:] = [dirname for dirname in d if not dirname.startswith('.')]
-            for file in f:
-                if not self.running: break
-                if file.startswith('.'): continue
-                full_path = os.path.join(r, file)
-                if self.check_filter(file, full_path):
-                    seen_on_disk.add(full_path)
+        # 2. Walk directory to find additions and modifications (single os.stat per file)
+        if not self.root or not os.path.isdir(self.root):
+            logging.error(f"Root directory inaccessible or missing in StreamScanner: {self.root}")
+            _safe_emit(self.signals.api_log, f"⚠️ ไม่สามารถเข้าถึงโฟลเดอร์คลังไฟล์ได้: {self.root} (ข้ามการลบข้อมูลเพื่อความปลอดภัย)")
+            _safe_emit(self.signals.scan_finished, self.gen_id, emitted_count)
+            return
 
+        try:
+            for r, d, f in os.walk(self.root):
+                if not self.running: break
+                d[:] = [dirname for dirname in d if not dirname.startswith('.')]
+                for file in f:
+                    if not self.running: break
+                    if file.startswith('.'): continue
+                    full_path = os.path.join(r, file)
+                    ext = os.path.splitext(file)[1].lower()
+                    if ext not in ALL_MEDIA_EXT:
+                        continue
+                    if self.filter_mode == 'PHOTO' and ext not in EXT_IMG:
+                        continue
+                    if self.filter_mode == 'ANIMATE' and ext not in (EXT_GIF | EXT_VID | EXT_ZIP):
+                        continue
                     try:
                         st = os.stat(full_path)
                         fsize = st.st_size
                         fmtime = st.st_mtime
                         fctime = st.st_ctime
-                    except:
+                    except Exception:
                         continue
 
-                    in_db = full_path in db_files
-                    if not in_db:
-                        new_or_updated.append((full_path, fsize, fmtime, fctime, r))
-                        ui_batch.append((full_path, fsize, fmtime, fctime)) # ส่งไฟล์ที่เพิ่งค้นพบใหม่ให้ UI ทันที!
-                    else:
-                        db_size, db_mtime, db_ctime = db_files[full_path]
-                        if abs(fsize - db_size) > 0.01 or abs(fmtime - db_mtime) > 1.0:
-                            new_or_updated.append((full_path, fsize, fmtime, fctime, r))
-                            if not self.use_cache:
-                                ui_batch.append((full_path, fsize, fmtime, fctime))
+                    norm_fp = os.path.normcase(os.path.normpath(full_path))
+                    canonical_path = full_path if full_path in db_files else db_norm_map.get(norm_fp, full_path)
+
+                    if self.check_filter(file, canonical_path, fsize=fsize, fmtime=fmtime):
+                        seen_on_disk.add(canonical_path)
+
+                        in_db = canonical_path in db_files
+                        if not in_db:
+                            new_or_updated.append((canonical_path, fsize, fmtime, fctime, r))
+                            ui_batch.append((canonical_path, fsize, fmtime, fctime))
                         else:
-                            if not self.use_cache:
-                                ui_batch.append((full_path, fsize, fmtime, fctime))
+                            db_size, db_mtime, db_ctime = db_files[canonical_path]
+                            if abs(fsize - db_size) > 0.01 or abs(fmtime - db_mtime) > 1.0:
+                                new_or_updated.append((canonical_path, fsize, fmtime, fctime, r))
+                            if self.sync_disk or not self.use_cache:
+                                ui_batch.append((canonical_path, fsize, fmtime, fctime))
 
-                    if len(ui_batch) >= batch_size:
-                        _safe_emit(self.signals.scan_batch, self.gen_id, ui_batch)
-                        ui_batch = []
+                        if len(ui_batch) >= batch_size:
+                            _safe_emit(self.signals.scan_batch, self.gen_id, ui_batch)
+                            ui_batch = []
 
-                    if len(new_or_updated) >= batch_size:
-                        self.save_batch_to_db(cursor, new_or_updated)
-                        new_or_updated = []
+                        if len(new_or_updated) >= batch_size:
+                            self.save_batch_to_db(conn, cursor, new_or_updated)
+                            new_or_updated = []
 
-        # CRITICAL SAFETY GUARD: If cancelled mid-walk, abort immediately without
-        # touching Step 3 (otherwise unseen DB rows would be falsely treated as deleted!).
-        if not self.running:
-            return
-
-        if ui_batch:
-            _safe_emit(self.signals.scan_batch, self.gen_id, ui_batch)
-        if new_or_updated:
-            self.save_batch_to_db(cursor, new_or_updated)
-
-        # 3. Clean up deleted files from SQLite index (only when full walk completed without cancellation)
-        deleted_paths = []
-        is_unfiltered_scan = (
-            self.filter_mode == 'ALL'
-            and self.matched_tag_paths is None
-            and not self.search_keyword
-            and self.min_size is None
-            and self.max_size is None
-            and self.min_mtime is None
-            and (not self.parsed_query or (
-                not self.parsed_query.file_types
-                and not self.parsed_query.keywords
-                and not self.parsed_query.include_artists
-                and not self.parsed_query.exclude_artists
-            ))
-        )
-        for path in db_files.keys():
-            if not self.running:
+            # CRITICAL SAFETY GUARD: If cancelled mid-walk or root disappeared, abort immediately without
+            # touching Step 3 (otherwise unseen DB rows would be falsely treated as deleted!).
+            if not self.running or not os.path.isdir(self.root):
                 return
-            if path not in seen_on_disk:
-                if is_unfiltered_scan or not os.path.exists(path):
+
+            if ui_batch:
+                _safe_emit(self.signals.scan_batch, self.gen_id, ui_batch)
+            if new_or_updated:
+                self.save_batch_to_db(conn, cursor, new_or_updated)
+
+            # 3. Clean up deleted files from SQLite index (only when full walk completed without cancellation)
+            deleted_paths = []
+            seen_on_disk_norm = {os.path.normcase(os.path.normpath(p)) for p in seen_on_disk}
+            for path in db_files.keys():
+                if not self.running:
+                    return
+                if (
+                    path not in seen_on_disk
+                    and os.path.normcase(os.path.normpath(path)) not in seen_on_disk_norm
+                    and not os.path.exists(path)
+                ):
                     deleted_paths.append((path,))
 
-        if deleted_paths and self.running:
+            if deleted_paths and self.running:
+                try:
+                    for i in range(0, len(deleted_paths), 500):
+                        batch_del = deleted_paths[i:i+500]
+                        cursor.executemany("DELETE FROM file_index WHERE path = ?", batch_del)
+                        cursor.executemany("DELETE FROM file_thumbnails WHERE path = ?", batch_del)
+                        cursor.executemany("DELETE FROM file_tags WHERE path = ?", batch_del)
+                    conn.commit()
+                except Exception:
+                    try:
+                        if conn.in_transaction:
+                            conn.rollback()
+                    except Exception:
+                        pass
+
+            if not self.running:
+                return
+
+            conn.commit()
+            total_count = len(seen_on_disk)
+            _safe_emit(self.signals.scan_finished, self.gen_id, total_count)
+            _safe_emit(self.signals.api_log, f"สแกนเสร็จสิ้น พบไฟล์ทั้งหมด {total_count} ไฟล์ (ลบไฟล์ที่หายไป {len(deleted_paths)} ไฟล์)")
+        finally:
             try:
-                for i in range(0, len(deleted_paths), 500):
-                    batch_del = deleted_paths[i:i+500]
-                    cursor.executemany("DELETE FROM file_index WHERE path = ?", batch_del)
-                    cursor.executemany("DELETE FROM file_thumbnails WHERE path = ?", batch_del)
-                    cursor.executemany("DELETE FROM file_tags WHERE path = ?", batch_del)
-                conn.commit()
-            except Exception as e:
+                if conn is not None and conn.in_transaction:
+                    conn.rollback()
+            except Exception:
                 pass
 
-        if not self.running:
-            return
-
-        conn.commit()
-        total_count = len(seen_on_disk)
-        _safe_emit(self.signals.scan_finished, self.gen_id, total_count)
-        _safe_emit(self.signals.api_log, f"สแกนเสร็จสิ้น พบไฟล์ทั้งหมด {total_count} ไฟล์ (ลบไฟล์ที่หายไป {len(deleted_paths)} ไฟล์)")
-
-    def save_batch_to_db(self, cursor, data_tuples):
+    def save_batch_to_db(self, conn, cursor, data_tuples):
         try:
             db_data = [(p, os.path.basename(p), parent, mt, s, ct) for p, s, mt, ct, parent in data_tuples]
             cursor.executemany("INSERT OR REPLACE INTO file_index (path, filename, parent_folder, mtime, size, ctime) VALUES (?, ?, ?, ?, ?, ?)", db_data)
-        except Exception as e: logging.error(f"Error: {e}")
+            conn.commit()
+        except Exception as e:
+            logging.error(f"Error saving file_index batch: {e}")
+            try:
+                if conn is not None and conn.in_transaction:
+                    conn.rollback()
+            except Exception:
+                pass
     def stop(self): self.running = False
 
 # ApiFetcherWorker ไม่ต้องแก้เยอะ เพราะมันทำงานแยกอิสระ แต่เพื่อความเข้ากันได้
@@ -1245,9 +1380,14 @@ class BooruNameUpdateWorker(QRunnable):
         self.ids = ids
         self.signals = WorkerSignals()
         self.running = True
+        self.pixiv_rate_limited = False
         self.danbooru_client = DanbooruClient()
 
     def fetch_artist(self, aid):
+        if not self.running:
+            return aid, None, None, "cancelled"
+        # Polite pacing: ~1 request/sec per worker thread (3 threads -> ~3 req/s max)
+        time.sleep(random.uniform(0.6, 1.0))
         if not self.running:
             return aid, None, None, "cancelled"
 
@@ -1265,6 +1405,10 @@ class BooruNameUpdateWorker(QRunnable):
                 'Referer': f'https://www.pixiv.net/en/users/{aid}'
             }
             res = requests.get(pixiv_url, headers=headers, timeout=5)
+            if res.status_code in (429, 403):
+                # Circuit breaker: stop hammering Pixiv from the user's IP (run() will emit alert & set running=False)
+                self.pixiv_rate_limited = True
+                return aid, None, None, "rate_limited"
             if res.status_code == 200:
                 data = res.json()
                 if not data.get('error'):
@@ -1317,43 +1461,61 @@ class BooruNameUpdateWorker(QRunnable):
     def run(self):
         # ใช้ ThreadPool แยกร่างทำงานพร้อมกันทีละ 3 คน ในชุดละ 100 รายการเพื่อไม่สร้างคิวล้น RAM
         BATCH_SIZE = 100
-        for i in range(0, len(self.ids), BATCH_SIZE):
-            if not self.running:
-                break
-            batch = self.ids[i:i + BATCH_SIZE]
-            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
-                futures = {executor.submit(self.fetch_artist, aid): aid for aid in batch}
+        try:
+            for i in range(0, len(self.ids), BATCH_SIZE):
+                if not self.running:
+                    break
+                batch = self.ids[i:i + BATCH_SIZE]
+                with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
+                    futures = {executor.submit(self.fetch_artist, aid): aid for aid in batch}
 
-                for future in concurrent.futures.as_completed(futures):
-                    if not self.running: 
-                        executor.shutdown(wait=False, cancel_futures=True)
-                        break
+                    for future in concurrent.futures.as_completed(futures):
+                        if not self.running:
+                            executor.shutdown(wait=False, cancel_futures=True)
+                            break
 
-                    aid, found_name, avatar_blob, status = future.result()
-
-                    if found_name:
                         try:
-                            conn_write = get_thread_local_conn(DB_FILE, timeout=5.0)
-                            cursor_write = conn_write.cursor()
-                            if avatar_blob:
-                                cursor_write.execute('UPDATE artists SET name=?, profile_blob=? WHERE artist_id=?', (found_name, avatar_blob, aid))
-                                if cursor_write.rowcount == 0:
-                                    cursor_write.execute('INSERT INTO artists (artist_id, name, profile_blob) VALUES (?, ?, ?)', (aid, found_name, avatar_blob))
-                            else:
-                                cursor_write.execute('UPDATE artists SET name=?, profile_blob=COALESCE(?, profile_blob) WHERE artist_id=?', (found_name, None, aid))
-                                if cursor_write.rowcount == 0:
-                                    cursor_write.execute('INSERT INTO artists (artist_id, name) VALUES (?, ?)', (aid, found_name))
-                            conn_write.commit()
+                            aid, found_name, avatar_blob, status = future.result()
                         except Exception as e:
-                            logging.error(f"Error saving artist {aid}: {e}")
+                            logging.debug(f"Artist update future error: {e}")
+                            continue
 
-                        _safe_emit(self.signals.api_updated, aid, found_name, avatar_blob)
-                        if status == "deleted":
-                            _safe_emit(self.signals.api_log, f"ID {aid}: บัญชีถูกลบ/ปิดไปแล้วจาก Pixiv -> บันทึกเป็น [Deleted User]")
+                        if status == "rate_limited":
+                            self.running = False
+                            _safe_emit(self.signals.api_log, "🛡️ Pixiv ตอบ HTTP 429/403 — หยุดอัปเดตชื่อทันทีเพื่อป้องกัน IP/บัญชี กรุณาพัก 15–30 นาที")
+                            executor.shutdown(wait=False, cancel_futures=True)
+                            break
+                        if status == "cancelled":
+                            continue
+
+                        if found_name:
+                            try:
+                                conn_write = get_thread_local_conn(DB_FILE, timeout=5.0)
+                                cursor_write = conn_write.cursor()
+                                if avatar_blob:
+                                    cursor_write.execute('UPDATE artists SET name=?, profile_blob=? WHERE artist_id=?', (found_name, avatar_blob, aid))
+                                    if cursor_write.rowcount == 0:
+                                        cursor_write.execute('INSERT INTO artists (artist_id, name, profile_blob) VALUES (?, ?, ?)', (aid, found_name, avatar_blob))
+                                else:
+                                    cursor_write.execute('UPDATE artists SET name=?, profile_blob=COALESCE(?, profile_blob) WHERE artist_id=?', (found_name, None, aid))
+                                    if cursor_write.rowcount == 0:
+                                        cursor_write.execute('INSERT INTO artists (artist_id, name) VALUES (?, ?)', (aid, found_name))
+                                conn_write.commit()
+                            except Exception as e:
+                                logging.error(f"Error saving artist {aid}: {e}")
+
+                            _safe_emit(self.signals.api_updated, aid, found_name, avatar_blob)
+                            if status == "deleted":
+                                _safe_emit(self.signals.api_log, f"ID {aid}: บัญชีถูกลบ/ปิดไปแล้วจาก Pixiv -> บันทึกเป็น [Deleted User]")
+                            else:
+                                _safe_emit(self.signals.api_log, f"Found: {found_name}")
                         else:
-                            _safe_emit(self.signals.api_log, f"Found: {found_name}")
-                    else:
-                        _safe_emit(self.signals.api_log, f"ID {aid} not found in Pixiv/Danbooru/Safebooru")
+                            _safe_emit(self.signals.api_log, f"ID {aid} not found in Pixiv/Danbooru/Safebooru")
+        finally:
+            try:
+                self.danbooru_client.close()
+            except Exception:
+                pass
 
         _safe_emit(self.signals.api_log, "Name Update Finished")
 
@@ -1395,15 +1557,20 @@ class BackgroundThumbnailPreloader(QRunnable):
 
         # 3. ฟังก์ชันแปลงปกแยกบน Thread ต่างหาก (ใช้พลัง CPU หลายคอร์)
         def generate_thumbnail(path):
+            pil_img = None
             try:
-                pil_img, _ = load_media_thumbnail(path)
-                if pil_img:
+                pil_img, loaded_ftype = load_media_thumbnail(path)
+                if pil_img and loaded_ftype != 'ERROR':
                     thumb_img = make_thumbnail_rgb(pil_img, (240, 240))
                     bio = io.BytesIO()
                     thumb_img.save(bio, 'JPEG', quality=80)
                     return path, bio.getvalue()
             except Exception:
                 pass
+            finally:
+                if pil_img is not None:
+                    try: pil_img.close()
+                    except Exception: pass
             return path, None
 
         # ใช้ Thread น้อยลงเพื่อไม่แย่ง RAM และ CPU กับการทำงานหลักของ UI
@@ -1457,6 +1624,7 @@ class DownloadSignals(QObject):
     log = pyqtSignal(str)
     progress = pyqtSignal(int, int)
     finished = pyqtSignal(bool, str)
+    file_saved = pyqtSignal(str, str, str)
 
 
 class PixivDownloaderWorker(QRunnable):
@@ -1464,7 +1632,7 @@ class PixivDownloaderWorker(QRunnable):
         super().__init__()
         self.mode = mode  # 'ILLUST', 'ARTIST', or 'BOOKMARK'
         self.target_id = target_id
-        self.output_dir = output_dir
+        self.output_dir = output_dir.rstrip('/\\') if output_dir and len(output_dir) > 3 else output_dir
         self.cookie = cookie
         self.bookmark_rest = bookmark_rest
         self.max_limit = max_limit
@@ -1477,6 +1645,8 @@ class PixivDownloaderWorker(QRunnable):
         self.safety_abort_reason = None
         self._cached_meta_by_id = {}
         self._local_vocab = None
+        self.downloaded_files_count = 0
+        self.affected_artists = set()
 
     def stop(self):
         self.running = False
@@ -1590,22 +1760,30 @@ class PixivDownloaderWorker(QRunnable):
                 return False
             if r.status_code == 200:
                 os.makedirs(os.path.dirname(filepath), exist_ok=True)
-                with open(filepath, 'wb') as f:
+                part_path = filepath + ".part"
+                expected_len = int(r.headers.get('content-length') or 0)
+                written = 0
+                with open(part_path, 'wb') as f:
                     for chunk in r.iter_content(chunk_size=8192):
                         if not self.running:
                             break
                         f.write(chunk)
-                if not self.running:
-                    if os.path.exists(filepath):
-                        try: os.remove(filepath)
+                        written += len(chunk)
+                if not self.running or (expected_len and written != expected_len) or written == 0:
+                    if os.path.exists(part_path):
+                        try: os.remove(part_path)
                         except Exception: pass
+                    if self.running:
+                        _safe_emit(self.signals.log, f"⚠️ Incomplete download discarded: {os.path.basename(filepath)} ({written}/{expected_len} bytes)")
                     return False
+                os.replace(part_path, filepath)
                 return True
         except Exception as e:
             _safe_emit(self.signals.log, f"❌ Error downloading {os.path.basename(filepath)}: {e}")
-            if os.path.exists(filepath):
-                try: os.remove(filepath)
-                except Exception: pass
+            for leftover in (filepath + ".part",):
+                if os.path.exists(leftover):
+                    try: os.remove(leftover)
+                    except Exception: pass
         finally:
             if r is not None:
                 try: r.close()
@@ -1614,39 +1792,84 @@ class PixivDownloaderWorker(QRunnable):
 
     def register_file_in_db(self, filepath, artist_id, artist_name):
         try:
-            conn = get_thread_local_conn(self.db_file, timeout=10.0)
+            conn = get_thread_local_conn(self.db_file, timeout=15.0)
             cursor = conn.cursor()
-        
-            # 1. Register or update artist name
-            if artist_id and artist_name:
-                cursor.execute('UPDATE artists SET name=? WHERE artist_id=?', (artist_name, artist_id))
-                if cursor.rowcount == 0:
-                    cursor.execute('INSERT OR IGNORE INTO artists (artist_id, name) VALUES (?, ?)', (artist_id, artist_name))
-        
-            # 2. Register file in index
+
             filename = os.path.basename(filepath)
             parent_folder = os.path.dirname(filepath)
+            folder_key = str(artist_id or os.path.basename(parent_folder) or "").strip()
+
+            # 1. Register or update artist name
+            if folder_key and artist_name:
+                cursor.execute('UPDATE artists SET name=? WHERE artist_id=?', (artist_name, folder_key))
+                if cursor.rowcount == 0:
+                    cursor.execute('INSERT OR IGNORE INTO artists (artist_id, name) VALUES (?, ?)', (folder_key, artist_name))
+
+            # 2. Register file in file_index
             try:
                 st = os.stat(filepath)
                 size = st.st_size
                 mtime = st.st_mtime
                 ctime = st.st_ctime
-            except:
+            except Exception:
                 size = 0
                 mtime = 0.0
                 ctime = 0.0
-        
-            cursor.execute('INSERT OR REPLACE INTO file_index (path, filename, parent_folder, mtime, size, ctime) VALUES (?, ?, ?, ?, ?, ?)',
-                           (filepath, filename, parent_folder, mtime, size, ctime))
 
-            # 3. Immediately auto-tag downloaded file in 0ms offline using cached Pixiv metadata + 63k Danbooru vocab
+            cursor.execute(
+                'INSERT OR REPLACE INTO file_index (path, filename, parent_folder, mtime, size, ctime) VALUES (?, ?, ?, ?, ?, ?)',
+                (filepath, filename, parent_folder, mtime, size, ctime)
+            )
+
+            # 3. Upsert artist folder in `thumbnails` immediately so Folders view & startup cache see it in 0ms
+            if folder_key and os.path.isdir(parent_folder):
+                try:
+                    dst = os.stat(parent_folder)
+                    dir_mtime = dst.st_mtime
+                    dir_ctime = dst.st_ctime
+                except Exception:
+                    dir_mtime = mtime
+                    dir_ctime = ctime
+
+                try:
+                    actual_fcount = sum(
+                        1 for e in os.scandir(parent_folder)
+                        if not e.name.startswith('.') and os.path.splitext(e.name)[1].lower() in ALL_MEDIA_EXT
+                    )
+                except Exception:
+                    actual_fcount = 1
+
+                # Keep existing 2x2 cover if folder already had 4+ files; otherwise clear image_data so a fresh adaptive cover generates
+                cursor.execute(
+                    """
+                    INSERT INTO thumbnails (artist_id, image_data, folder_mtime, file_count, folder_ctime)
+                    VALUES (?, NULL, ?, ?, ?)
+                    ON CONFLICT(artist_id) DO UPDATE SET
+                        image_data = CASE
+                            WHEN thumbnails.image_data IS NOT NULL AND COALESCE(thumbnails.file_count, 0) >= 4
+                                THEN thumbnails.image_data
+                            ELSE NULL
+                        END,
+                        folder_mtime = excluded.folder_mtime,
+                        file_count = excluded.file_count,
+                        folder_ctime = COALESCE(NULLIF(thumbnails.folder_ctime, 0), excluded.folder_ctime)
+                    """,
+                    (folder_key, dir_mtime, actual_fcount, dir_ctime)
+                )
+
+            # 4. Immediately auto-tag downloaded file in 0ms offline using cached Pixiv metadata + 63k Danbooru vocab
             #    (raw pixiv_meta:{id} also remains permanently cached in danbooru_tag_cache!)
             applied_cnt = self._apply_cached_pixiv_tags_offline(cursor, filepath)
             conn.commit()
             if applied_cnt > 0:
                 invalidate_tag_stats_cache(self.db_file)
-        except Exception:
-            pass
+
+            self.downloaded_files_count += 1
+            if folder_key:
+                self.affected_artists.add(folder_key)
+            _safe_emit(self.signals.file_saved, filepath, folder_key, str(artist_name or ""))
+        except Exception as e:
+            logging.error(f"Error registering downloaded file {filepath} in DB: {e}")
 
     def _apply_cached_pixiv_tags_offline(self, cursor, filepath):
         """
@@ -2075,7 +2298,8 @@ class PixivDownloaderWorker(QRunnable):
                 cached_tag_cnt = self._cache_pixiv_illust_meta(self.target_id, body)
                 if cached_tag_cnt > 0:
                     _safe_emit(self.signals.log, f"🏷️ Cached {cached_tag_cnt} Pixiv tags for ID {self.target_id} (0 extra requests)")
-                artist_id = str(body.get('userId'))
+                raw_uid = body.get('userId')
+                artist_id = str(raw_uid) if (raw_uid is not None and str(raw_uid).isdigit()) else "unknown"
                 artist_name = body.get('userName', 'Unknown Artist')
                 artist_folder = artist_id
             
@@ -2131,6 +2355,7 @@ class PixivDownloaderWorker(QRunnable):
                 
                     if os.path.exists(dest_file):
                         _safe_emit(self.signals.log, f"⏭️ File already exists, skipping: {filename}")
+                        self.register_file_in_db(dest_file, artist_id, artist_name)
                         downloaded += 1
                         _safe_emit(self.signals.progress, downloaded, total_pages)
                         continue
@@ -2280,43 +2505,42 @@ class PixivDownloaderWorker(QRunnable):
                                         break
                                     if not pages and x_restrict > 0 and not self.cookie:
                                         _safe_emit(self.signals.log, f"   ⚠️ Skipping R-18 Illust ID {ill_id} (Requires PHPSESSID cookie)")
-                                        continue
-                                
-                                    has_downloaded_any_page = False
-                                    for p_idx, page in enumerate(pages):
-                                        if not self.running: break
-                                        orig_url = page.get('urls', {}).get('original')
-                                        if not orig_url: continue
-                                    
-                                        orig_filename = os.path.basename(orig_url)
-                                        base_name, ext = os.path.splitext(orig_filename)
-                                        filename = f"{base_name} - {clean_title}{ext}" if clean_title else orig_filename
-                                        dest_file = os.path.join(dest_dir, filename)
-                                    
-                                        if os.path.exists(dest_file):
-                                             _safe_emit(self.signals.log, f"   ⏭️ Skipping existing: {filename}")
-                                             continue
+                                    else:
+                                        has_downloaded_any_page = False
+                                        for p_idx, page in enumerate(pages):
+                                            if not self.running: break
+                                            orig_url = page.get('urls', {}).get('original')
+                                            if not orig_url: continue
                                         
-                                        _safe_emit(self.signals.log, f"   📥 Downloading page {p_idx+1}: {filename}...")
-                                        if self.download_image(orig_url, dest_file):
-                                            _safe_emit(self.signals.log, f"   ✅ Success: {filename}")
-                                            has_downloaded_any_page = True
-                                            self.register_file_in_db(dest_file, self.target_id, artist_name)
+                                            orig_filename = os.path.basename(orig_url)
+                                            base_name, ext = os.path.splitext(orig_filename)
+                                            filename = f"{base_name} - {clean_title}{ext}" if clean_title else orig_filename
+                                            dest_file = os.path.join(dest_dir, filename)
+
+                                            if os.path.exists(dest_file):
+                                                 _safe_emit(self.signals.log, f"   ⏭️ Skipping existing: {filename}")
+                                                 continue
+
+                                            _safe_emit(self.signals.log, f"   📥 Downloading page {p_idx+1}: {filename}...")
+                                            if self.download_image(orig_url, dest_file):
+                                                _safe_emit(self.signals.log, f"   ✅ Success: {filename}")
+                                                has_downloaded_any_page = True
+                                                self.register_file_in_db(dest_file, self.target_id, artist_name)
+                                            if not self.running:
+                                                break
+
+                                            if p_idx < len(pages) - 1:
+                                                self.interruptible_sleep(random.uniform(1.8, 3.5))
+
                                         if not self.running:
                                             break
-                                    
-                                        if p_idx < len(pages) - 1:
-                                            self.interruptible_sleep(random.uniform(1.8, 3.5))
-                                
-                                    if not self.running:
-                                        break
-                                    if has_downloaded_any_page:
-                                        downloaded_works += 1
-                                    
-                                    if self.max_limit and downloaded_works >= self.max_limit:
-                                        _safe_emit(self.signals.log, f"🛑 Reached download limit of {self.max_limit} works. Stopping.")
-                                        _safe_emit(self.signals.finished, True, f"Reached download limit of {self.max_limit} works.")
-                                        return
+                                        if has_downloaded_any_page:
+                                            downloaded_works += 1
+
+                                        if self.max_limit and downloaded_works >= self.max_limit:
+                                            _safe_emit(self.signals.log, f"🛑 Reached download limit of {self.max_limit} works. Stopping.")
+                                            _safe_emit(self.signals.finished, True, f"Reached download limit of {self.max_limit} works.")
+                                            return
                         else:
                             consecutive_errors += 1
                             _safe_emit(self.signals.log, f"   ⚠️ HTTP {r_ill.status_code} on Illust {ill_id}")
@@ -2408,9 +2632,9 @@ class PixivDownloaderWorker(QRunnable):
                             break  # No more bookmarks
                 
                         for work in works:
-                            ill_id = str(work.get('id'))
-                            if ill_id:
-                                illust_ids.append(ill_id)
+                            raw_wid = work.get('id')
+                            if raw_wid is not None and str(raw_wid).isdigit():
+                                illust_ids.append(str(raw_wid))
                     finally:
                         if r is not None:
                             try: r.close()
@@ -2488,7 +2712,8 @@ class PixivDownloaderWorker(QRunnable):
                                 ill_body = ill_data.get('body', {})
                                 self._cache_pixiv_illust_meta(ill_id, ill_body)
                                 illust_type = ill_body.get('illustType')
-                                artist_id = str(ill_body.get('userId'))
+                                raw_uid = ill_body.get('userId')
+                                artist_id = str(raw_uid) if (raw_uid is not None and str(raw_uid).isdigit()) else "unknown"
                                 artist_name = ill_body.get('userName', 'Unknown Artist')
                                 artist_dir = os.path.join(self.output_dir, artist_id)
                             
@@ -2519,43 +2744,42 @@ class PixivDownloaderWorker(QRunnable):
                                         break
                                     if not pages and x_restrict > 0 and not self.cookie:
                                         _safe_emit(self.signals.log, f"   ⚠️ Skipping R-18 Bookmarked Illust ID {ill_id} (Requires PHPSESSID cookie)")
-                                        continue
-                                
-                                    has_downloaded_any_page = False
-                                    for p_idx, page in enumerate(pages):
-                                        if not self.running: break
-                                        orig_url = page.get('urls', {}).get('original')
-                                        if not orig_url: continue
-                                    
-                                        orig_filename = os.path.basename(orig_url)
-                                        base_name, ext = os.path.splitext(orig_filename)
-                                        filename = f"{base_name} - {clean_title}{ext}" if clean_title else orig_filename
-                                        dest_file = os.path.join(artist_dir, filename)
-                                    
-                                        if os.path.exists(dest_file):
-                                            _safe_emit(self.signals.log, f"   ⏭️ Skipping existing: {filename}")
-                                            continue
+                                    else:
+                                        has_downloaded_any_page = False
+                                        for p_idx, page in enumerate(pages):
+                                            if not self.running: break
+                                            orig_url = page.get('urls', {}).get('original')
+                                            if not orig_url: continue
                                         
-                                        _safe_emit(self.signals.log, f"   📥 Downloading page {p_idx+1}: {filename}...")
-                                        if self.download_image(orig_url, dest_file):
-                                            _safe_emit(self.signals.log, f"   ✅ Success: {filename}")
-                                            has_downloaded_any_page = True
-                                            self.register_file_in_db(dest_file, artist_id, artist_name)
+                                            orig_filename = os.path.basename(orig_url)
+                                            base_name, ext = os.path.splitext(orig_filename)
+                                            filename = f"{base_name} - {clean_title}{ext}" if clean_title else orig_filename
+                                            dest_file = os.path.join(artist_dir, filename)
+
+                                            if os.path.exists(dest_file):
+                                                _safe_emit(self.signals.log, f"   ⏭️ Skipping existing: {filename}")
+                                                continue
+
+                                            _safe_emit(self.signals.log, f"   📥 Downloading page {p_idx+1}: {filename}...")
+                                            if self.download_image(orig_url, dest_file):
+                                                _safe_emit(self.signals.log, f"   ✅ Success: {filename}")
+                                                has_downloaded_any_page = True
+                                                self.register_file_in_db(dest_file, artist_id, artist_name)
+                                            if not self.running:
+                                                break
+
+                                            if p_idx < len(pages) - 1:
+                                                self.interruptible_sleep(random.uniform(1.8, 3.5))
+
                                         if not self.running:
                                             break
-                                    
-                                        if p_idx < len(pages) - 1:
-                                            self.interruptible_sleep(random.uniform(1.8, 3.5))
-                                
-                                    if not self.running:
-                                        break
-                                    if has_downloaded_any_page:
-                                        downloaded_works += 1
-                                    
-                                    if self.max_limit and downloaded_works >= self.max_limit:
-                                        _safe_emit(self.signals.log, f"🛑 Reached download limit of {self.max_limit} works. Stopping.")
-                                        _safe_emit(self.signals.finished, True, f"Reached download limit of {self.max_limit} works.")
-                                        return
+                                        if has_downloaded_any_page:
+                                            downloaded_works += 1
+
+                                        if self.max_limit and downloaded_works >= self.max_limit:
+                                            _safe_emit(self.signals.log, f"🛑 Reached download limit of {self.max_limit} works. Stopping.")
+                                            _safe_emit(self.signals.finished, True, f"Reached download limit of {self.max_limit} works.")
+                                            return
                         else:
                             consecutive_errors += 1
                             _safe_emit(self.signals.log, f"   ⚠️ HTTP {r_ill.status_code} on Bookmarked Illust {ill_id}")
@@ -2609,6 +2833,7 @@ class DatabaseOptimizerWorker(QRunnable):
 
     @pyqtSlot()
     def run(self):
+        conn = None
         try:
             from database import cleanup_orphaned_records
             close_all_thread_local_conns()
@@ -2617,10 +2842,15 @@ class DatabaseOptimizerWorker(QRunnable):
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             conn.execute("VACUUM")
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            conn.close()
             _safe_emit(self.signals.api_log, "SUCCESS")
         except Exception as e:
             _safe_emit(self.signals.api_log, f"ERROR: {e}")
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
 class AiTagWorkerSignals(QObject):
     progress = pyqtSignal(int, int, str, float, float)  # current, total, filename, fps, eta_seconds
@@ -2763,9 +2993,11 @@ class AiTaggingWorker(QRunnable):
             # Fallback to file_index table if disk walk found nothing
             if not disk_files:
                 if self.root_path:
-                    search_prefix = self.root_path + os.sep
-                    search_prefix_upper = self.root_path + os.sep + "\uffff"
-                    cursor.execute("SELECT path FROM file_index WHERE path >= ? AND path < ? ORDER BY mtime DESC", (search_prefix, search_prefix_upper))
+                    from database import build_path_prefix_ranges
+                    ranges = build_path_prefix_ranges(self.root_path)
+                    or_sql = " OR ".join(["(path >= ? AND path < ?)"] * len(ranges))
+                    params = [v for r in ranges for v in r]
+                    cursor.execute(f"SELECT path FROM file_index WHERE ({or_sql}) ORDER BY mtime DESC", params)
                 else:
                     cursor.execute("SELECT path FROM file_index ORDER BY mtime DESC")
                 disk_files = [row[0] for row in cursor.fetchall()]
@@ -2776,16 +3008,18 @@ class AiTaggingWorker(QRunnable):
                 _safe_emit(self.signals.log, f"🔄 โหมดสแกนใหม่ทั้งหมด (Full Re-scan): เตรียมสแกนทับทั้งหมด {len(target_files):,} ไฟล์...")
             elif self.rescan_unknown_chars:
                 if self.root_path:
-                    search_prefix = self.root_path + os.sep
-                    search_prefix_upper = self.root_path + os.sep + "\uffff"
+                    from database import build_path_prefix_ranges
+                    ranges = build_path_prefix_ranges(self.root_path)
+                    or_sql = " OR ".join(["(path >= ? AND path < ?)"] * len(ranges))
+                    params = [v for r in ranges for v in r]
                     cursor.execute(
-                        "SELECT DISTINCT path FROM file_tags WHERE path >= ? AND path < ? AND tag_name != '__none__' AND category NOT IN (10, 11, 99)",
-                        (search_prefix, search_prefix_upper)
+                        f"SELECT DISTINCT path FROM file_tags WHERE ({or_sql}) AND tag_name != '__none__' AND category NOT IN (10, 11, 99)",
+                        params
                     )
                     already_tagged_set = {row[0] for row in cursor.fetchall()}
                     cursor.execute(
-                        "SELECT DISTINCT path FROM file_tags WHERE path >= ? AND path < ? AND category = 4 AND tag_name != '__none__'",
-                        (search_prefix, search_prefix_upper)
+                        f"SELECT DISTINCT path FROM file_tags WHERE ({or_sql}) AND category = 4 AND tag_name != '__none__'",
+                        params
                     )
                     known_char_set = {row[0] for row in cursor.fetchall()}
                 else:
@@ -2798,8 +3032,16 @@ class AiTaggingWorker(QRunnable):
                     )
                     known_char_set = {row[0] for row in cursor.fetchall()}
 
-                target_files = [f for f in disk_files if f not in known_char_set]
-                unknown_count = sum(1 for f in target_files if f in already_tagged_set)
+                known_char_norm = {os.path.normcase(os.path.normpath(p)) for p in known_char_set}
+                already_tagged_norm = {os.path.normcase(os.path.normpath(p)) for p in already_tagged_set}
+                target_files = [
+                    f for f in disk_files
+                    if f not in known_char_set and os.path.normcase(os.path.normpath(f)) not in known_char_norm
+                ]
+                unknown_count = sum(
+                    1 for f in target_files
+                    if f in already_tagged_set or os.path.normcase(os.path.normpath(f)) in already_tagged_norm
+                )
                 new_count = len(target_files) - unknown_count
                 skipped_count = len(disk_files) - len(target_files)
                 _safe_emit(
@@ -2810,13 +3052,22 @@ class AiTaggingWorker(QRunnable):
                 )
             else:
                 if self.root_path:
-                    search_prefix = self.root_path + os.sep
-                    search_prefix_upper = self.root_path + os.sep + "\uffff"
-                    cursor.execute("SELECT DISTINCT path FROM file_tags WHERE path >= ? AND path < ? AND tag_name != '__none__' AND category NOT IN (10, 11, 99)", (search_prefix, search_prefix_upper))
+                    from database import build_path_prefix_ranges
+                    ranges = build_path_prefix_ranges(self.root_path)
+                    or_sql = " OR ".join(["(path >= ? AND path < ?)"] * len(ranges))
+                    params = [v for r in ranges for v in r]
+                    cursor.execute(
+                        f"SELECT DISTINCT path FROM file_tags WHERE ({or_sql}) AND tag_name != '__none__' AND category NOT IN (10, 11, 99)",
+                        params
+                    )
                 else:
                     cursor.execute("SELECT DISTINCT path FROM file_tags WHERE tag_name != '__none__' AND category NOT IN (10, 11, 99)")
                 already_tagged_set = {row[0] for row in cursor.fetchall()}
-                target_files = [f for f in disk_files if f not in already_tagged_set]
+                already_tagged_norm = {os.path.normcase(os.path.normpath(p)) for p in already_tagged_set}
+                target_files = [
+                    f for f in disk_files
+                    if f not in already_tagged_set and os.path.normcase(os.path.normpath(f)) not in already_tagged_norm
+                ]
                 skipped_count = len(disk_files) - len(target_files)
                 _safe_emit(
                     self.signals.log,
@@ -2987,6 +3238,8 @@ class AiTaggingWorker(QRunnable):
                         break
 
             if not current_batch:
+                if not any(t.is_alive() for t in prefetch_threads):
+                    break
                 continue
 
             t0 = time.time()
@@ -3065,6 +3318,11 @@ class AiTaggingWorker(QRunnable):
                     _safe_emit(self.signals.batch_saved, processed_count)
                 except Exception as e:
                     logging.error(f"Error committing tags batch: {e}")
+                    try:
+                        if conn.in_transaction:
+                            conn.rollback()
+                    except Exception:
+                        pass
 
         # Signal prefetch workers to finish
         was_stopped = self._user_stopped or (not self.running)
@@ -3072,6 +3330,14 @@ class AiTaggingWorker(QRunnable):
         while not idx_queue.empty():
             try: idx_queue.get_nowait(); idx_queue.task_done()
             except: break
+        while not prefetch_queue.empty():
+            try: prefetch_queue.get_nowait(); prefetch_queue.task_done()
+            except: break
+        for _pt in prefetch_threads:
+            try:
+                _pt.join(timeout=2.0)
+            except Exception:
+                pass
 
         # Commit any leftover batch
         if batch_tags:
@@ -3086,6 +3352,11 @@ class AiTaggingWorker(QRunnable):
                 conn.commit()
             except Exception as e:
                 logging.error(f"Error committing final tags batch: {e}")
+                try:
+                    if conn.in_transaction:
+                        conn.rollback()
+                except Exception:
+                    pass
 
         if processed_count > 0:
             invalidate_tag_stats_cache(self.db_file)
@@ -3639,25 +3910,33 @@ class DanbooruTagResolverWorker(QRunnable):
 
         if not disk_files:
             if self.root_path:
-                prefix = self.root_path + os.sep
-                prefix_upper = prefix + "\uffff"
-                cursor.execute("SELECT path FROM file_index WHERE path >= ? AND path < ? ORDER BY mtime DESC", (prefix, prefix_upper))
+                from database import build_path_prefix_ranges
+                ranges = build_path_prefix_ranges(self.root_path)
+                or_sql = " OR ".join(["(path >= ? AND path < ?)"] * len(ranges))
+                params = [v for r in ranges for v in r]
+                cursor.execute(f"SELECT path FROM file_index WHERE ({or_sql}) ORDER BY mtime DESC", params)
             else:
                 cursor.execute("SELECT path FROM file_index ORDER BY mtime DESC")
             disk_files = [row[0] for row in cursor.fetchall()]
 
         if self.root_path:
-            prefix = self.root_path + os.sep
-            prefix_upper = prefix + "\uffff"
+            from database import build_path_prefix_ranges
+            ranges = build_path_prefix_ranges(self.root_path)
+            or_sql = " OR ".join(["(path >= ? AND path < ?)"] * len(ranges))
+            params = [v for r in ranges for v in r]
             cursor.execute(
-                "SELECT DISTINCT path FROM file_tags WHERE path >= ? AND path < ? AND category = 4 AND tag_name != '__none__'",
-                (prefix, prefix_upper)
+                f"SELECT DISTINCT path FROM file_tags WHERE ({or_sql}) AND category = 4 AND tag_name != '__none__'",
+                params
             )
         else:
             cursor.execute("SELECT DISTINCT path FROM file_tags WHERE category = 4 AND tag_name != '__none__'")
         known_char_set = {row[0] for row in cursor.fetchall()}
+        known_char_norm = {os.path.normcase(os.path.normpath(p)) for p in known_char_set}
 
-        unknown_files = [f for f in disk_files if f not in known_char_set]
+        unknown_files = [
+            f for f in disk_files
+            if f not in known_char_set and os.path.normcase(os.path.normpath(f)) not in known_char_norm
+        ]
         return unknown_files, len(disk_files), len(known_char_set)
 
     @staticmethod
@@ -4162,10 +4441,12 @@ class DanbooruTagResolverWorker(QRunnable):
                                 cancel_check=lambda: not self.running
                             )
                             for c in to_api:
-                                s_list = api_series.get(c, [])
-                                series_by_char[c] = s_list
-                                to_save_series[f"char_series:{c}"] = s_list
-                        self._save_cache_entries(conn, cursor, to_save_series)
+                                if c in api_series:
+                                    s_list = api_series[c]
+                                    series_by_char[c] = s_list
+                                    to_save_series[f"char_series:{c}"] = s_list
+                        if self.running and to_save_series:
+                            self._save_cache_entries(conn, cursor, to_save_series)
 
                 for fp, char_list, cand in stage2_matches:
                     merged_series = []
@@ -4515,14 +4796,17 @@ class MasterCascadeTagWorker(QRunnable):
                             continue
                     slugs_api.append(s)
                 if slugs_api and danbooru_client is not None and self.running:
-                    matched = danbooru_client.resolve_character_slugs_batch(slugs_api, cancel_check=lambda: not self.running)
-                    to_save = {}
-                    for s in slugs_api:
-                        ok = s in matched
-                        self._mem_slug[s] = ok
-                        to_save[f"slug:{s}"] = 1 if ok else 0
-                    with self._db_lock:
-                        DanbooruTagResolverWorker._save_cache_entries(conn, cursor, to_save)
+                    try:
+                        matched = danbooru_client.resolve_character_slugs_batch(slugs_api, cancel_check=lambda: not self.running)
+                        to_save = {}
+                        for s in slugs_api:
+                            ok = s in matched
+                            self._mem_slug[s] = ok
+                            to_save[f"slug:{s}"] = 1 if ok else 0
+                        with self._db_lock:
+                            DanbooruTagResolverWorker._save_cache_entries(conn, cursor, to_save)
+                    except Exception as e:
+                        logging.debug(f"Danbooru slug batch lookup skipped (transient error): {e}")
 
             # Resolve strict CJK full names (RAM -> SQLite -> Danbooru Wiki)
             cjk_missing_ram = [n for n in cjk_names if n not in self._mem_cjk_char]
@@ -4538,14 +4822,17 @@ class MasterCascadeTagWorker(QRunnable):
                             continue
                     cjk_api.append(n)
                 if cjk_api and danbooru_client is not None and self.running:
-                    matched_map = danbooru_client.resolve_cjk_character_names_batch(cjk_api, cancel_check=lambda: not self.running)
-                    to_save = {}
-                    for n in cjk_api:
-                        v = matched_map.get(n)
-                        self._mem_cjk_char[n] = v
-                        to_save[f"cjk:{n}"] = v
-                    with self._db_lock:
-                        DanbooruTagResolverWorker._save_cache_entries(conn, cursor, to_save)
+                    try:
+                        matched_map = danbooru_client.resolve_cjk_character_names_batch(cjk_api, cancel_check=lambda: not self.running)
+                        to_save = {}
+                        for n in cjk_api:
+                            v = matched_map.get(n)
+                            self._mem_cjk_char[n] = v
+                            to_save[f"cjk:{n}"] = v
+                        with self._db_lock:
+                            DanbooruTagResolverWorker._save_cache_entries(conn, cursor, to_save)
+                    except Exception as e:
+                        logging.debug(f"Danbooru CJK char batch lookup skipped (transient error): {e}")
 
             # Resolve unique Katakana >= 4 (RAM -> SQLite cjk_kata: -> Danbooru Wiki min_post_count=50)
             kata_missing_ram = [n for n in katakana_names if n not in self._mem_cjk_kata]
@@ -4727,7 +5014,9 @@ class MasterCascadeTagWorker(QRunnable):
             return 0, 0
         tagger = self._ensure_ai_tagger()
         if tagger is None:
-            return 0, 0
+            for fp in file_paths:
+                on_tagged_cb(fp, None)
+            return 0, len(file_paths)
 
         tagged_cnt = 0
         err_cnt = 0
@@ -4867,25 +5156,33 @@ class MasterCascadeTagWorker(QRunnable):
 
         if not disk_files:
             if self.root_path:
-                prefix = self.root_path + os.sep
-                prefix_upper = prefix + "\uffff"
-                cursor.execute("SELECT path FROM file_index WHERE path >= ? AND path < ? ORDER BY mtime DESC", (prefix, prefix_upper))
+                from database import build_path_prefix_ranges
+                ranges = build_path_prefix_ranges(self.root_path)
+                or_sql = " OR ".join(["(path >= ? AND path < ?)"] * len(ranges))
+                params = [v for r in ranges for v in r]
+                cursor.execute(f"SELECT path FROM file_index WHERE ({or_sql}) ORDER BY mtime DESC", params)
             else:
                 cursor.execute("SELECT path FROM file_index ORDER BY mtime DESC")
             disk_files = [row[0] for row in cursor.fetchall()]
 
         if self.root_path:
-            prefix = self.root_path + os.sep
-            prefix_upper = prefix + "\uffff"
+            from database import build_path_prefix_ranges
+            ranges = build_path_prefix_ranges(self.root_path)
+            or_sql = " OR ".join(["(path >= ? AND path < ?)"] * len(ranges))
+            params = [v for r in ranges for v in r]
             cursor.execute(
-                "SELECT DISTINCT path FROM file_tags WHERE path >= ? AND path < ? AND tag_name != '__none__' AND category NOT IN (10, 11, 99)",
-                (prefix, prefix_upper)
+                f"SELECT DISTINCT path FROM file_tags WHERE ({or_sql}) AND tag_name != '__none__' AND category NOT IN (10, 11, 99)",
+                params
             )
         else:
             cursor.execute("SELECT DISTINCT path FROM file_tags WHERE tag_name != '__none__' AND category NOT IN (10, 11, 99)")
         tagged_set = {row[0] for row in cursor.fetchall()}
+        tagged_norm = {os.path.normcase(os.path.normpath(p)) for p in tagged_set}
 
-        untagged = [f for f in disk_files if f not in tagged_set]
+        untagged = [
+            f for f in disk_files
+            if f not in tagged_set and os.path.normcase(os.path.normpath(f)) not in tagged_norm
+        ]
         return untagged, len(disk_files), len(tagged_set)
 
     @staticmethod
@@ -4990,15 +5287,18 @@ class MasterCascadeTagWorker(QRunnable):
                     continue
             cjk_char_query.append(term)
         if cjk_char_query and self.running:
-            fetched_cjk_char = client.resolve_cjk_character_names_batch(cjk_char_query, cancel_check=lambda: not self.running)
-            to_save = {}
-            for term in cjk_char_query:
-                v = fetched_cjk_char.get(term)
-                cjk_char_map[term] = v
-                self._mem_cjk_char[term] = v
-                to_save[f"cjk:{term}"] = v
-            with self._db_lock:
-                DanbooruTagResolverWorker._save_cache_entries(conn, cursor, to_save)
+            try:
+                fetched_cjk_char = client.resolve_cjk_character_names_batch(cjk_char_query, cancel_check=lambda: not self.running)
+                to_save = {}
+                for term in cjk_char_query:
+                    v = fetched_cjk_char.get(term)
+                    cjk_char_map[term] = v
+                    self._mem_cjk_char[term] = v
+                    to_save[f"cjk:{term}"] = v
+                with self._db_lock:
+                    DanbooruTagResolverWorker._save_cache_entries(conn, cursor, to_save)
+            except Exception as e:
+                logging.debug(f"Danbooru CJK char normalization batch skipped (transient error): {e}")
 
         # 2. Resolve remaining CJK -> Copyright/Series (cat 3) via RAM -> SQLite -> Danbooru Wiki
         remaining_cjk_for_series = [t for t in all_cjk_terms if not cjk_char_map.get(t)]
@@ -5021,15 +5321,18 @@ class MasterCascadeTagWorker(QRunnable):
                     continue
             cjk_ser_query.append(term)
         if cjk_ser_query and self.running:
-            fetched_cjk_ser = client.resolve_cjk_copyright_names_batch(cjk_ser_query, cancel_check=lambda: not self.running)
-            to_save = {}
-            for term in cjk_ser_query:
-                v = fetched_cjk_ser.get(term)
-                cjk_series_map[term] = v
-                self._mem_cjk_series[term] = v
-                to_save[f"cjk_series:{term}"] = v
-            with self._db_lock:
-                DanbooruTagResolverWorker._save_cache_entries(conn, cursor, to_save)
+            try:
+                fetched_cjk_ser = client.resolve_cjk_copyright_names_batch(cjk_ser_query, cancel_check=lambda: not self.running)
+                to_save = {}
+                for term in cjk_ser_query:
+                    v = fetched_cjk_ser.get(term)
+                    cjk_series_map[term] = v
+                    self._mem_cjk_series[term] = v
+                    to_save[f"cjk_series:{term}"] = v
+                with self._db_lock:
+                    DanbooruTagResolverWorker._save_cache_entries(conn, cursor, to_save)
+            except Exception as e:
+                logging.debug(f"Danbooru CJK copyright normalization batch skipped (transient error): {e}")
 
         # 3. Resolve Latin character slugs from Pixiv English translations
         slug_valid = {}
@@ -5051,15 +5354,18 @@ class MasterCascadeTagWorker(QRunnable):
                     continue
             slug_query.append(s)
         if slug_query and self.running:
-            matched_slugs = client.resolve_character_slugs_batch(slug_query, cancel_check=lambda: not self.running)
-            to_save = {}
-            for s in slug_query:
-                ok = s in matched_slugs
-                slug_valid[s] = ok
-                self._mem_slug[s] = ok
-                to_save[f"slug:{s}"] = 1 if ok else 0
-            with self._db_lock:
-                DanbooruTagResolverWorker._save_cache_entries(conn, cursor, to_save)
+            try:
+                matched_slugs = client.resolve_character_slugs_batch(slug_query, cancel_check=lambda: not self.running)
+                to_save = {}
+                for s in slug_query:
+                    ok = s in matched_slugs
+                    slug_valid[s] = ok
+                    self._mem_slug[s] = ok
+                    to_save[f"slug:{s}"] = 1 if ok else 0
+                with self._db_lock:
+                    DanbooruTagResolverWorker._save_cache_entries(conn, cursor, to_save)
+            except Exception as e:
+                logging.debug(f"Danbooru slug normalization batch skipped (transient error): {e}")
 
         # 4. Assemble normalized tag sets per Illust ID
         from query_parser import NSFW_EXPLICIT_TAGS, SENSITIVE_ECCHI_TAGS
@@ -5300,8 +5606,12 @@ class MasterCascadeTagWorker(QRunnable):
                 eta
             )
 
+        ai_stopped = threading.Event()
+
         def _put_safe(q_obj, item):
             while self.running:
+                if q_obj is ai_queue and ai_stopped.is_set():
+                    return False
                 try:
                     q_obj.put(item, timeout=0.2)
                     return True
@@ -5442,10 +5752,10 @@ class MasterCascadeTagWorker(QRunnable):
             # LANE 1: DANBOORU FULL TAGS THREAD (60 IDs/Req, Runs Independently)
             # -----------------------------------------------------------------
             def _danbooru_lane():
-                conn_d = get_thread_local_conn(self.db_file, timeout=30.0)
-                cur_d = conn_d.cursor()
                 total_batches = (len(uncached_dan_ids) + self.wave_size - 1) // self.wave_size if uncached_dan_ids else 0
                 try:
+                    conn_d = get_thread_local_conn(self.db_file, timeout=30.0)
+                    cur_d = conn_d.cursor()
                     for b_idx, start_i in enumerate(range(0, len(uncached_dan_ids), self.wave_size), start=1):
                         self._wait_if_paused()
                         if not self.running:
@@ -5458,9 +5768,10 @@ class MasterCascadeTagWorker(QRunnable):
                                 cancel_check=lambda: not self.running,
                                 include_general=True
                             )
-                            to_cache = {f"danbooru_full:{iid}": fetched.get(iid, []) for iid in chunk}
-                            with self._db_lock:
-                                DanbooruTagResolverWorker._save_cache_entries(conn_d, cur_d, to_cache)
+                            if self.running:
+                                to_cache = {f"danbooru_full:{iid}": fetched.get(iid, []) for iid in chunk}
+                                with self._db_lock:
+                                    DanbooruTagResolverWorker._save_cache_entries(conn_d, cur_d, to_cache)
                         except Exception as e:
                             with self._stat_lock:
                                 counters["errors"] += 1
@@ -5481,7 +5792,12 @@ class MasterCascadeTagWorker(QRunnable):
                                 self.signals.log,
                                 f"🌐 [Lane 1 Danbooru] ชุด {b_idx}/{total_batches} | Danbooru: {t1:,}{gb_part} | Pixiv: {t2:,} | AI: {t3:,} ({min(proc, total_target_files):,}/{total_target_files:,})"
                             )
+                except Exception as e:
+                    with self._stat_lock:
+                        counters["errors"] += 1
+                    logging.error(f"[Lane 1 Danbooru] Fatal lane error: {e}")
                 finally:
+                    close_current_thread_conn(self.db_file)
                     while True:
                         try:
                             dan_downstream_queue.put(None, timeout=0.2)
@@ -5498,8 +5814,8 @@ class MasterCascadeTagWorker(QRunnable):
             # unmatched files to Lane 2 (Pixiv) so Pixiv workload shrinks drastically!
             # -----------------------------------------------------------------
             def _gelbooru_lane():
-                conn_g = get_thread_local_conn(self.db_file, timeout=30.0)
-                cur_g = conn_g.cursor()
+                conn_g = None
+                cur_g = None
                 gb_checked = 0
                 gb_auth_warned = False
                 image_exts = set(EXT_IMG) | set(EXT_GIF)
@@ -5641,11 +5957,17 @@ class MasterCascadeTagWorker(QRunnable):
                         )
 
                 try:
+                    conn_g = get_thread_local_conn(self.db_file, timeout=30.0)
+                    cur_g = conn_g.cursor()
                     # 1. Sweep pre-cached Danbooru misses first at t=0
                     for aid, items_list in gelbooru_pre_groups:
                         if not self.running:
                             break
-                        _process_gelbooru_group(aid, items_list)
+                        try:
+                            _process_gelbooru_group(aid, items_list)
+                        except Exception as ge:
+                            logging.warning(f"[Lane 1B Gelbooru] Group error, forwarding to Pixiv: {ge}")
+                            _put_safe(pixiv_queue, (aid, items_list))
 
                     # 2. Drain live Danbooru misses from gelbooru_queue
                     while self.running:
@@ -5656,17 +5978,24 @@ class MasterCascadeTagWorker(QRunnable):
                         if item is None:
                             break
                         aid, items_list = item
-                        _process_gelbooru_group(aid, items_list)
+                        try:
+                            _process_gelbooru_group(aid, items_list)
+                        except Exception as ge:
+                            logging.warning(f"[Lane 1B Gelbooru] Group error, forwarding to Pixiv: {ge}")
+                            _put_safe(pixiv_queue, (aid, items_list))
+                except Exception as e:
+                    logging.error(f"[Lane 1B Gelbooru] Fatal lane error: {e}")
                 finally:
+                    close_current_thread_conn(self.db_file)
                     pixiv_queue.put(None)
 
             # -----------------------------------------------------------------
             # LANE 2: PIXIV THREAD (2-Stage: 48-ID Batch -> Polite Per-ID R-18 + 404 Fast-Skip + AIMD Adaptive Pacing)
             # -----------------------------------------------------------------
             def _pixiv_lane():
-                conn_p = get_thread_local_conn(self.db_file, timeout=30.0)
-                cur_p = conn_p.cursor()
-                px_session = requests.Session()
+                conn_p = None
+                cur_p = None
+                px_session = None
                 last_px_ts = 0.0
                 px_req_cnt = 0
                 batch_req_cnt = 0
@@ -5764,7 +6093,12 @@ class MasterCascadeTagWorker(QRunnable):
                         batch_candidates.append((iid, fps))
 
                     all_uncached = batch_candidates + already_batch_checked
-                    if not all_uncached or not self.running or counters["px_ratelimited"]:
+                    if not all_uncached or not self.running:
+                        return
+                    if counters["px_ratelimited"]:
+                        skip_fps = [fp for _, fps in all_uncached for fp in fps]
+                        if skip_fps:
+                            _put_safe(ai_queue, skip_fps)
                         return
 
                     # Fast-skip known deleted artists (0 Pixiv HTTP requests!) -> straight to AI + Filename/Wiki
@@ -5798,16 +6132,19 @@ class MasterCascadeTagWorker(QRunnable):
 
                         if b_status == "rate_limited":
                             _on_px_rate_limited(b_res.get("http_status", 429), "Lane 2 Pixiv Batch")
-                            if counters["px_ratelimited"]:
-                                return
+                            skip_fps = [fp for _, fps in all_uncached for fp in fps]
+                            if skip_fps:
+                                _put_safe(ai_queue, skip_fps)
+                            return
                         elif b_status == "artist_deleted":
                             _on_px_clean()
                             deleted_artist_ids.add(artist_id)
                             to_save_del = {f"pixiv_artist_deleted:{artist_id}": True}
                             for iid, _ in all_uncached:
                                 to_save_del[f"pixiv_meta:{iid}"] = {"status": "not_found"}
-                            with self._db_lock:
-                                DanbooruTagResolverWorker._save_cache_entries(conn_p, cur_p, to_save_del)
+                            if self.running:
+                                with self._db_lock:
+                                    DanbooruTagResolverWorker._save_cache_entries(conn_p, cur_p, to_save_del)
                             skip_fps = [fp for _, fps in all_uncached for fp in fps]
                             with self._stat_lock:
                                 counters["px_deleted_artist_skipped"] += len(skip_fps)
@@ -5815,6 +6152,14 @@ class MasterCascadeTagWorker(QRunnable):
                                 self.signals.log,
                                 f"⏭️ [Lane 2 Pixiv] ศิลปิน {artist_id} ลบบัญชีแล้ว (404) — ข้าม {len(all_uncached):,} IDs ส่งเข้า AI + ชื่อไฟล์ทันที"
                             )
+                            if skip_fps:
+                                _put_safe(ai_queue, skip_fps)
+                            return
+                        elif b_status != "ok":
+                            # Transient error / timeout / 5xx: do NOT poison 14-day cache and do NOT amplify 1 -> 48 requests!
+                            with self._stat_lock:
+                                counters["errors"] += 1
+                            skip_fps = [fp for _, fps in all_uncached for fp in fps]
                             if skip_fps:
                                 _put_safe(ai_queue, skip_fps)
                             return
@@ -5834,7 +6179,7 @@ class MasterCascadeTagWorker(QRunnable):
                                     # Remember that anonymous 48-ID batch omitted this ID (likely R-18) so resume skips Stage 2A in 0ms!
                                     to_save[f"pixiv_batch_checked:{iid}"] = 1
                                     still_left.append((iid, fps))
-                            if to_save:
+                            if to_save and self.running:
                                 with self._db_lock:
                                     DanbooruTagResolverWorker._save_cache_entries(conn_p, cur_p, to_save)
                             if len(pending_ok) >= 12:
@@ -5870,7 +6215,10 @@ class MasterCascadeTagWorker(QRunnable):
                         _put_safe(ai_queue, fps)
                         return
                     self._wait_if_paused()
-                    if not self.running or counters["px_ratelimited"]:
+                    if not self.running:
+                        return
+                    if counters["px_ratelimited"]:
+                        _put_safe(ai_queue, fps)
                         return
                     _polite_px_wait()
                     if not self.running:
@@ -5897,20 +6245,30 @@ class MasterCascadeTagWorker(QRunnable):
                         if keep_going and self.running:
                             # Re-queue so this R-18 item is retried cleanly after cooldown
                             deferred_single_items.append((artist_id, iid, fps))
+                        elif self.running:
+                            _put_safe(ai_queue, fps)
                     else:
                         with self._stat_lock:
                             counters["errors"] += 1
                         _put_safe(ai_queue, fps)
 
                 try:
+                    conn_p = get_thread_local_conn(self.db_file, timeout=30.0)
+                    cur_p = conn_p.cursor()
+                    px_session = requests.Session()
                     # Send non-Pixiv files to GPU AI immediately so Lane 3 starts working at t=0
                     if non_pixiv_files and self.running:
                         _put_safe(ai_queue, non_pixiv_files)
 
                     # 1. Sweep all already-cached Danbooru misses via fast 48-ID artist batches first (t=0!)
                     for aid, items_list in pixiv_pre_groups:
-                        if not self.running or counters["px_ratelimited"]:
+                        if not self.running:
                             break
+                        if counters["px_ratelimited"]:
+                            skip_fps = [fp for _, fps in items_list for fp in fps]
+                            if skip_fps:
+                                _put_safe(ai_queue, skip_fps)
+                            continue
                         _sweep_artist_batch(aid, items_list)
 
                     # 2. Priority drain live misses from Lane 1 (Danbooru):
@@ -5936,36 +6294,56 @@ class MasterCascadeTagWorker(QRunnable):
                         if not counters["px_ratelimited"]:
                             aid, items_list = item
                             _sweep_artist_batch(aid, items_list)
+                        else:
+                            _, items_list = item
+                            skip_fps = [fp for _, fps in items_list for fp in fps]
+                            if skip_fps:
+                                _put_safe(ai_queue, skip_fps)
 
                     _flush_pending_ok()
 
                     # 3. Drain all remaining deferred R-18 / single-work items politely via /ajax/illust/{id}
-                    if deferred_single_items and self.running and not counters["px_ratelimited"]:
-                        total_def = len(deferred_single_items)
-                        _safe_emit(
-                            self.signals.log,
-                            f"🔄 [Lane 2 Pixiv] กวาดชุดเหมา 48 ID ครบทุกศิลปินแล้ว — เริ่มเก็บตกงาน R-18 / รายชิ้นจาก Pixiv อีก {total_def:,} IDs (ไม่ใช้ Cookie | Adaptive ×{pace_mult:.2f})..."
-                        )
-                        done_def = 0
-                        while deferred_single_items and self.running and not counters["px_ratelimited"]:
-                            d_aid, d_iid, d_fps = deferred_single_items.popleft()
-                            _fetch_single_item(d_aid, d_iid, d_fps)
-                            done_def += 1
-                            if done_def % 50 == 0:
-                                _flush_pending_ok()
-                                with self._stat_lock:
-                                    t1, t2, t3, proc = counters["t1"], counters["t2"], counters["t3"], counters["processed"]
-                                _safe_emit(
-                                    self.signals.log,
-                                    f"🔍 [Lane 2 Pixiv R-18] เก็บตกแล้ว {done_def:,}/{total_def:,} IDs (×{pace_mult:.2f}) | Danbooru: {t1:,} | Pixiv: {t2:,} | AI: {t3:,} ({min(proc, total_target_files):,}/{total_target_files:,})"
-                                )
+                    if deferred_single_items and self.running:
+                        if counters["px_ratelimited"]:
+                            skip_fps = [fp for _, _, fps in deferred_single_items for fp in fps]
+                            deferred_single_items.clear()
+                            if skip_fps:
+                                _put_safe(ai_queue, skip_fps)
+                        else:
+                            total_def = len(deferred_single_items)
+                            _safe_emit(
+                                self.signals.log,
+                                f"🔄 [Lane 2 Pixiv] กวาดชุดเหมา 48 ID ครบทุกศิลปินแล้ว — เริ่มเก็บตกงาน R-18 / รายชิ้นจาก Pixiv อีก {total_def:,} IDs (ไม่ใช้ Cookie | Adaptive ×{pace_mult:.2f})..."
+                            )
+                            done_def = 0
+                            while deferred_single_items and self.running and not counters["px_ratelimited"]:
+                                d_aid, d_iid, d_fps = deferred_single_items.popleft()
+                                _fetch_single_item(d_aid, d_iid, d_fps)
+                                done_def += 1
+                                if done_def % 50 == 0:
+                                    _flush_pending_ok()
+                                    with self._stat_lock:
+                                        t1, t2, t3, proc = counters["t1"], counters["t2"], counters["t3"], counters["processed"]
+                                    _safe_emit(
+                                        self.signals.log,
+                                        f"🔍 [Lane 2 Pixiv R-18] เก็บตกแล้ว {done_def:,}/{total_def:,} IDs (×{pace_mult:.2f}) | Danbooru: {t1:,} | Pixiv: {t2:,} | AI: {t3:,} ({min(proc, total_target_files):,}/{total_target_files:,})"
+                                    )
+                            if deferred_single_items and self.running and counters["px_ratelimited"]:
+                                skip_fps = [fp for _, _, fps in deferred_single_items for fp in fps]
+                                deferred_single_items.clear()
+                                if skip_fps:
+                                    _put_safe(ai_queue, skip_fps)
 
                     _flush_pending_ok()
+                except Exception as e:
+                    logging.error(f"[Lane 2 Pixiv] Fatal lane error: {e}")
                 finally:
-                    try:
-                        px_session.close()
-                    except Exception:
-                        pass
+                    if px_session is not None:
+                        try:
+                            px_session.close()
+                        except Exception:
+                            pass
+                    close_current_thread_conn(self.db_file)
                     norm_queue.put(None)
 
             # -----------------------------------------------------------------
@@ -5974,9 +6352,9 @@ class MasterCascadeTagWorker(QRunnable):
             # waiting for Danbooru Wiki translations or SQLite batch commits.
             # -----------------------------------------------------------------
             def _pixiv_norm_lane():
-                conn_n = get_thread_local_conn(self.db_file, timeout=30.0)
-                cur_n = conn_n.cursor()
                 try:
+                    conn_n = get_thread_local_conn(self.db_file, timeout=30.0)
+                    cur_n = conn_n.cursor()
                     while True:
                         try:
                             batch_dict = norm_queue.get(timeout=0.25)
@@ -6033,13 +6411,16 @@ class MasterCascadeTagWorker(QRunnable):
                                 conn_n.commit()
                         if ai_fallback:
                             _put_safe(ai_queue, ai_fallback)
+                except Exception as e:
+                    logging.error(f"[Lane 2B PixivNorm] Fatal lane error: {e}")
                 finally:
-                    while True:
+                    close_current_thread_conn(self.db_file)
+                    while not ai_stopped.is_set():
                         try:
                             ai_queue.put(None, timeout=0.2)
                             break
                         except queue.Full:
-                            if not self.running:
+                            if not self.running or ai_stopped.is_set():
                                 try: ai_queue.get_nowait()
                                 except queue.Empty: pass
 
@@ -6047,51 +6428,57 @@ class MasterCascadeTagWorker(QRunnable):
             # LANE 3: GPU AI + FILENAME/WIKI THREAD (Runs Continuously in Parallel)
             # -----------------------------------------------------------------
             def _ai_lane():
-                conn_a = get_thread_local_conn(self.db_file, timeout=30.0)
-                cur_a = conn_a.cursor()
-                pending_ai_fps = []
+                try:
+                    conn_a = get_thread_local_conn(self.db_file, timeout=30.0)
+                    cur_a = conn_a.cursor()
+                    pending_ai_fps = []
 
-                def _on_ai_done(fp, res):
-                    if res and res.get("all_tags"):
-                        _safe_emit(
-                            self.signals.item_tagged,
-                            fp,
-                            res.get("characters", []),
-                            res.get("series", []),
-                            res.get("general", [])[:8],
-                            res.get("rating", "general")
+                    def _on_ai_done(fp, res):
+                        if res and res.get("all_tags"):
+                            _safe_emit(
+                                self.signals.item_tagged,
+                                fp,
+                                res.get("characters", []),
+                                res.get("series", []),
+                                res.get("general", [])[:8],
+                                res.get("rating", "general")
+                            )
+                        _advance_progress(fp)
+
+                    def _flush_ai_buf():
+                        if not pending_ai_fps or not self.running:
+                            return
+                        ok_cnt, err_cnt = self._tag_files_with_ai(
+                            conn_a, cur_a, pending_ai_fps, _on_ai_done,
+                            danbooru_client=danbooru_client, local_ips_map=local_ips_map
                         )
-                    _advance_progress(fp)
+                        with self._stat_lock:
+                            counters["t3"] += ok_cnt
+                            counters["errors"] += err_cnt
+                        pending_ai_fps.clear()
 
-                def _flush_ai_buf():
-                    if not pending_ai_fps or not self.running:
-                        return
-                    ok_cnt, err_cnt = self._tag_files_with_ai(
-                        conn_a, cur_a, pending_ai_fps, _on_ai_done,
-                        danbooru_client=danbooru_client, local_ips_map=local_ips_map
-                    )
-                    with self._stat_lock:
-                        counters["t3"] += ok_cnt
-                        counters["errors"] += err_cnt
-                    pending_ai_fps.clear()
-
-                done_received = False
-                while self.running and not done_received:
-                    try:
-                        batch_fps = ai_queue.get(timeout=0.25)
-                    except queue.Empty:
-                        if pending_ai_fps:
+                    done_received = False
+                    while self.running and not done_received:
+                        try:
+                            batch_fps = ai_queue.get(timeout=0.25)
+                        except queue.Empty:
+                            if pending_ai_fps:
+                                _flush_ai_buf()
+                            continue
+                        if batch_fps is None:
+                            done_received = True
+                            break
+                        pending_ai_fps.extend(batch_fps)
+                        if len(pending_ai_fps) >= max(4, self._ai_batch_cap):
                             _flush_ai_buf()
-                        continue
-                    if batch_fps is None:
-                        done_received = True
-                        break
-                    pending_ai_fps.extend(batch_fps)
-                    if len(pending_ai_fps) >= max(4, self._ai_batch_cap):
-                        _flush_ai_buf()
 
-                if pending_ai_fps and self.running:
-                    _flush_ai_buf()
+                    if pending_ai_fps and self.running:
+                        _flush_ai_buf()
+                except Exception as e:
+                    logging.error(f"[Lane 3 AI] Fatal lane error: {e}")
+                finally:
+                    ai_stopped.set()
+                    close_current_thread_conn(self.db_file)
 
             # Launch all parallel lanes simultaneously (Danbooru || [Gelbooru MD5] || Pixiv HTTP || Pixiv Wiki Normalizer || GPU AI)!
             t_dan = threading.Thread(target=_danbooru_lane, name="Cascade-Danbooru", daemon=True)
@@ -6165,121 +6552,141 @@ class DuplicateScannerWorker(QRunnable):
 
     @pyqtSlot()
     def run(self):
-        conn = get_thread_local_conn(self.db_file)
-        cursor = conn.cursor()
-        files_info = []
+        groups = []
+        conn = None
         try:
-            if self.root_path:
-                prefix = self.root_path + os.sep
-                prefix_upper = prefix + "\uffff"
-                cursor.execute(
-                    "SELECT path, size, mtime, dhash FROM file_index WHERE path >= ? AND path < ?",
-                    (prefix, prefix_upper)
-                )
-            else:
-                cursor.execute("SELECT path, size, mtime, dhash FROM file_index")
-            files_info = cursor.fetchall()
-        except Exception as e:
-            logging.error(f"Error querying file_index for duplicate scan: {e}")
+            conn = get_thread_local_conn(self.db_file)
+            cursor = conn.cursor()
+            files_info = []
+            try:
+                if self.root_path:
+                    from database import build_path_prefix_ranges
+                    ranges = build_path_prefix_ranges(self.root_path)
+                    or_sql = " OR ".join(["(path >= ? AND path < ?)"] * len(ranges))
+                    params = [v for r in ranges for v in r]
+                    cursor.execute(
+                        f"SELECT path, size, mtime, dhash FROM file_index WHERE ({or_sql})",
+                        params
+                    )
+                else:
+                    cursor.execute("SELECT path, size, mtime, dhash FROM file_index")
+                files_info = cursor.fetchall()
+            except Exception as e:
+                logging.error(f"Error querying file_index for duplicate scan: {e}")
 
-        if not files_info and self.root_path and os.path.exists(self.root_path):
-            for dp, _, fns in os.walk(self.root_path):
-                for fn in fns:
-                    if not fn.startswith('.') and os.path.splitext(fn)[1].lower() in ALL_MEDIA_EXT:
-                        fp = os.path.join(dp, fn)
+            if not files_info and self.root_path and os.path.exists(self.root_path):
+                for dp, _, fns in os.walk(self.root_path):
+                    for fn in fns:
+                        if not fn.startswith('.') and os.path.splitext(fn)[1].lower() in ALL_MEDIA_EXT:
+                            fp = os.path.join(dp, fn)
+                            try:
+                                st = os.stat(fp)
+                                files_info.append((fp, st.st_size, st.st_mtime, None))
+                            except OSError:
+                                pass
+
+            total = len(files_info)
+            if total == 0:
+                return
+
+            hashed_items = []
+            db_updates = []
+
+            for idx, (path, size, mtime, dhash) in enumerate(files_info):
+                if not self.running:
+                    break
+                if not os.path.exists(path):
+                    continue
+                if not dhash:
+                    pil_img, ftype = load_media_thumbnail(path)
+                    if pil_img is not None:
                         try:
-                            st = os.stat(fp)
-                            files_info.append((fp, st.st_size, st.st_mtime, None))
-                        except OSError:
-                            pass
+                            if ftype != 'ERROR':
+                                dhash = compute_dhash(pil_img)
+                                if dhash:
+                                    db_updates.append((dhash, path))
+                        finally:
+                            try:
+                                pil_img.close()
+                            except Exception:
+                                pass
+                if dhash:
+                    hashed_items.append((path, size or 0, mtime or 0.0, dhash))
 
-        total = len(files_info)
-        if total == 0:
-            _safe_emit(self.signals.finished, [])
-            return
-
-        hashed_items = []
-        db_updates = []
-
-        for idx, (path, size, mtime, dhash) in enumerate(files_info):
-            if not self.running:
-                break
-            if not os.path.exists(path):
-                continue
-            if not dhash:
-                pil_img, _ = load_media_thumbnail(path)
-                if pil_img:
+                if len(db_updates) >= 200:
                     try:
-                        dhash = compute_dhash(pil_img)
-                        if dhash:
-                            db_updates.append((dhash, path))
-                    finally:
+                        cursor.executemany("UPDATE file_index SET dhash = ? WHERE path = ?", db_updates)
+                        conn.commit()
+                        db_updates = []
+                    except Exception:
                         try:
-                            pil_img.close()
+                            if conn.in_transaction:
+                                conn.rollback()
                         except Exception:
                             pass
-            if dhash:
-                hashed_items.append((path, size or 0, mtime or 0.0, dhash))
 
-            if len(db_updates) >= 200:
+                if (idx + 1) % 25 == 0 or idx + 1 == total:
+                    _safe_emit(self.signals.progress, idx + 1, total, os.path.basename(path))
+
+            if db_updates:
                 try:
                     cursor.executemany("UPDATE file_index SET dhash = ? WHERE path = ?", db_updates)
                     conn.commit()
-                    db_updates = []
                 except Exception:
-                    pass
+                    try:
+                        if conn.in_transaction:
+                            conn.rollback()
+                    except Exception:
+                        pass
 
-            if (idx + 1) % 25 == 0 or idx + 1 == total:
-                _safe_emit(self.signals.progress, idx + 1, total, os.path.basename(path))
+            if not self.running:
+                return
 
-        if db_updates:
+            # Group duplicates
+            if self.max_hamming_distance == 0:
+                by_hash = {}
+                for item in hashed_items:
+                    by_hash.setdefault(item[3], []).append(item)
+                for h, items in by_hash.items():
+                    if len(items) > 1:
+                        items.sort(key=lambda x: x[1], reverse=True)
+                        groups.append(items)
+            else:
+                # Bucket first by exact hash, then compare unique hashes
+                by_hash = {}
+                for item in hashed_items:
+                    by_hash.setdefault(item[3], []).append(item)
+                unique_hashes = list(by_hash.keys())
+                visited = set()
+                for i, h1 in enumerate(unique_hashes):
+                    if not self.running:
+                        break
+                    if h1 in visited:
+                        continue
+                    cluster = list(by_hash[h1])
+                    visited.add(h1)
+                    for j in range(i + 1, len(unique_hashes)):
+                        h2 = unique_hashes[j]
+                        if h2 in visited:
+                            continue
+                        if hamming_distance_hex(h1, h2) <= self.max_hamming_distance:
+                            cluster.extend(by_hash[h2])
+                            visited.add(h2)
+                    if len(cluster) > 1:
+                        cluster.sort(key=lambda x: x[1], reverse=True)
+                        groups.append(cluster)
+
+            groups.sort(key=lambda g: len(g), reverse=True)
+        except Exception as e:
+            logging.error(f"Error in DuplicateScannerWorker: {e}")
+            groups = []
+        finally:
             try:
-                cursor.executemany("UPDATE file_index SET dhash = ? WHERE path = ?", db_updates)
-                conn.commit()
+                if conn is not None and conn.in_transaction:
+                    conn.rollback()
             except Exception:
                 pass
-
-        if not self.running:
-            _safe_emit(self.signals.finished, [])
-            return
-
-        # Group duplicates
-        groups = []
-        if self.max_hamming_distance == 0:
-            by_hash = {}
-            for item in hashed_items:
-                by_hash.setdefault(item[3], []).append(item)
-            for h, items in by_hash.items():
-                if len(items) > 1:
-                    items.sort(key=lambda x: x[1], reverse=True)
-                    groups.append(items)
-        else:
-            # Bucket first by exact hash, then compare unique hashes
-            by_hash = {}
-            for item in hashed_items:
-                by_hash.setdefault(item[3], []).append(item)
-            unique_hashes = list(by_hash.keys())
-            visited = set()
-            for i, h1 in enumerate(unique_hashes):
-                if not self.running:
-                    break
-                if h1 in visited:
-                    continue
-                cluster = list(by_hash[h1])
-                visited.add(h1)
-                for j in range(i + 1, len(unique_hashes)):
-                    h2 = unique_hashes[j]
-                    if h2 in visited:
-                        continue
-                    if hamming_distance_hex(h1, h2) <= self.max_hamming_distance:
-                        cluster.extend(by_hash[h2])
-                        visited.add(h2)
-                if len(cluster) > 1:
-                    cluster.sort(key=lambda x: x[1], reverse=True)
-                    groups.append(cluster)
-
-        groups.sort(key=lambda g: len(g), reverse=True)
-        _safe_emit(self.signals.finished, groups)
+            _safe_emit(self.signals.finished, groups if self.running else [])
 
 
 class DatasetExportSignals(QObject):
@@ -6289,11 +6696,15 @@ class DatasetExportSignals(QObject):
 
 class DatasetExportWorker(QRunnable):
     """
-    Exports selected/filtered artworks alongside `.txt` caption files for Kohya_ss / LoRA / Colab training.
+    Exports selected/filtered artworks to a destination folder:
+      - Images + `.txt` Captions (LoRA / Kohya_ss / Colab training)
+      - Copy Images Only (`write_captions=False`, untouched `shutil.copy2`)
+      - `.txt` Captions Only (`copy_images=False`, `write_captions=True`)
     """
     def __init__(self, file_paths, output_dir, db_file=DB_FILE,
                  min_confidence=0.35, format_spaces=True, prefix_tags="",
-                 copy_images=True, include_ratings=False):
+                 copy_images=True, include_ratings=False,
+                 write_captions=True, exclude_tags=""):
         super().__init__()
         self.file_paths = list(file_paths or [])
         self.output_dir = output_dir
@@ -6303,74 +6714,129 @@ class DatasetExportWorker(QRunnable):
         self.prefix_tags = (prefix_tags or "").strip()
         self.copy_images = bool(copy_images)
         self.include_ratings = bool(include_ratings)
+        self.write_captions = bool(write_captions)
+        self.exclude_tags = (exclude_tags or "").strip()
         self.signals = DatasetExportSignals()
         self.running = True
+        self.was_cancelled = False
 
     def stop(self):
         self.running = False
+        self.was_cancelled = True
+
+    @staticmethod
+    def _parse_exclude_set(exclude_tags: str) -> set:
+        out = set()
+        if not exclude_tags:
+            return out
+        for tok in exclude_tags.split(","):
+            t = tok.strip().lower()
+            if not t:
+                continue
+            out.add(t)
+            out.add(t.replace(" ", "_"))
+            out.add(t.replace("_", " "))
+        return out
 
     @pyqtSlot()
     def run(self):
-        os.makedirs(self.output_dir, exist_ok=True)
-        conn = get_thread_local_conn(self.db_file)
-        cursor = conn.cursor()
-
         exported = 0
-        total = len(self.file_paths)
-        used_names = set()
+        try:
+            if self.copy_images and self.output_dir:
+                os.makedirs(self.output_dir, exist_ok=True)
+            cursor = None
+            if self.write_captions:
+                conn = get_thread_local_conn(self.db_file)
+                cursor = conn.cursor()
 
-        for idx, src_path in enumerate(self.file_paths):
-            if not self.running:
-                break
-            if not os.path.exists(src_path):
-                continue
+            exclude_set = self._parse_exclude_set(self.exclude_tags)
+            total = len(self.file_paths)
+            used_names = set()
 
-            base_name = os.path.basename(src_path)
-            stem, ext = os.path.splitext(base_name)
-            candidate_stem = stem
-            counter = 1
-            while candidate_stem.lower() in used_names:
-                candidate_stem = f"{stem}_{counter}"
-                counter += 1
-            used_names.add(candidate_stem.lower())
+            for idx, src_path in enumerate(self.file_paths):
+                if not self.running:
+                    self.was_cancelled = True
+                    break
+                if not os.path.exists(src_path):
+                    continue
 
-            try:
-                if self.copy_images:
-                    dst_img_path = os.path.join(self.output_dir, f"{candidate_stem}{ext}")
-                    shutil.copy2(src_path, dst_img_path)
-                    txt_path = os.path.join(self.output_dir, f"{candidate_stem}.txt")
-                else:
-                    txt_path = os.path.splitext(src_path)[0] + ".txt"
-
-                cursor.execute(
-                    "SELECT tag_name, category, confidence FROM file_tags WHERE path = ? ORDER BY category DESC, confidence DESC",
-                    (src_path,)
-                )
-                rows = cursor.fetchall()
-                tags_out = []
-                if self.prefix_tags:
-                    for pt in self.prefix_tags.split(","):
-                        if pt.strip():
-                            tags_out.append(pt.strip())
-
-                for tag_name, cat, conf in rows:
-                    if tag_name in ('__none__', 'favorite') or cat in (10, 99):
+                base_name = os.path.basename(src_path)
+                stem, ext = os.path.splitext(base_name)
+                candidate_stem = stem
+                counter = 1
+                src_abs_norm = os.path.normcase(os.path.abspath(src_path))
+                while True:
+                    if candidate_stem.lower() in used_names:
+                        candidate_stem = f"{stem}_{counter}"
+                        counter += 1
                         continue
-                    if cat in (5, 9) and not self.include_ratings:
-                        continue
-                    if conf < self.min_confidence and cat not in (8, 11):
-                        continue
-                    formatted = tag_name.replace('_', ' ') if self.format_spaces else tag_name
-                    if formatted not in tags_out:
-                        tags_out.append(formatted)
+                    if self.copy_images:
+                        dst_img_cand = os.path.join(self.output_dir, f"{candidate_stem}{ext}")
+                        img_collision = (
+                            os.path.exists(dst_img_cand)
+                            and os.path.normcase(os.path.abspath(dst_img_cand)) != src_abs_norm
+                        )
+                        txt_collision = (
+                            self.write_captions
+                            and os.path.exists(os.path.join(self.output_dir, f"{candidate_stem}.txt"))
+                        )
+                        if img_collision or txt_collision:
+                            candidate_stem = f"{stem}_{counter}"
+                            counter += 1
+                            continue
+                    break
+                used_names.add(candidate_stem.lower())
 
-                with open(txt_path, "w", encoding="utf-8") as f:
-                    f.write(", ".join(tags_out))
+                try:
+                    if self.copy_images:
+                        dst_img_path = os.path.join(self.output_dir, f"{candidate_stem}{ext}")
+                        # Preserve original file untouched (non-destructive copy2); skip if source == destination
+                        if os.path.normcase(os.path.abspath(dst_img_path)) != src_abs_norm:
+                            shutil.copy2(src_path, dst_img_path)
+                        txt_path = os.path.join(self.output_dir, f"{candidate_stem}.txt")
+                    else:
+                        txt_path = os.path.splitext(src_path)[0] + ".txt"
 
-                exported += 1
-            except Exception as e:
-                logging.error(f"Error exporting dataset item {src_path}: {e}")
+                    if self.write_captions and cursor is not None:
+                        cursor.execute(
+                            "SELECT tag_name, category, confidence FROM file_tags WHERE path = ? ORDER BY category DESC, confidence DESC",
+                            (src_path,)
+                        )
+                        rows = cursor.fetchall()
+                        tags_out = []
+                        seen_out = set()
+                        if self.prefix_tags:
+                            for pt in self.prefix_tags.split(","):
+                                p_clean = pt.strip()
+                                if p_clean and p_clean.lower() not in seen_out:
+                                    seen_out.add(p_clean.lower())
+                                    tags_out.append(p_clean)
 
-            _safe_emit(self.signals.progress, idx + 1, total, base_name)
+                        for tag_name, cat, conf in rows:
+                            if tag_name in ('__none__', 'favorite') or cat in (10, 99):
+                                continue
+                            if cat in (5, 9) and not self.include_ratings:
+                                continue
+                            if conf < self.min_confidence and cat not in (8, 11):
+                                continue
+                            raw_low = str(tag_name).strip().lower()
+                            if exclude_set and (raw_low in exclude_set or raw_low.replace('_', ' ') in exclude_set):
+                                continue
+                            formatted = tag_name.replace('_', ' ') if self.format_spaces else tag_name
+                            fmt_low = formatted.lower()
+                            if fmt_low not in seen_out:
+                                seen_out.add(fmt_low)
+                                tags_out.append(formatted)
 
-        _safe_emit(self.signals.finished, exported, self.output_dir)
+                        with open(txt_path, "w", encoding="utf-8") as f:
+                            f.write(", ".join(tags_out))
+
+                    exported += 1
+                except Exception as e:
+                    logging.error(f"Error exporting dataset item {src_path}: {e}")
+
+                _safe_emit(self.signals.progress, idx + 1, total, base_name)
+        except Exception as e:
+            logging.error(f"Error starting DatasetExportWorker: {e}")
+        finally:
+            _safe_emit(self.signals.finished, exported, self.output_dir or "")

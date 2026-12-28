@@ -38,7 +38,7 @@ sqlite3.connect = _optimized_sqlite_connect
 # -----------------------------------------------------
 
 import logging
-logging.basicConfig(level=logging.ERROR, filename='error.log', 
+logging.basicConfig(level=logging.ERROR, filename=os.path.join(os.path.dirname(os.path.abspath(__file__)), 'error.log'),
                     format='%(asctime)s - %(levelname)s - %(message)s')
 
 def _global_excepthook(exc_type, exc_value, exc_traceback):
@@ -63,7 +63,7 @@ from PyQt6.QtGui import QIcon, QPixmap, QImage, QDesktopServices, QColor, QActio
 from config import DB_FILE, CONFIG_FILE, ALL_MEDIA_EXT, AppConfig, load_app_config, update_app_config
 from database import (
     DatabaseSetup, get_file_tags, get_all_characters, get_all_series,
-    get_all_search_suggestions, toggle_file_favorite, is_file_favorite
+    get_all_search_suggestions, toggle_file_favorite, is_file_favorite, set_files_favorite
 )
 from utils import (
     add_indicator, format_size, overlay_avatar_on_grid, show_in_file_manager,
@@ -96,14 +96,20 @@ class PixivManagerApp(QMainWindow):
         self.main_db_conn = sqlite3.connect(DB_FILE, check_same_thread=False)
         self.setStyleSheet(DARK_STYLESHEET)
         
-        self.bg_pool = QThreadPool(); self.bg_pool.setMaxThreadCount(min(6, max(4, os.cpu_count()))) 
-        self.fg_pool = QThreadPool(); self.fg_pool.setMaxThreadCount(min(4, max(2, os.cpu_count() // 2)))
+        cpu_cnt = os.cpu_count() or 4
+        self.bg_pool = QThreadPool(); self.bg_pool.setMaxThreadCount(min(6, max(4, cpu_cnt)))
+        self.fg_pool = QThreadPool(); self.fg_pool.setMaxThreadCount(min(4, max(2, cpu_cnt // 2)))
         self.api_pool = QThreadPool(); self.api_pool.setMaxThreadCount(1)
         self.scan_pool = QThreadPool(); self.scan_pool.setMaxThreadCount(2)
         
         self.current_folder = ""; self.config = {}
         self.folder_queue = []; self.file_queue = []
         self._priority_cover_inflight = set()
+        self._folder_scan_completed = False
+        self._is_optimizing_db = False
+        self._is_closing = False
+        self.name_update_worker = None
+        self._name_update_workers = []
         self.scan_worker = None; self.total_tasks = 0; self.finished_tasks = 0
         self.folder_item_map = {}; self.last_filter_mode = 'ALL'
         self.force_thumbnail_update = False
@@ -148,6 +154,8 @@ class PixivManagerApp(QMainWindow):
         self.thumb_size = 180
         self.zoom_save_timer = QTimer(self); self.zoom_save_timer.setSingleShot(True)
         self.zoom_save_timer.timeout.connect(self._persist_thumb_size)
+        self._session_load_timer = QTimer(self); self._session_load_timer.setSingleShot(True)
+        self._session_load_timer.timeout.connect(self.refresh_view)
 
         # UI Setup
         central = QWidget(); self.setCentralWidget(central); main_layout = QVBoxLayout(central)
@@ -218,6 +226,7 @@ class PixivManagerApp(QMainWindow):
         self.rb_folders.setChecked(True)
         for rb in [self.rb_folders, self.rb_all, self.rb_photos, self.rb_anim]:
             view_group.addButton(rb); rb.toggled.connect(self.refresh_view); control_bar.addWidget(rb)
+        self.rb_folders.clicked.connect(self._on_rb_folders_clicked)
 
         line = QFrame(); line.setFrameShape(QFrame.Shape.VLine); line.setFrameShadow(QFrame.Shadow.Sunken); control_bar.addWidget(line)
 
@@ -239,6 +248,14 @@ class PixivManagerApp(QMainWindow):
         self.btn_nsfw_lock.setToolTip("1-Click NSFW Mode — แสดงเฉพาะภาพ 18+ (NSFW Only)")
         self.btn_nsfw_lock.toggled.connect(self.toggle_nsfw_lock)
         control_bar.addWidget(self.btn_nsfw_lock)
+
+        self.btn_select_mode = QPushButton("☑️ Select")
+        self.btn_select_mode.setObjectName("btn_select_mode")
+        self.btn_select_mode.setCheckable(True)
+        self.btn_select_mode.setVisible(False)
+        self.btn_select_mode.setToolTip("เปิด/ปิดโหมดเลือกหลายภาพ (คลิกภาพเพื่อเลือก, หรือใช้ Ctrl+คลิก / Shift+คลิก / Ctrl+A / Esc)")
+        self.btn_select_mode.toggled.connect(self.toggle_select_mode)
+        control_bar.addWidget(self.btn_select_mode)
 
         control_bar.addStretch()
 
@@ -414,6 +431,50 @@ class PixivManagerApp(QMainWindow):
 
         main_layout.addWidget(self.filter_panel)
 
+        # Contextual Multi-Select Action Bar (shown when Select Mode is on or files are selected)
+        self.selection_bar = QFrame()
+        self.selection_bar.setObjectName("selection_bar")
+        self.selection_bar.setVisible(False)
+        sel_layout = QHBoxLayout(self.selection_bar)
+        sel_layout.setContentsMargins(12, 6, 12, 6)
+        sel_layout.setSpacing(8)
+
+        self.lbl_selection_count = QLabel("☑️ เลือกแล้ว 0 ไฟล์")
+        sel_layout.addWidget(self.lbl_selection_count)
+
+        self.btn_sel_all = QPushButton("เลือกทั้งหมด (Ctrl+A)")
+        self.btn_sel_all.clicked.connect(self.select_all_current_view)
+        sel_layout.addWidget(self.btn_sel_all)
+
+        self.btn_sel_invert = QPushButton("กลับด้าน")
+        self.btn_sel_invert.clicked.connect(self.invert_selection_current_view)
+        sel_layout.addWidget(self.btn_sel_invert)
+
+        self.btn_sel_clear = QPushButton("ล้างที่เลือก (Esc)")
+        self.btn_sel_clear.clicked.connect(self.clear_selection_current_view)
+        sel_layout.addWidget(self.btn_sel_clear)
+
+        sel_layout.addStretch()
+
+        self.btn_sel_fav = QPushButton("⭐ Favorite")
+        self.btn_sel_fav.setToolTip("เพิ่มภาพที่เลือกทั้งหมดลงรายการโปรด (is:fav)")
+        self.btn_sel_fav.clicked.connect(lambda: self.batch_favorite_selected())
+        sel_layout.addWidget(self.btn_sel_fav)
+
+        self.btn_sel_copy = QPushButton("📁 Copy to Folder...")
+        self.btn_sel_copy.setObjectName("btn_sel_copy")
+        self.btn_sel_copy.setToolTip("คัดลอกไฟล์ต้นฉบับที่เลือกไปยังโฟลเดอร์ปลายทาง (ไม่สร้าง .txt และไม่แก้ไฟล์เดิม)")
+        self.btn_sel_copy.clicked.connect(lambda: self.copy_selected_files_to_folder())
+        sel_layout.addWidget(self.btn_sel_copy)
+
+        self.btn_sel_export = QPushButton("📦 Export Dataset (+ .txt)")
+        self.btn_sel_export.setObjectName("btn_sel_export")
+        self.btn_sel_export.setToolTip("ส่งออกภาพที่เลือกพร้อมไฟล์แคปชัน .txt สำหรับเทรน LoRA / AI Model")
+        self.btn_sel_export.clicked.connect(lambda: self.export_selected_dataset())
+        sel_layout.addWidget(self.btn_sel_export)
+
+        main_layout.addWidget(self.selection_bar)
+
         # Gallery + Collapsible Right-Side Quick Inspector Drawer
         self.main_splitter = QSplitter(Qt.Orientation.Horizontal)
         self.main_splitter.setChildrenCollapsible(False)
@@ -434,8 +495,10 @@ class PixivManagerApp(QMainWindow):
         
         self.page_files = QWidget(); l2 = QVBoxLayout(self.page_files); l2.setContentsMargins(0,0,0,0)
         self.list_files = VirtualGridView(thumb_size=self.thumb_size); self.setup_list(self.list_files)
+        self.list_files.set_multi_select_enabled(True)
         self.files_model = ThumbnailListModel()
         self.list_files.setModel(self.files_model)
+        self.list_files.selection_changed.connect(self._update_selection_bar)
         self.list_files.clicked.connect(lambda idx: self.update_inspector_from_view(self.list_files, idx))
         self.list_files.doubleClicked.connect(self.handle_main_click)
         self.list_files.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -445,8 +508,10 @@ class PixivManagerApp(QMainWindow):
         
         self.page_detail = QWidget(); l3 = QVBoxLayout(self.page_detail); l3.setContentsMargins(0,0,0,0)
         self.list_detail = VirtualGridView(thumb_size=self.thumb_size); self.setup_list(self.list_detail)
+        self.list_detail.set_multi_select_enabled(True)
         self.detail_model = ThumbnailListModel()
         self.list_detail.setModel(self.detail_model)
+        self.list_detail.selection_changed.connect(self._update_selection_bar)
         self.list_detail.clicked.connect(lambda idx: self.update_inspector_from_view(self.list_detail, idx))
         self.list_detail.doubleClicked.connect(self.open_image_external)
         self.list_detail.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -509,7 +574,7 @@ class PixivManagerApp(QMainWindow):
         QShortcut(QKeySequence("Ctrl+F"), self, lambda: self.search_input.setFocus())
         QShortcut(QKeySequence("Ctrl+I"), self, lambda: self.btn_inspector.setChecked(not self.btn_inspector.isChecked()))
         QShortcut(QKeySequence("Backspace"), self, self.go_back)
-        QShortcut(QKeySequence("Escape"), self, self.stop_all)
+        QShortcut(QKeySequence("Escape"), self, self.handle_escape_shortcut)
 
         self.load_config(); self.load_last_session()
         saved_thumb = int(self.config.get("thumb_size", 180) or 180)
@@ -521,10 +586,16 @@ class PixivManagerApp(QMainWindow):
         self.refresh_character_filters()
 
     def dragEnterEvent(self, event):
+        if getattr(self, "_is_optimizing_db", False):
+            event.ignore()
+            return
         if event.mimeData().hasUrls():
             event.acceptProposedAction()
 
     def dropEvent(self, event):
+        if getattr(self, "_is_optimizing_db", False):
+            event.ignore()
+            return
         urls = event.mimeData().urls()
         if urls:
             path = urls[0].toLocalFile()
@@ -660,6 +731,8 @@ class PixivManagerApp(QMainWindow):
             self.perform_search()
 
     def toggle_inspector_panel(self, checked):
+        if getattr(self, "_is_optimizing_db", False):
+            return
         self.inspector_panel.setVisible(checked)
         if checked:
             total_w = max(self.main_splitter.width(), 900)
@@ -729,6 +802,7 @@ class PixivManagerApp(QMainWindow):
             self.inspector_panel.inspect_file(file_path, db_file=DB_FILE)
 
     def open_relocate_library_dialog(self):
+        self.reset_and_kill_all()
         dlg = RelocateLibraryDialog(self, current_root=self.current_folder, db_file=DB_FILE)
         if dlg.exec() == QDialog.DialogCode.Accepted and dlg.new_root_selected:
             new_root = dlg.new_root_selected
@@ -736,8 +810,15 @@ class PixivManagerApp(QMainWindow):
             self.path_input.setText(new_root)
             self.config['last_folder'] = new_root
             self.save_config()
+            if hasattr(self, 'inspector_panel'):
+                self.inspector_panel.clear_inspection()
             self.folders_model.update_data([])
             self.folder_item_map.clear()
+            self.files_model.update_data([])
+            self.file_item_map.clear()
+            self.detail_model.update_data([])
+            self.detail_item_map.clear()
+            self.refresh_character_filters()
             self.current_view_mode = None
             self.refresh_view()
 
@@ -871,6 +952,7 @@ class PixivManagerApp(QMainWindow):
         self.scan_gen_id += 1
         
         self.scan_timer.stop()
+        self.scroll_timer.stop()
         self.folder_scroll_timer.stop()
         self.detail_scroll_timer.stop()
 
@@ -881,25 +963,71 @@ class PixivManagerApp(QMainWindow):
         self.bg_pool.clear() 
         self.fg_pool.clear()
         self.scan_pool.clear()
+        self.api_pool.clear()
         
+        if self.name_update_worker:
+            try: self.name_update_worker.stop()
+            except Exception: pass
+            self.name_update_worker = None
+        for _nw in getattr(self, "_name_update_workers", []):
+            try: _nw.stop()
+            except Exception: pass
+        if hasattr(self, "_name_update_workers"):
+            self._name_update_workers.clear()
+
         if self.scan_worker:
             self.scan_worker.stop()
-            try: self.scan_worker.signals.scan_batch.disconnect()
-            except Exception as e: logging.error(f"Disconnect error: {e}")
-            try: self.scan_worker.signals.scan_finished.disconnect()
-            except Exception as e: logging.error(f"Disconnect error: {e}")
+            for sig_name in ("scan_batch", "scan_finished", "folder_updated", "folders_removed", "api_log"):
+                try:
+                    getattr(self.scan_worker.signals, sig_name).disconnect()
+                except Exception:
+                    pass
             self.scan_worker = None
         
+        # Reset icon_loaded for evicted folder covers so they are cleanly released from RAM
+        for aid in list(self.folder_icon_lru.keys()):
+            it = self.folder_item_map.get(aid)
+            if it is not None:
+                it['icon'] = self.default_folder_icon
+                it['icon_loaded'] = False
         self.folder_icon_lru.clear()
+
+        # Reset in-flight / evicted flags dropped by fg_pool.clear() so visible items never stay stuck gray
+        for p in list(self.file_icon_lru.keys()):
+            it = self.file_item_map.get(p)
+            if it is not None:
+                it['icon'] = self.default_file_icon
+                it['loaded'] = False
+        for p in list(self.detail_icon_lru.keys()):
+            it = self.detail_item_map.get(p)
+            if it is not None:
+                it['icon'] = self.default_file_icon
+                it['loaded'] = False
+        for p, it in self.file_item_map.items():
+            if it.get('loaded'):
+                it['icon'] = self.default_file_icon
+                it['loaded'] = False
+        for p, it in self.detail_item_map.items():
+            if it.get('loaded'):
+                it['icon'] = self.default_file_icon
+                it['loaded'] = False
         self.file_icon_lru.clear()
         self.detail_icon_lru.clear()
             
         self.folder_queue = []
         self.file_queue = []
         self._priority_cover_inflight.clear()
+        self.force_thumbnail_update = False
+        self.quick_randomize_covers = False
+
+    def _on_rb_folders_clicked(self):
+        if self.stacked_widget.currentWidget() == self.page_detail:
+            self.go_back()
 
     def refresh_view(self):
         if not self.current_folder: return
+        if getattr(self, "_is_closing", False) or getattr(self, "_is_optimizing_db", False):
+            return
         
         if self.rb_folders.isChecked():
             target_mode = 'folders'
@@ -917,6 +1045,17 @@ class PixivManagerApp(QMainWindow):
                 
         self.current_view_mode = target_mode
         self.reset_and_kill_all()
+
+        # Always clear artist-detail navigation state when switching views via radio buttons / toggles
+        if hasattr(self, 'btn_back'):
+            self.btn_back.setVisible(False)
+        if hasattr(self, 'path_input'):
+            self.path_input.setText(self.current_folder)
+        if hasattr(self, 'list_detail'):
+            self.list_detail.clear_selection()
+        if hasattr(self, 'detail_model') and self.detail_model.rowCount() > 0:
+            self.detail_model.update_data([])
+            self.detail_item_map.clear()
 
         self.sort_combo.blockSignals(True)
         current_sort_idx = self.sort_combo.currentIndex()
@@ -940,11 +1079,39 @@ class PixivManagerApp(QMainWindow):
             self.sort_combo.blockSignals(False)
             
             self.apply_sort(self.sort_combo.currentIndex())
+            self._sync_selection_ui_for_current_page()
             
-            if self.folders_model.rowCount() == 0: self.start_scan_folders_cached(self.current_folder)
+            if self.folders_model.rowCount() == 0 or not self._folder_scan_completed:
+                self.start_scan_folders_cached(self.current_folder)
             else:
+                if not self.folder_queue:
+                    self.folder_queue = [
+                        aid for aid, it in self.folder_item_map.items()
+                        if it.get('grid_blob') is None and int(it.get('count') or 0) > 0
+                    ]
                 if self.folder_queue: self.scan_timer.start()
-                self.folder_scroll_timer.start(50)
+                if self.search_input.text().strip() or self.folders_model.rowCount() != len(self.folder_item_map):
+                    raw_text = self.search_input.text().strip()
+                    from query_parser import parse_search_query
+                    parsed_q = parse_search_query(raw_text)
+                    has_file_filter = (
+                        parsed_q.has_tag_or_rating_filter(active_rating=None)
+                        or bool(parsed_q.file_types)
+                        or parsed_q.min_size is not None
+                        or parsed_q.max_size is not None
+                    )
+                    all_items = list(self.folder_item_map.values())
+                    if raw_text and not has_file_filter:
+                        kw = raw_text.lower()
+                        filtered = [it for it in all_items if kw in it.get('name', '').lower() or kw in str(it.get('id', '')).lower()]
+                    else:
+                        filtered = all_items
+                    self.folders_model.update_data(filtered)
+                    self.folders_model.sort(self.sort_combo.currentIndex())
+                    self.status_bar.showMessage(f"Found {len(filtered)} folders.")
+                    self.folder_scroll_timer.start(50)
+                else:
+                    self.folder_scroll_timer.start(50)
         else:
             self.stacked_widget.setCurrentWidget(self.page_files); self.btn_rescan.setText("🔄 Rescan Files (F5)")
             self._sync_list_zoom(self.list_files, self.thumb_size)
@@ -963,17 +1130,20 @@ class PixivManagerApp(QMainWindow):
             self.sort_combo.blockSignals(False)
             
             self.apply_sort(self.sort_combo.currentIndex())
+            self._sync_selection_ui_for_current_page()
             self.perform_search()
 
-    def start_scan_folders_cached(self, folder, force_full=False):
+    def start_scan_folders_cached(self, folder, force_full=False, deep_check=False):
+        self._folder_scan_completed = False
         self.folders_model.update_data([])
         self.folder_item_map.clear()
         self.status_bar.showMessage("Loading folders..."); self.progress_bar.setVisible(True)
         self.loading_overlay.start("🔍 กำลังตรวจสอบข้อมูลโฟลเดอร์...")
         
-        self.scan_worker = FolderCacheScanner(folder, DB_FILE, self.scan_gen_id, force_full=force_full)
+        self.scan_worker = FolderCacheScanner(folder, DB_FILE, self.scan_gen_id, force_full=force_full, deep_check=deep_check)
         self.scan_worker.signals.scan_batch.connect(self.handle_folder_cache_batch)
         self.scan_worker.signals.folder_updated.connect(self.handle_folder_updated)
+        self.scan_worker.signals.folders_removed.connect(self.handle_folders_removed)
         self.scan_worker.signals.scan_finished.connect(self.handle_new_folder_found)
         self.scan_worker.signals.api_log.connect(self.status_bar.showMessage)
         self.scan_pool.start(self.scan_worker)
@@ -1004,7 +1174,8 @@ class PixivManagerApp(QMainWindow):
             }
             new_items.append(item_dict)
             self.folder_item_map[aid] = item_dict
-            if grid_blob is None or self.force_thumbnail_update or self.quick_randomize_covers: self.folder_queue.append(aid)
+            if int(fcount or 0) > 0 and (grid_blob is None or self.force_thumbnail_update or self.quick_randomize_covers):
+                self.folder_queue.append(aid)
         self.folders_model.append_items(new_items)
         if self.folder_queue:
             self.total_to_generate = len(self.folder_queue)
@@ -1014,7 +1185,12 @@ class PixivManagerApp(QMainWindow):
         self.folder_scroll_timer.start(50)
 
     @pyqtSlot(int, str, str, object, int, float, float)
-    def handle_folder_updated(self, gen_id, aid, name, blob_data, fcount, mtime=0.0, ctime=0.0):
+    def handle_cover_generated(self, gen_id, aid, name, blob_data, fcount, mtime=0.0, ctime=0.0):
+        """Slot for ThumbnailGeneratorWorker so failed/empty covers never re-queue in an infinite loop."""
+        self.handle_folder_updated(gen_id, aid, name, blob_data, fcount, mtime, ctime, allow_requeue=False)
+
+    @pyqtSlot(int, str, str, object, int, float, float)
+    def handle_folder_updated(self, gen_id, aid, name, blob_data, fcount, mtime=0.0, ctime=0.0, allow_requeue=True):
         if gen_id != self.scan_gen_id: return
         self._priority_cover_inflight.discard(aid)
         if aid in self.folder_item_map:
@@ -1046,6 +1222,12 @@ class PixivManagerApp(QMainWindow):
                             self.inspector_panel._set_preview_pixmap(item_dict['icon'].pixmap(240, 240))
                 else:
                     item_dict['icon_loaded'] = False
+            elif blob_data is None:
+                # Folder cover was invalidated (e.g. files added/removed) -> clear cached blob so cover worker regenerates it
+                item_dict['grid_blob'] = None
+                item_dict['icon'] = self.default_folder_icon
+                item_dict['icon_loaded'] = False
+                self.folder_icon_lru.pop(aid, None)
             item_dict['name'] = name
             item_dict['count'] = fcount
             if mtime: item_dict['mtime'] = mtime
@@ -1056,17 +1238,34 @@ class PixivManagerApp(QMainWindow):
                 idx = self.folders_model.index(row, 0)
                 self.folders_model.dataChanged.emit(idx, idx, [Qt.ItemDataRole.DecorationRole, Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.UserRole + 2, Qt.ItemDataRole.UserRole + 3, Qt.ItemDataRole.UserRole + 4])
 
-            if blob_data is None and aid not in self.folder_queue and aid not in self._priority_cover_inflight:
+            if allow_requeue and blob_data is None and int(fcount or 0) > 0 and aid not in self.folder_queue and aid not in self._priority_cover_inflight:
                 self.folder_queue.append(aid)
                 if not self.scan_timer.isActive() and self.rb_folders.isChecked():
                     self.scan_timer.start()
                 if self.rb_folders.isChecked():
                     self.folder_scroll_timer.start(25)
 
+    @pyqtSlot(int, list)
+    def handle_folders_removed(self, gen_id, deleted_aids):
+        if gen_id != self.scan_gen_id or not deleted_aids:
+            return
+        drop_set = set(deleted_aids)
+        for aid in drop_set:
+            self.folder_item_map.pop(aid, None)
+            self.folder_icon_lru.pop(aid, None)
+            self._priority_cover_inflight.discard(aid)
+        if self.folder_queue:
+            self.folder_queue = [a for a in self.folder_queue if a not in drop_set]
+        self.folders_model.remove_ids(drop_set)
+
     @pyqtSlot(int, int)
     def handle_new_folder_found(self, gen_id, count):
         if gen_id != self.scan_gen_id: return
-        self.progress_bar.setVisible(False); self.status_bar.showMessage("Folder list loaded."); self.apply_sort(self.sort_combo.currentIndex())
+        self._folder_scan_completed = True
+        self.progress_bar.setVisible(False); self.status_bar.showMessage("Folder list loaded.")
+        idx = self.sort_combo.currentIndex()
+        if idx >= 0:
+            self.folders_model.sort(idx)
         self.loading_overlay.stop()
         self.folder_scroll_timer.start(50)
 
@@ -1098,6 +1297,8 @@ class PixivManagerApp(QMainWindow):
         self.scan_pool.start(self.scan_worker); self.scan_timer.start()
 
     def force_rescan_files(self):
+        if getattr(self, "_is_optimizing_db", False):
+            return
         msgBox = QMessageBox(self)
         msgBox.setWindowTitle("Rescan Options")
         msgBox.setText("Select Action:\n\n"
@@ -1121,11 +1322,23 @@ class PixivManagerApp(QMainWindow):
         if clicked == btn_optimize:
             self.optimize_database()
             return
-            
+
+        if not self.current_folder or not os.path.isdir(self.current_folder):
+            QMessageBox.warning(self, "Invalid Folder", "กรุณาเลือกโฟลเดอร์คลังรูปภาพที่มีอยู่จริงก่อนทำการ Rescan")
+            return
+
         self.reset_and_kill_all()
-        
+
         is_full = (clicked == btn_full)
-        
+
+        if self.stacked_widget.currentWidget() == self.page_detail and not is_full:
+            detail_path = self.path_input.text().strip()
+            if detail_path and os.path.isdir(detail_path):
+                self.load_detail_images(detail_path)
+            else:
+                self.go_back()
+            return
+
         if self.rb_folders.isChecked():
             self.folders_model.update_data([])
             self.folder_item_map.clear()
@@ -1138,7 +1351,7 @@ class PixivManagerApp(QMainWindow):
                     self.main_db_conn.commit()
                 except Exception as e:
                     logging.error(f"DB Error: {e}")
-            self.start_scan_folders_cached(self.current_folder, force_full=is_full)
+            self.start_scan_folders_cached(self.current_folder, force_full=is_full, deep_check=True)
         else:
             if is_full:
                 try:
@@ -1149,7 +1362,10 @@ class PixivManagerApp(QMainWindow):
                     logging.error(f"DB Error: {e}")
             self.files_model.update_data([])
             
-            mode = self.last_filter_mode
+            mode = 'ALL'
+            if self.rb_photos.isChecked(): mode = 'PHOTO'
+            elif self.rb_anim.isChecked(): mode = 'ANIMATE'
+            self.last_filter_mode = mode
             
             size_idx = self.size_filter.currentIndex()
             min_size, max_size = None, None
@@ -1168,9 +1384,20 @@ class PixivManagerApp(QMainWindow):
             from query_parser import parse_search_query
             parsed_q = parse_search_query(self.search_input.text().strip())
             active_rating = self.rating_filter.currentData() if hasattr(self, 'rating_filter') else 'ALL'
+            if hasattr(self, 'btn_sfw_lock') and self.btn_sfw_lock.isChecked():
+                active_rating = 'SFW'
+                parsed_q.rating = 'SFW'
+            elif hasattr(self, 'btn_nsfw_lock') and self.btn_nsfw_lock.isChecked():
+                active_rating = 'NSFW'
+                parsed_q.rating = 'NSFW'
+            elif parsed_q.rating and parsed_q.rating != 'ALL':
+                active_rating = parsed_q.rating
+
+            char_filter_val = self._get_selected_character_filter()
             self.start_scan_all_files(self.current_folder, use_cache=not is_full, filter_mode=mode,
                                       min_size=min_size, max_size=max_size, min_mtime=min_mtime,
                                       search_keyword=None,
+                                      tag_filter=char_filter_val,
                                       parsed_query=parsed_q,
                                       rating_filter=active_rating,
                                       sync_disk=True)
@@ -1187,10 +1414,17 @@ class PixivManagerApp(QMainWindow):
         self.progress_bar.setVisible(False)
         self.status_bar.showMessage(f"Building UI for {total_count} files. Please wait...")
         QApplication.processEvents()
+        if gen_id != self.scan_gen_id:
+            return
 
-        new_items = []
+        # Deduplicate while preserving order
+        seen_paths = {}
         for item_data in self.all_scanned_files:
             path = item_data[0] if isinstance(item_data, tuple) else item_data
+            seen_paths[path] = item_data
+
+        new_items = []
+        for path, item_data in seen_paths.items():
             size = item_data[1] if isinstance(item_data, tuple) and len(item_data) > 1 else 0
             mtime = item_data[2] if isinstance(item_data, tuple) and len(item_data) > 2 else 0.0
             ctime = item_data[3] if isinstance(item_data, tuple) and len(item_data) > 3 else 0.0
@@ -1209,14 +1443,19 @@ class PixivManagerApp(QMainWindow):
             self.file_item_map[path] = item_dict
 
         self.files_model.update_data(new_items)
-        self.apply_sort(self.sort_combo.currentIndex())
-        self.status_bar.showMessage(f"Ready. Showing {total_count} files. (Background caching started...)")
+        idx = self.sort_combo.currentIndex()
+        if idx >= 0:
+            self.files_model.sort(idx)
+        self.status_bar.showMessage(f"Ready. Showing {len(new_items)} files. (Background caching started...)")
 
         self.scroll_timer.start(25)
 
-        paths_only = [item[0] if isinstance(item, tuple) else item for item in self.all_scanned_files]
+        paths_only = list(seen_paths.keys())
         self.all_scanned_files = []
         
+        if hasattr(self, 'bg_preloader') and self.bg_preloader:
+            self.bg_preloader.stop()
+            self.bg_preloader = None
         from workers import BackgroundThumbnailPreloader
         self.bg_preloader = BackgroundThumbnailPreloader(paths_only, DB_FILE, self.scan_gen_id)
         self.bg_pool.start(self.bg_preloader)
@@ -1249,7 +1488,7 @@ class PixivManagerApp(QMainWindow):
                 ):
                     continue
                 w = ThumbnailGeneratorWorker(aid, os.path.join(self.current_folder, aid), DB_FILE, self.scan_gen_id, force_update=self.force_thumbnail_update, quick_randomize=self.quick_randomize_covers)
-                w.signals.folder_updated.connect(self.handle_folder_updated)
+                w.signals.folder_updated.connect(self.handle_cover_generated)
                 self.bg_pool.start(w, priority=0)
 
     def handle_main_click(self, index):
@@ -1267,11 +1506,13 @@ class PixivManagerApp(QMainWindow):
         path = os.path.join(self.current_folder, aid)
         if not os.path.exists(path): return
         self.scan_timer.stop()
+        self.list_detail.clear_selection()
         self.stacked_widget.setCurrentWidget(self.page_detail)
         self._sync_list_zoom(self.list_detail, self.thumb_size)
         self.btn_back.setVisible(True)
         self.path_input.setText(path)
         self.load_detail_images(path)
+        self._sync_selection_ui_for_current_page()
 
     def load_detail_images(self, path):
         """Loads artist folder images using Viewport Lazy Loading & LRU Cache for instant open and low RAM."""
@@ -1279,12 +1520,13 @@ class PixivManagerApp(QMainWindow):
         self.detail_item_map.clear()
         self.detail_icon_lru.clear()
         self.fg_pool.clear()
+        self._priority_cover_inflight.clear()
         try:
-            files = [
-                os.path.join(path, f)
-                for f in os.listdir(path)
-                if os.path.splitext(f)[1].lower() in ALL_MEDIA_EXT and not f.startswith('.')
-            ]
+            files = []
+            with os.scandir(path) as it:
+                for e in it:
+                    if e.is_file() and not e.name.startswith('.') and os.path.splitext(e.name)[1].lower() in ALL_MEDIA_EXT:
+                        files.append(e.path)
         except Exception:
             files = []
 
@@ -1319,6 +1561,9 @@ class PixivManagerApp(QMainWindow):
         self.detail_scroll_timer.start(15)
 
         if files:
+            if hasattr(self, 'bg_preloader') and self.bg_preloader:
+                self.bg_preloader.stop()
+                self.bg_preloader = None
             self.bg_preloader = BackgroundThumbnailPreloader(files, DB_FILE, self.scan_gen_id)
             self.bg_pool.start(self.bg_preloader)
 
@@ -1475,6 +1720,7 @@ class PixivManagerApp(QMainWindow):
         dlg = LightboxViewerDialog(file_paths, current_index=target_idx, parent=self)
         dlg.tag_search_requested.connect(self.apply_search_query_from_help)
         dlg.exec()
+        self._refresh_tooltips_and_inspector()
 
     def show_folder_context_menu(self, pos):
         index = self.list_folders.indexAt(pos)
@@ -1500,10 +1746,17 @@ class PixivManagerApp(QMainWindow):
         menu.exec(self.list_folders.mapToGlobal(pos))
 
     def update_single_artist_name(self, aid):
+        for _nw in getattr(self, "_name_update_workers", []):
+            try: _nw.stop()
+            except Exception: pass
+        if hasattr(self, "_name_update_workers"):
+            self._name_update_workers.clear()
         self.status_bar.showMessage(f"กำลังค้นหาชื่อศิลปิน ID {aid} (Pixiv / Danbooru)...")
         w = BooruNameUpdateWorker([aid])
         w.signals.api_updated.connect(self.handle_api_update)
-        w.signals.api_log.connect(lambda msg: self.status_bar.showMessage(msg))
+        w.signals.api_log.connect(self.status_bar.showMessage)
+        self.name_update_worker = w
+        self._name_update_workers.append(w)
         self.api_pool.start(w)
 
     def show_file_context_menu(self, pos):
@@ -1517,6 +1770,26 @@ class PixivManagerApp(QMainWindow):
         if not file_path: return
 
         menu = QMenu(self)
+
+        sel_paths = sender_list.selected_paths() if hasattr(sender_list, "selected_paths") else []
+        if sel_paths:
+            cnt = len(sel_paths)
+            act_batch_copy = QAction(f"📁 Copy {cnt:,} Selected Files to Folder...", self)
+            act_batch_copy.triggered.connect(lambda: self.copy_selected_files_to_folder(sel_paths))
+            menu.addAction(act_batch_copy)
+
+            act_batch_export = QAction(f"📦 Export {cnt:,} Selected as LoRA Dataset (+ .txt)...", self)
+            act_batch_export.triggered.connect(lambda: self.export_selected_dataset(sel_paths))
+            menu.addAction(act_batch_export)
+
+            act_batch_fav = QAction(f"⭐ Add {cnt:,} Selected to Favorites", self)
+            act_batch_fav.triggered.connect(lambda: self.batch_favorite_selected(sel_paths))
+            menu.addAction(act_batch_fav)
+
+            act_clear_sel = QAction("✕ Clear Selection", self)
+            act_clear_sel.triggered.connect(sender_list.clear_selection)
+            menu.addAction(act_clear_sel)
+            menu.addSeparator()
         
         action_lightbox = QAction("🔍 Open in Lightbox (ดูรูปทันใจ)", self)
         action_lightbox.triggered.connect(lambda: self.open_lightbox_viewer(index.row(), sender_list.model()))
@@ -1536,6 +1809,15 @@ class PixivManagerApp(QMainWindow):
         action_show_tags.triggered.connect(lambda: self.show_ai_tags_dialog(file_path))
         menu.addAction(action_show_tags)
 
+        if not sel_paths:
+            action_copy_single = QAction("📁 Copy File to Folder...", self)
+            action_copy_single.triggered.connect(lambda: self.copy_selected_files_to_folder([file_path]))
+            menu.addAction(action_copy_single)
+
+            action_export_single = QAction("📦 Export as LoRA Dataset (+ .txt)...", self)
+            action_export_single.triggered.connect(lambda: self.export_selected_dataset([file_path]))
+            menu.addAction(action_export_single)
+
         action_explorer = QAction("📂 Show in Explorer", self)
         action_explorer.triggered.connect(lambda: self.open_in_explorer(file_path))
         menu.addAction(action_explorer)
@@ -1552,9 +1834,10 @@ class PixivManagerApp(QMainWindow):
         self.status_bar.showMessage(f"{'⭐ Added to Favorites' if now_fav else '☆ Removed from Favorites'}: {fname}", 3000)
 
     def regenerate_file_thumbnail(self, file_path, row_idx, model):
+        pil_img = None
         try:
             pil_img, ftype = load_media_thumbnail(file_path)
-            if pil_img:
+            if pil_img and ftype != 'ERROR':
                 thumb_img = make_thumbnail_rgb(pil_img, (240, 240))
                 bio = io.BytesIO()
                 thumb_img.save(bio, 'JPEG', quality=85)
@@ -1579,8 +1862,14 @@ class PixivManagerApp(QMainWindow):
 
                 model.update_icon(row_idx, new_icon)
                 self.status_bar.showMessage(f"Thumbnail regenerated for: {os.path.basename(file_path)}", 3000)
+            elif ftype == 'ERROR':
+                self.status_bar.showMessage(f"Cannot read media file (corrupt or busy): {os.path.basename(file_path)}", 4000)
         except Exception as e:
             logging.error(f"Error regenerating thumbnail for {file_path}: {e}")
+        finally:
+            if pil_img is not None:
+                try: pil_img.close()
+                except Exception: pass
 
     def open_in_explorer(self, file_path):
         show_in_file_manager(file_path)
@@ -1638,7 +1927,8 @@ class PixivManagerApp(QMainWindow):
                     html_content.append(f"&nbsp;&nbsp;• <b>{s_title}</b> ({s_esc}) — <span style='color:#34d399;'>{int(conf*100)}%</span><br>")
                 html_content.append("<br>")
 
-            if tags.get('rating'):
+            has_rating = any(cat in (5, 9) for _, cat, _ in tags.get('all', []))
+            if has_rating and tags.get('rating'):
                 r = str(tags['rating'])
                 r_color = "#34d399" if r == "general" else "#f59e0b" if r in ("sensitive", "questionable") else "#ef4444"
                 html_content.append(f"<b style='color: #fbbf24;'>🔞 Content Rating:</b> <span style='color: {r_color}; font-weight: bold;'>{html.escape(r.upper())}</span><br><br>")
@@ -1674,10 +1964,12 @@ class PixivManagerApp(QMainWindow):
     def randomize_single_folder_cover(self, aid):
         self.status_bar.showMessage(f"Randomizing cover for {aid}...")
         w = ThumbnailGeneratorWorker(aid, os.path.join(self.current_folder, aid), DB_FILE, self.scan_gen_id, force_update=True)
-        w.signals.folder_updated.connect(self.handle_folder_updated)
+        w.signals.folder_updated.connect(self.handle_cover_generated)
         self.bg_pool.start(w)
 
     def randomize_folder_covers(self):
+        if not self.current_folder:
+            return
         msgBox = QMessageBox(self)
         msgBox.setWindowTitle("Randomize / Upgrade Folder Covers")
         msgBox.setText("Select Cover Mode:\n\n"
@@ -1696,6 +1988,20 @@ class PixivManagerApp(QMainWindow):
             return
             
         self.reset_and_kill_all()
+        if not self.rb_folders.isChecked():
+            self.rb_folders.blockSignals(True)
+            self.rb_folders.setChecked(True)
+            self.rb_folders.blockSignals(False)
+            self.current_view_mode = 'folders'
+            self.stacked_widget.setCurrentWidget(self.page_folders)
+            self.btn_back.setVisible(False)
+            self.path_input.setText(self.current_folder)
+            self._sync_selection_ui_for_current_page()
+        elif self.stacked_widget.currentWidget() == self.page_detail:
+            self.stacked_widget.setCurrentWidget(self.page_folders)
+            self.btn_back.setVisible(False)
+            self.path_input.setText(self.current_folder)
+            self._sync_selection_ui_for_current_page()
         
         self.folders_model.update_data([])
         self.folder_item_map.clear()
@@ -1710,8 +2016,17 @@ class PixivManagerApp(QMainWindow):
         self.start_scan_folders_cached(self.current_folder)
 
     def go_back(self):
+        if getattr(self, "_is_optimizing_db", False):
+            return
+        if self.stacked_widget.currentWidget() != self.page_detail:
+            return
         self.detail_scroll_timer.stop()
+        if hasattr(self, 'bg_preloader') and self.bg_preloader:
+            self.bg_preloader.stop()
+            self.bg_preloader = None
         self.fg_pool.clear()
+        self._priority_cover_inflight.clear()
+        self.list_detail.clear_selection()
         self.detail_model.update_data([])
         self.detail_item_map.clear()
         self.detail_icon_lru.clear()
@@ -1725,6 +2040,7 @@ class PixivManagerApp(QMainWindow):
             self.scroll_timer.start(25)
         if self.get_current_queue(): self.scan_timer.start()
         self.btn_back.setVisible(False); self.path_input.setText(self.current_folder)
+        self._sync_selection_ui_for_current_page()
 
     def show_search_help_dialog(self):
         from components import SearchHelpDialog
@@ -1743,20 +2059,37 @@ class PixivManagerApp(QMainWindow):
         from query_parser import parse_search_query
         parsed_q = parse_search_query(raw_text)
 
+        if hasattr(self, 'stacked_widget') and self.stacked_widget.currentWidget() == self.page_detail:
+            self.btn_back.setVisible(False)
+            self.path_input.setText(self.current_folder)
+            if hasattr(self, 'list_detail'):
+                self.list_detail.clear_selection()
+            self.stacked_widget.setCurrentWidget(self.page_folders if self.rb_folders.isChecked() else self.page_files)
+            self._sync_selection_ui_for_current_page()
+
         active_rating = 'ALL'
         if hasattr(self, 'rating_filter'):
             active_rating = self.rating_filter.currentData() or 'ALL'
         if hasattr(self, 'btn_sfw_lock') and self.btn_sfw_lock.isChecked():
             active_rating = 'SFW'
+            parsed_q.rating = 'SFW'
         elif hasattr(self, 'btn_nsfw_lock') and self.btn_nsfw_lock.isChecked():
             active_rating = 'NSFW'
+            parsed_q.rating = 'NSFW'
         elif parsed_q.rating and parsed_q.rating != 'ALL':
             active_rating = parsed_q.rating
 
         self.update_active_filter_chips()
+        if not self.current_folder:
+            return
 
         if self.rb_folders.isChecked():
-            has_tag_search = parsed_q.has_tag_or_rating_filter(active_rating=active_rating) or (active_rating != 'ALL') or bool(parsed_q.file_types)
+            has_tag_search = (
+                parsed_q.has_tag_or_rating_filter(active_rating=None)
+                or bool(parsed_q.file_types)
+                or parsed_q.min_size is not None
+                or parsed_q.max_size is not None
+            )
             if has_tag_search:
                 self.rb_all.setChecked(True)
                 return
@@ -1785,9 +2118,9 @@ class PixivManagerApp(QMainWindow):
             elif size_idx == 4:
                 min_size = 50 * 1024 * 1024
 
-            if parsed_q.min_size:
+            if parsed_q.min_size is not None:
                 min_size = parsed_q.min_size
-            if parsed_q.max_size:
+            if parsed_q.max_size is not None:
                 max_size = parsed_q.max_size
 
             date_idx = self.date_filter.currentIndex()
@@ -1804,17 +2137,8 @@ class PixivManagerApp(QMainWindow):
             mode = 'ALL'
             if self.rb_photos.isChecked(): mode = 'PHOTO'
             elif self.rb_anim.isChecked(): mode = 'ANIMATE'
-
-            char_filter_val = None
-            if hasattr(self, 'char_filter'):
-                char_filter_val = self.char_filter.currentData()
-                if not char_filter_val:
-                    raw_txt = self.char_filter.currentText().strip()
-                    if raw_txt and raw_txt != "All Characters":
-                        if '(' in raw_txt and raw_txt.endswith(')'):
-                            char_filter_val = raw_txt[raw_txt.rfind('(') + 1 : -1].strip()
-                        else:
-                            char_filter_val = raw_txt.lower().replace(' ', '_')
+            self.last_filter_mode = mode
+            char_filter_val = self._get_selected_character_filter()
 
             self.reset_and_kill_all()
             self.start_scan_all_files(self.current_folder, use_cache=True, filter_mode=mode,
@@ -1823,6 +2147,39 @@ class PixivManagerApp(QMainWindow):
                                       tag_filter=char_filter_val,
                                       parsed_query=parsed_q,
                                       rating_filter=active_rating)
+
+    def _get_selected_character_filter(self):
+        if not hasattr(self, 'char_filter'):
+            return None
+        char_filter_val = self.char_filter.currentData()
+        if char_filter_val:
+            return char_filter_val
+        raw_txt = self.char_filter.currentText().strip()
+        if not raw_txt or raw_txt == "All Characters":
+            return None
+        match_idx = self.char_filter.findText(raw_txt, Qt.MatchFlag.MatchFixedString)
+        if match_idx >= 0 and self.char_filter.itemData(match_idx):
+            return self.char_filter.itemData(match_idx)
+        if '(' in raw_txt and raw_txt.endswith(')'):
+            # Format: "Display Name (tag_name)" -> tag_name may itself contain parentheses
+            inner = raw_txt[raw_txt.find('(') + 1 : -1].strip()
+            return inner if inner else raw_txt.lower().replace(' ', '_')
+        return raw_txt.lower().replace(' ', '_')
+
+    def _refresh_tooltips_and_inspector(self):
+        if hasattr(self, 'files_model'):
+            self.files_model.clear_tooltip_cache()
+        if hasattr(self, 'detail_model'):
+            self.detail_model.clear_tooltip_cache()
+        if (
+            hasattr(self, 'inspector_panel')
+            and self.inspector_panel.isVisible()
+            and self.inspector_panel.current_mode == 'file'
+            and self.inspector_panel.current_path
+        ):
+            fp = self.inspector_panel.current_path
+            it = self.detail_item_map.get(fp) or self.file_item_map.get(fp)
+            self.inspector_panel.inspect_file(fp, icon=(it.get('icon') if it else None), db_file=DB_FILE)
 
     def clear_search(self):
         # Block combo signals while resetting filters so perform_search() only fires ONCE
@@ -1839,6 +2196,8 @@ class PixivManagerApp(QMainWindow):
             self.date_filter.setCurrentIndex(0)
             if hasattr(self, 'char_filter'):
                 self.char_filter.setCurrentIndex(0)
+                if self.char_filter.isEditable():
+                    self.char_filter.setEditText("All Characters")
             if hasattr(self, 'rating_filter'):
                 if hasattr(self, 'btn_sfw_lock') and self.btn_sfw_lock.isChecked():
                     idx_sfw = self.rating_filter.findData("SFW")
@@ -1863,6 +2222,7 @@ class PixivManagerApp(QMainWindow):
         dlg = AiTagDialog(self, initial_root_path=specific_folder, target_artist_name=artist_name)
         dlg.exec()
         self.refresh_character_filters()
+        self._refresh_tooltips_and_inspector()
 
     def open_dashboard_dialog(self):
         from dashboard_dialog import DashboardDialog
@@ -1872,14 +2232,157 @@ class PixivManagerApp(QMainWindow):
     def open_duplicate_finder_dialog(self):
         dlg = DuplicateFinderDialog(self, root_path=self.current_folder or None, db_file=DB_FILE)
         dlg.exec()
+        deleted = getattr(dlg, 'deleted_paths', None)
+        if deleted:
+            self.files_model.remove_ids(deleted)
+            self.detail_model.remove_ids(deleted)
+            for p in deleted:
+                self.file_item_map.pop(p, None)
+                self.detail_item_map.pop(p, None)
+                self.file_icon_lru.pop(p, None)
+                self.detail_icon_lru.pop(p, None)
+            self.sync_after_download(getattr(dlg, 'affected_artists', None), self.current_folder)
+
+    def _get_active_file_view(self):
+        cur = self.stacked_widget.currentWidget()
+        if cur == self.page_detail:
+            return self.list_detail
+        if cur == self.page_files:
+            return self.list_files
+        return None
+
+    def _get_current_view_paths(self):
+        cur = self.stacked_widget.currentWidget()
+        if cur == self.page_detail:
+            return [it.get('id') for it in self.detail_model._data if it.get('id')]
+        if cur == self.page_files:
+            return [it.get('id') for it in self.files_model._data if it.get('id')]
+        return []
+
+    def toggle_select_mode(self, checked: bool):
+        self.list_files.set_select_mode(bool(checked))
+        self.list_detail.set_select_mode(bool(checked))
+        self.btn_select_mode.setText("☑️ Selecting" if checked else "☑️ Select")
+        self._update_selection_bar()
+
+    def _sync_selection_ui_for_current_page(self):
+        is_file_page = self._get_active_file_view() is not None
+        if hasattr(self, "btn_select_mode"):
+            self.btn_select_mode.setVisible(is_file_page)
+        if not is_file_page:
+            if hasattr(self, "selection_bar"):
+                self.selection_bar.setVisible(False)
+            return
+        self._update_selection_bar()
+
+    def _update_selection_bar(self, _count=None):
+        if not hasattr(self, "selection_bar"):
+            return
+        active_view = self._get_active_file_view()
+        if active_view is None:
+            self.selection_bar.setVisible(False)
+            return
+        cnt = active_view.selected_count()
+        in_mode = hasattr(self, "btn_select_mode") and self.btn_select_mode.isChecked()
+        self.selection_bar.setVisible(cnt > 0 or in_mode)
+        if cnt > 0:
+            self.lbl_selection_count.setText(f"☑️ เลือกแล้ว {cnt:,} ไฟล์")
+        else:
+            self.lbl_selection_count.setText("☑️ โหมดเลือกหลายภาพ — คลิกที่ภาพ หรือใช้ Ctrl/Shift+คลิก")
+        has_sel = cnt > 0
+        self.btn_sel_copy.setEnabled(has_sel)
+        self.btn_sel_export.setEnabled(has_sel)
+        self.btn_sel_fav.setEnabled(has_sel)
+        self.btn_sel_clear.setEnabled(has_sel or in_mode)
+
+    def select_all_current_view(self):
+        active_view = self._get_active_file_view()
+        if active_view is not None:
+            active_view.select_all()
+
+    def invert_selection_current_view(self):
+        active_view = self._get_active_file_view()
+        if active_view is not None:
+            active_view.invert_selection()
+
+    def clear_selection_current_view(self):
+        active_view = self._get_active_file_view()
+        had_sel = active_view is not None and active_view.selected_count() > 0
+        if active_view is not None:
+            active_view.clear_selection()
+        if not had_sel and hasattr(self, "btn_select_mode") and self.btn_select_mode.isChecked():
+            self.btn_select_mode.setChecked(False)
+
+    def copy_selected_files_to_folder(self, explicit_paths=None):
+        active_view = self._get_active_file_view()
+        sel_paths = list(explicit_paths) if explicit_paths is not None else (
+            active_view.selected_paths() if active_view is not None else []
+        )
+        if not sel_paths:
+            return
+        dlg = DatasetExporterDialog(
+            self,
+            file_paths=self._get_current_view_paths(),
+            selected_paths=sel_paths,
+            db_file=DB_FILE,
+            initial_mode="COPY_ONLY",
+            initial_rating="ALL",
+        )
+        dlg.exec()
+
+    def export_selected_dataset(self, explicit_paths=None):
+        active_view = self._get_active_file_view()
+        sel_paths = list(explicit_paths) if explicit_paths is not None else (
+            active_view.selected_paths() if active_view is not None else []
+        )
+        if not sel_paths:
+            return
+        dlg = DatasetExporterDialog(
+            self,
+            file_paths=self._get_current_view_paths(),
+            selected_paths=sel_paths,
+            db_file=DB_FILE,
+            initial_mode="DATASET",
+            initial_rating="ALL",
+        )
+        dlg.exec()
+
+    def batch_favorite_selected(self, explicit_paths=None):
+        active_view = self._get_active_file_view()
+        sel_paths = list(explicit_paths) if explicit_paths is not None else (
+            active_view.selected_paths() if active_view is not None else []
+        )
+        if not sel_paths:
+            return
+        added = set_files_favorite(DB_FILE, sel_paths, fav_state=True)
+        self._refresh_tooltips_and_inspector()
+        self.status_bar.showMessage(f"⭐ เพิ่ม {added:,} ไฟล์ลง Favorites เรียบร้อยแล้ว", 4000)
 
     def open_dataset_exporter_dialog(self):
-        current_paths = []
-        if self.stacked_widget.currentWidget() == self.page_detail:
-            current_paths = [it.get('id') for it in self.detail_model._data if it.get('id')]
-        elif self.stacked_widget.currentWidget() == self.page_files:
-            current_paths = [it.get('id') for it in self.files_model._data if it.get('id')]
-        dlg = DatasetExporterDialog(self, file_paths=current_paths, db_file=DB_FILE)
+        current_paths = self._get_current_view_paths()
+        active_view = self._get_active_file_view()
+        sel_paths = active_view.selected_paths() if active_view is not None else []
+
+        if sel_paths:
+            init_rating = "ALL"
+        elif hasattr(self, "btn_sfw_lock") and self.btn_sfw_lock.isChecked():
+            init_rating = "SFW"
+        elif hasattr(self, "btn_nsfw_lock") and self.btn_nsfw_lock.isChecked():
+            init_rating = "NSFW"
+        else:
+            rf = self.rating_filter.currentData() if hasattr(self, "rating_filter") else None
+            if rf in ("QUESTIONABLE", "EXPLICIT"):
+                rf = "NSFW"
+            init_rating = rf if rf in ("SFW", "GENERAL", "SENSITIVE", "NSFW") else "SFW"
+
+        dlg = DatasetExporterDialog(
+            self,
+            file_paths=current_paths,
+            selected_paths=sel_paths,
+            db_file=DB_FILE,
+            initial_mode="DATASET",
+            initial_rating=init_rating,
+        )
         dlg.exec()
 
     def refresh_character_filters(self):
@@ -1934,8 +2437,28 @@ class PixivManagerApp(QMainWindow):
         elif self.stacked_widget.currentWidget() == self.page_detail:
             self.detail_scroll_timer.start(10)
 
-    def stop_all(self): 
+    def handle_escape_shortcut(self):
+        if getattr(self, "_is_optimizing_db", False):
+            return
+        active_view = self._get_active_file_view()
+        if active_view is not None and active_view.selected_count() > 0:
+            active_view.clear_selection()
+            return
+        if hasattr(self, "btn_select_mode") and self.btn_select_mode.isChecked():
+            self.btn_select_mode.setChecked(False)
+            return
+        self.stop_all()
+
+    def stop_all(self):
         self.reset_and_kill_all()
+        if not getattr(self, "_is_closing", False) and hasattr(self, 'stacked_widget'):
+            cur = self.stacked_widget.currentWidget()
+            if cur == self.page_folders:
+                self.folder_scroll_timer.start(25)
+            elif cur == self.page_files:
+                self.scroll_timer.start(25)
+            elif cur == self.page_detail:
+                self.detail_scroll_timer.start(25)
 
     def load_config(self):
         try:
@@ -1945,8 +2468,11 @@ class PixivManagerApp(QMainWindow):
             self.config = {}
 
     def save_config(self):
+        # Persist ONLY app-owned keys as a delta so a stale startup snapshot never reverts
+        # credentials / settings saved meanwhile by Download / AI Tagger / Lightbox dialogs.
         try:
-            self.config = update_app_config(self.config)
+            delta = {k: self.config[k] for k in ("last_folder", "thumb_size") if k in self.config}
+            self.config = update_app_config(delta)
         except Exception as e:
             logging.error(f"Config save error: {e}")
 
@@ -1970,11 +2496,11 @@ class PixivManagerApp(QMainWindow):
             self.folders_model.update_data([])
             self.folder_item_map.clear()
             self.current_view_mode = None
-            QTimer.singleShot(100, self.refresh_view)
+            self._session_load_timer.start(100)
 
     def start_name_update(self):
         targets = []
-        for item_dict in self.folders_model._data:
+        for item_dict in self.folder_item_map.values():
             aid = str(item_dict.get('id', ''))
             current_name = item_dict.get('name', '')
             if current_name == aid or current_name.startswith(f"{aid} ("):
@@ -1990,11 +2516,18 @@ class PixivManagerApp(QMainWindow):
             if reply != QMessageBox.StandardButton.Yes:
                 return
                 
+        for _nw in getattr(self, "_name_update_workers", []):
+            try: _nw.stop()
+            except Exception: pass
+        if hasattr(self, "_name_update_workers"):
+            self._name_update_workers.clear()
         self.status_bar.showMessage(f"กำลังลุยอัปเดตชื่อรวดเดียว {len(targets)} คน... (จิบกาแฟรอได้เลย ☕)")
         
         w = BooruNameUpdateWorker(targets)
         w.signals.api_updated.connect(self.handle_api_update)
-        w.signals.api_log.connect(lambda msg: self.status_bar.showMessage(msg))
+        w.signals.api_log.connect(self.status_bar.showMessage)
+        self.name_update_worker = w
+        self._name_update_workers.append(w)
         self.api_pool.start(w)
 
     @pyqtSlot(str, str, object)
@@ -2042,7 +2575,7 @@ class PixivManagerApp(QMainWindow):
         w = ThumbnailGeneratorWorker(
             aid, folder_path, DB_FILE, self.scan_gen_id, force_update=True
         )
-        w.signals.folder_updated.connect(self.handle_folder_updated)
+        w.signals.folder_updated.connect(self.handle_cover_generated)
         self.bg_pool.start(w, priority=1)
 
     def _queue_priority_missing_cover(self, aid: str):
@@ -2061,7 +2594,7 @@ class PixivManagerApp(QMainWindow):
         w = ThumbnailGeneratorWorker(
             aid, folder_path, DB_FILE, self.scan_gen_id, force_update=False
         )
-        w.signals.folder_updated.connect(self.handle_folder_updated)
+        w.signals.folder_updated.connect(self.handle_cover_generated)
         self.fg_pool.start(w, priority=2)
 
     # === Smooth Buffer & LRU Cache (Folder View) ===
@@ -2273,12 +2806,19 @@ class PixivManagerApp(QMainWindow):
             logging.debug(f"[main.py] Exception in update_single_file_thumbnail for {path}: {e}")
 
     def optimize_database(self):
+        if getattr(self, "_is_optimizing_db", False):
+            return
         msg = QMessageBox.question(self, "Optimize Database",
                                    "This will clean up orphaned records, compact, and defragment the SQLite database (VACUUM & WAL Truncate) to reclaim disk space.\n\n"
                                    "This may take a few moments. Do you want to proceed?",
                                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         if msg == QMessageBox.StandardButton.Yes:
+            self._is_optimizing_db = True
             self.reset_and_kill_all()
+            for _pool in (self.bg_pool, self.fg_pool, self.scan_pool, self.api_pool):
+                _pool.waitForDone(3000)
+            if self.centralWidget():
+                self.centralWidget().setEnabled(False)
             self.status_bar.showMessage("Optimizing & Compacting Database...")
             self.loading_overlay.start("🧹 กำลังบีบอัดและจัดระเบียบฐานข้อมูล (VACUUM)...")
             
@@ -2293,8 +2833,21 @@ class PixivManagerApp(QMainWindow):
             self.bg_pool.start(w)
 
     def handle_optimize_finished(self, status):
-        self.main_db_conn = sqlite3.connect(DB_FILE, check_same_thread=False)
-        self.loading_overlay.stop()
+        try:
+            self.main_db_conn = sqlite3.connect(DB_FILE, check_same_thread=False)
+        finally:
+            self._is_optimizing_db = False
+            if self.centralWidget():
+                self.centralWidget().setEnabled(True)
+            self.loading_overlay.stop()
+        if hasattr(self, 'stacked_widget'):
+            cur = self.stacked_widget.currentWidget()
+            if cur == self.page_folders:
+                self.folder_scroll_timer.start(25)
+            elif cur == self.page_files:
+                self.scroll_timer.start(25)
+            elif cur == self.page_detail:
+                self.detail_scroll_timer.start(25)
         if status == "SUCCESS":
             self.status_bar.showMessage("Database Optimization Complete!")
             QMessageBox.information(self, "Success", "Database compacted and optimized successfully!")
@@ -2305,6 +2858,131 @@ class PixivManagerApp(QMainWindow):
     def open_download_tool(self):
         dlg = PixivDownloadDialog(self, self.current_folder)
         dlg.exec()
+
+    def sync_after_download(self, affected_artist_ids=None, output_dir=None):
+        """
+        Instantly synchronizes Folders, Artist Detail, All Files/Photos/Animate,
+        and Character/Tag search filters after a download (complete, partial, or cancelled)
+        without wiping or re-scanning the entire library from scratch.
+        """
+        self.refresh_character_filters()
+        if not self.current_folder:
+            return
+
+        # Verify download target matches current library folder (case/slash insensitive on Windows)
+        if output_dir:
+            norm_cur = os.path.normcase(os.path.normpath(self.current_folder))
+            norm_out = os.path.normcase(os.path.normpath(output_dir))
+            if norm_out != norm_cur:
+                return
+
+        affected = [str(a).strip() for a in (affected_artist_ids or []) if str(a).strip()]
+
+        # 1. Live-patch affected artist folders directly into folders_model & folder_item_map in 0ms
+        if affected and self.folders_model.rowCount() > 0:
+            new_items = []
+            try:
+                cur = self.main_db_conn.cursor()
+                for aid in affected:
+                    cur.execute(
+                        """
+                        SELECT t.artist_id, a.name, a.profile_blob, t.image_data,
+                               t.folder_mtime, t.file_count, t.folder_ctime
+                        FROM thumbnails t
+                        LEFT JOIN artists a ON t.artist_id = a.artist_id
+                        WHERE t.artist_id = ?
+                        """,
+                        (aid,)
+                    )
+                    row = cur.fetchone()
+                    if not row:
+                        continue
+                    _, aname, profile_blob, grid_blob, mtime, fcount, ctime = row
+                    dname = f"{aname} ({aid})" if aname else aid
+                    mtime = mtime or 0.0
+                    ctime = ctime or 0.0
+                    fcount = fcount or 0
+
+                    if aid in self.folder_item_map:
+                        item_dict = self.folder_item_map[aid]
+                        item_dict['name'] = dname
+                        item_dict['count'] = fcount
+                        item_dict['mtime'] = mtime
+                        item_dict['ctime'] = ctime
+                        if profile_blob:
+                            item_dict['profile_blob'] = profile_blob
+                        if grid_blob is None:
+                            item_dict['grid_blob'] = None
+                            item_dict['icon'] = self.default_folder_icon
+                            item_dict['icon_loaded'] = False
+                            self.folder_icon_lru.pop(aid, None)
+                        else:
+                            item_dict['grid_blob'] = grid_blob
+                            item_dict['icon_loaded'] = False
+                            self.folder_icon_lru.pop(aid, None)
+                        r_idx = self.folders_model.get_row_by_id(aid)
+                        if r_idx >= 0:
+                            idx = self.folders_model.index(r_idx, 0)
+                            self.folders_model.dataChanged.emit(
+                                idx, idx,
+                                [
+                                    Qt.ItemDataRole.DecorationRole,
+                                    Qt.ItemDataRole.DisplayRole,
+                                    Qt.ItemDataRole.UserRole + 2,
+                                    Qt.ItemDataRole.UserRole + 3,
+                                    Qt.ItemDataRole.UserRole + 4,
+                                ]
+                            )
+                    else:
+                        item_dict = {
+                            'id': aid,
+                            'name': dname,
+                            'icon': self.default_folder_icon,
+                            'type': 'FOLDER',
+                            'count': fcount,
+                            'mtime': mtime,
+                            'ctime': ctime,
+                            'grid_blob': grid_blob,
+                            'profile_blob': profile_blob,
+                            'icon_loaded': False,
+                        }
+                        self.folder_item_map[aid] = item_dict
+                        new_items.append(item_dict)
+
+                    if grid_blob is None and fcount > 0:
+                        self._queue_priority_missing_cover(aid)
+
+                if new_items:
+                    self.folders_model.append_items(new_items)
+            except Exception as e:
+                logging.error(f"Error patching folders after download: {e}")
+
+        # 2. Refresh whichever page the user is currently viewing without kicking them out
+        cur_page = self.stacked_widget.currentWidget()
+        if cur_page == self.page_detail:
+            detail_path = self.path_input.text().strip()
+            if detail_path and os.path.isdir(detail_path):
+                self.load_detail_images(detail_path)
+            else:
+                self.go_back()
+        elif cur_page == self.page_files:
+            self.perform_search()
+        else:
+            if not affected or self.folders_model.rowCount() == 0:
+                self.current_view_mode = None
+                self.folders_model.update_data([])
+                self.folder_item_map.clear()
+                self.refresh_view()
+            else:
+                if self.search_input.text().strip():
+                    self.perform_search()
+                else:
+                    self.apply_sort(self.sort_combo.currentIndex())
+                    self.folder_scroll_timer.start(15)
+                self.status_bar.showMessage(
+                    f"✅ อัปเดตคลังภาพเรียบร้อยแล้ว ({len(affected):,} โฟลเดอร์ที่เปลี่ยนแปลง)",
+                    5000,
+                )
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -2338,13 +3016,33 @@ class PixivManagerApp(QMainWindow):
                         w.showMinimized()
 
     def closeEvent(self, e): 
+        if getattr(self, "_is_optimizing_db", False):
+            QMessageBox.warning(
+                self, "Database Optimization Running",
+                "กำลังจัดระเบียบและบีบอัดฐานข้อมูล (VACUUM) อยู่ กรุณารอให้เสร็จสิ้นก่อนปิดโปรแกรมเพื่อป้องกันฐานข้อมูลเสียหายครับ"
+            )
+            e.ignore()
+            return
+
+        self._is_closing = True
+        if hasattr(self, '_session_load_timer') and self._session_load_timer.isActive():
+            self._session_load_timer.stop()
+
+        # Flush any pending thumbnail zoom save before exit
+        if hasattr(self, 'zoom_save_timer') and self.zoom_save_timer.isActive():
+            self.zoom_save_timer.stop()
+            self._persist_thumb_size()
+
         # 1. Hide window & accept close event immediately so UI vanishes in 0ms without freezing
         self.hide()
         e.accept()
 
         # 2. Stop background workers and interrupt any in-flight SQLite queries (<1ms)
         in_test = "unittest" in sys.modules
-        self.stop_all()
+        self.reset_and_kill_all()
+        if in_test:
+            for _pool in (self.bg_pool, self.fg_pool, self.scan_pool, self.api_pool):
+                _pool.waitForDone(2000)
         close_all_thread_local_conns(shutting_down=not in_test)
 
         # 3. Non-blocking PASSIVE WAL checkpoint (avoids multi-second exclusive lock wait on 5.8GB DB)

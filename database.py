@@ -2,6 +2,7 @@ import os
 import time
 import sqlite3
 import logging
+import threading
 from config import DB_FILE
 
 
@@ -214,6 +215,40 @@ def toggle_file_favorite(db_file, path, fav_state=None) -> bool:
             except Exception: pass
 
 
+def set_files_favorite(db_file, paths, fav_state: bool = True) -> int:
+    """
+    Batch-sets favorite state (category=10, tag_name='favorite') for multiple files
+    in a single SQLite transaction. Returns the number of unique valid paths updated.
+    """
+    unique_paths = list(dict.fromkeys(p for p in (paths or []) if p))
+    if not unique_paths:
+        return 0
+    conn = None
+    try:
+        conn = sqlite3.connect(db_file, timeout=15.0)
+        cursor = conn.cursor()
+        if fav_state:
+            cursor.executemany(
+                "INSERT OR REPLACE INTO file_tags (path, tag_name, category, confidence) VALUES (?, 'favorite', 10, 1.0)",
+                [(p,) for p in unique_paths],
+            )
+        else:
+            cursor.executemany(
+                "DELETE FROM file_tags WHERE path = ? AND tag_name = 'favorite' AND category = 10",
+                [(p,) for p in unique_paths],
+            )
+        conn.commit()
+        invalidate_tag_stats_cache(db_file)
+        return len(unique_paths)
+    except Exception as e:
+        logging.error(f"Error batch-updating favorites ({len(unique_paths)} files): {e}")
+        return 0
+    finally:
+        if conn is not None:
+            try: conn.close()
+            except Exception: pass
+
+
 def add_custom_file_tag(db_file, path, tag_name: str, category: int = 11) -> bool:
     """
     Adds a user-defined tag to a file (default category=11 for custom manual tag, confidence=1.0).
@@ -335,6 +370,43 @@ def backup_database(db_file=DB_FILE, backup_dir="backups") -> str:
     return backup_path
 
 
+def build_path_prefix_ranges(root_path: str):
+    """
+    Returns sorted (start, end) range tuples matching `path >= start AND path < end`
+    across Windows drive roots ('D:\\'), trailing slashes, drive-letter case, and '/' vs '\\' variants.
+    Uses '\\U0010ffff' as upper bound so emoji/supplementary Unicode filenames are never excluded.
+    """
+    if not root_path:
+        return []
+    raw = str(root_path).strip()
+    if not raw:
+        return []
+    clean = raw.rstrip("/\\")
+    if len(clean) == 2 and clean[1] == ":":
+        bases = {clean + "\\", clean + "/"}
+    elif not clean:
+        bases = {raw}
+    else:
+        fwd = clean.replace("\\", "/")
+        bwd = clean.replace("/", "\\")
+        bases = {
+            clean + os.sep,
+            clean + "/",
+            bwd + "\\",
+            bwd + "/",
+            fwd + "/",
+            fwd + "\\",
+        }
+    if os.name == "nt":
+        expanded = set(bases)
+        for b in bases:
+            if len(b) >= 2 and b[1] == ":" and b[0].isalpha():
+                expanded.add(b[0].upper() + b[1:])
+                expanded.add(b[0].lower() + b[1:])
+        bases = expanded
+    return [(b, b + "\U0010ffff") for b in sorted(bases)]
+
+
 def clear_all_ai_tags(db_file=DB_FILE, preserve_user_tags=True, root_path=None) -> int:
     """
     Clears AI / Booru tags from `file_tags`.
@@ -352,10 +424,12 @@ def clear_all_ai_tags(db_file=DB_FILE, preserve_user_tags=True, root_path=None) 
         if preserve_user_tags:
             clauses.append("category NOT IN (10, 11)")
         if root_path:
-            prefix = root_path + os.sep
-            prefix_upper = prefix + "\uffff"
-            clauses.append("path >= ? AND path < ?")
-            params.extend([prefix, prefix_upper])
+            ranges = build_path_prefix_ranges(root_path)
+            if ranges:
+                or_sql = " OR ".join(["(path >= ? AND path < ?)"] * len(ranges))
+                clauses.append(f"({or_sql})")
+                for lo, hi in ranges:
+                    params.extend([lo, hi])
 
         where_sql = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         cursor.execute(f"DELETE FROM file_tags{where_sql}", params)
@@ -369,6 +443,7 @@ def clear_all_ai_tags(db_file=DB_FILE, preserve_user_tags=True, root_path=None) 
     return deleted
 
 
+_CACHE_LOCK = threading.RLock()
 _CHAR_CACHE = {}
 _SERIES_CACHE = {}
 _SUGGESTIONS_CACHE = {}
@@ -378,8 +453,10 @@ def get_all_characters(db_file, min_count=1, max_age_seconds=60):
     """Returns list of unique character tags ordered by frequency with in-memory caching."""
     now = time.time()
     cache_key = (db_file, min_count)
-    if cache_key in _CHAR_CACHE and (now - _CHAR_CACHE[cache_key][0]) < max_age_seconds:
-        return list(_CHAR_CACHE[cache_key][1])
+    with _CACHE_LOCK:
+        cached = _CHAR_CACHE.get(cache_key)
+        if cached is not None and (now - cached[0]) < max_age_seconds:
+            return list(cached[1])
 
     chars = []
     conn = None
@@ -395,7 +472,8 @@ def get_all_characters(db_file, min_count=1, max_age_seconds=60):
             ORDER BY cnt DESC, tag_name ASC
         """, (min_count,))
         chars = [row[0] for row in cursor.fetchall()]
-        _CHAR_CACHE[cache_key] = (now, chars)
+        with _CACHE_LOCK:
+            _CHAR_CACHE[cache_key] = (now, chars)
     except Exception:
         pass
     finally:
@@ -409,8 +487,10 @@ def get_all_series(db_file, min_count=1, max_age_seconds=60):
     """Returns list of unique series/copyright tags ordered by frequency with in-memory caching."""
     now = time.time()
     cache_key = (db_file, min_count)
-    if cache_key in _SERIES_CACHE and (now - _SERIES_CACHE[cache_key][0]) < max_age_seconds:
-        return list(_SERIES_CACHE[cache_key][1])
+    with _CACHE_LOCK:
+        cached = _SERIES_CACHE.get(cache_key)
+        if cached is not None and (now - cached[0]) < max_age_seconds:
+            return list(cached[1])
 
     series = []
     conn = None
@@ -426,7 +506,8 @@ def get_all_series(db_file, min_count=1, max_age_seconds=60):
             ORDER BY cnt DESC, tag_name ASC
         """, (min_count,))
         series = [row[0] for row in cursor.fetchall()]
-        _SERIES_CACHE[cache_key] = (now, series)
+        with _CACHE_LOCK:
+            _SERIES_CACHE[cache_key] = (now, series)
     except Exception:
         pass
     finally:
@@ -445,33 +526,32 @@ _DASHBOARD_ANALYTICS_CACHE = {}
 
 def invalidate_tag_stats_cache(db_file=None):
     """Clears the cached tag statistics, characters, series, search suggestions, and dashboard analytics."""
-    global _TAG_STATS_CACHE, _TAG_STATS_CACHE_TIME, _CHAR_CACHE, _SERIES_CACHE, _SUGGESTIONS_CACHE, _DASHBOARD_ANALYTICS_CACHE
-    if db_file:
-        _TAG_STATS_CACHE.pop(db_file, None)
-        _TAG_STATS_CACHE_TIME.pop(db_file, None)
-        _DASHBOARD_ANALYTICS_CACHE.pop(db_file, None)
-        for k in [k for k in _CHAR_CACHE if k[0] == db_file]:
-            _CHAR_CACHE.pop(k, None)
-        for k in [k for k in _SERIES_CACHE if k[0] == db_file]:
-            _SERIES_CACHE.pop(k, None)
-        for k in [k for k in _SUGGESTIONS_CACHE if k[0] == db_file]:
-            _SUGGESTIONS_CACHE.pop(k, None)
-    else:
-        _TAG_STATS_CACHE.clear()
-        _TAG_STATS_CACHE_TIME.clear()
-        _DASHBOARD_ANALYTICS_CACHE.clear()
-        _CHAR_CACHE.clear()
-        _SERIES_CACHE.clear()
-        _SUGGESTIONS_CACHE.clear()
+    with _CACHE_LOCK:
+        if db_file:
+            _TAG_STATS_CACHE.pop(db_file, None)
+            _TAG_STATS_CACHE_TIME.pop(db_file, None)
+            _DASHBOARD_ANALYTICS_CACHE.pop(db_file, None)
+            for cache_dict in (_CHAR_CACHE, _SERIES_CACHE, _SUGGESTIONS_CACHE):
+                for k in [k for k in list(cache_dict.keys()) if k[0] == db_file]:
+                    cache_dict.pop(k, None)
+        else:
+            _TAG_STATS_CACHE.clear()
+            _TAG_STATS_CACHE_TIME.clear()
+            _DASHBOARD_ANALYTICS_CACHE.clear()
+            _CHAR_CACHE.clear()
+            _SERIES_CACHE.clear()
+            _SUGGESTIONS_CACHE.clear()
 
 
 def get_tag_stats(db_file, force_refresh=False, max_age_seconds=60):
     """Returns statistics of AI tagged images with in-memory caching."""
-    global _TAG_STATS_CACHE, _TAG_STATS_CACHE_TIME
     now = time.time()
-    if not force_refresh and db_file in _TAG_STATS_CACHE:
-        if now - _TAG_STATS_CACHE_TIME.get(db_file, 0) < max_age_seconds:
-            return dict(_TAG_STATS_CACHE[db_file])
+    if not force_refresh:
+        with _CACHE_LOCK:
+            cached = _TAG_STATS_CACHE.get(db_file)
+            cached_t = _TAG_STATS_CACHE_TIME.get(db_file, 0)
+            if cached is not None and (now - cached_t) < max_age_seconds:
+                return dict(cached)
 
     stats = {"total_tagged_files": 0, "unique_characters": 0, "unique_tags": 0}
     conn = None
@@ -485,8 +565,9 @@ def get_tag_stats(db_file, force_refresh=False, max_age_seconds=60):
         cursor.execute("SELECT COUNT(DISTINCT tag_name) FROM file_tags WHERE tag_name != '__none__' AND category != 10")
         stats["unique_tags"] = cursor.fetchone()[0] or 0
 
-        _TAG_STATS_CACHE[db_file] = stats
-        _TAG_STATS_CACHE_TIME[db_file] = now
+        with _CACHE_LOCK:
+            _TAG_STATS_CACHE[db_file] = stats
+            _TAG_STATS_CACHE_TIME[db_file] = now
     except Exception:
         pass
     finally:
@@ -500,8 +581,10 @@ def get_all_search_suggestions(db_file, min_count=1, limit=2000, max_age_seconds
     """Returns formatted list of suggestions for search auto-complete with in-memory caching."""
     now = time.time()
     cache_key = (db_file, min_count, limit)
-    if cache_key in _SUGGESTIONS_CACHE and (now - _SUGGESTIONS_CACHE[cache_key][0]) < max_age_seconds:
-        return list(_SUGGESTIONS_CACHE[cache_key][1])
+    with _CACHE_LOCK:
+        cached = _SUGGESTIONS_CACHE.get(cache_key)
+        if cached is not None and (now - cached[0]) < max_age_seconds:
+            return list(cached[1])
 
     suggestions = []
     conn = None
@@ -554,7 +637,8 @@ def get_all_search_suggestions(db_file, min_count=1, limit=2000, max_age_seconds
         except Exception:
             pass
 
-        _SUGGESTIONS_CACHE[cache_key] = (now, suggestions)
+        with _CACHE_LOCK:
+            _SUGGESTIONS_CACHE[cache_key] = (now, suggestions)
     except Exception:
         pass
     finally:
@@ -564,7 +648,7 @@ def get_all_search_suggestions(db_file, min_count=1, limit=2000, max_age_seconds
     return suggestions
 
 
-def get_dashboard_analytics(db_file, force_refresh: bool = False):
+def get_dashboard_analytics(db_file, force_refresh: bool = False, conn_callback=None):
     """
     Computes aggregated library statistics for the Visual Dashboard:
     total files, folders, storage size, media/extension breakdown, tagged files,
@@ -573,8 +657,11 @@ def get_dashboard_analytics(db_file, force_refresh: bool = False):
     top 200 general tags, and custom tags.
     Caches result in memory per db_file until invalidated or force_refresh=True.
     """
-    if not force_refresh and db_file in _DASHBOARD_ANALYTICS_CACHE:
-        return dict(_DASHBOARD_ANALYTICS_CACHE[db_file])
+    if not force_refresh:
+        with _CACHE_LOCK:
+            cached = _DASHBOARD_ANALYTICS_CACHE.get(db_file)
+            if cached is not None:
+                return dict(cached)
     data = {
         "total_files": 0,
         "total_folders": 0,
@@ -602,6 +689,11 @@ def get_dashboard_analytics(db_file, force_refresh: bool = False):
     conn = None
     try:
         conn = sqlite3.connect(db_file, timeout=15.0)
+        if conn_callback is not None:
+            try:
+                conn_callback(conn)
+            except Exception:
+                pass
         cursor = conn.cursor()
 
         # 1. Single-pass file count, total storage bytes, and extension/media breakdown
@@ -760,10 +852,17 @@ def get_dashboard_analytics(db_file, force_refresh: bool = False):
             LIMIT 60
         """)
         data["custom_tags"] = cursor.fetchall()
-        _DASHBOARD_ANALYTICS_CACHE[db_file] = dict(data)
+        with _CACHE_LOCK:
+            _DASHBOARD_ANALYTICS_CACHE[db_file] = dict(data)
     except Exception as e:
-        logging.error(f"Error computing dashboard analytics: {e}")
+        if "interrupted" not in str(e).lower():
+            logging.error(f"Error computing dashboard analytics: {e}")
     finally:
+        if conn_callback is not None:
+            try:
+                conn_callback(None)
+            except Exception:
+                pass
         if conn is not None:
             try: conn.close()
             except Exception: pass
@@ -773,9 +872,9 @@ def get_dashboard_analytics(db_file, force_refresh: bool = False):
 def relocate_library_paths(db_file, old_prefix, new_prefix):
     """
     Rewrites stored library path prefixes across file_index, file_tags, and file_thumbnails
-    in a single atomic SQLite transaction so users can move their Pixiv library to a new
-    folder/drive or PC without losing AI tags, favorites, or thumbnails.
-    Handles both '/' and '\\' path separators safely without LIKE wildcard bugs.
+    in a single atomic SQLite transaction (single pass per table) so users can move their
+    Pixiv library to a new folder/drive, subpath, or PC without losing AI tags, favorites,
+    or thumbnails. Preserves '/' vs '\\' style and handles mixed slashes and drive roots safely.
     """
     old_clean = (old_prefix or "").strip().rstrip("/\\")
     new_clean = (new_prefix or "").strip().rstrip("/\\")
@@ -784,7 +883,6 @@ def relocate_library_paths(db_file, old_prefix, new_prefix):
 
     old_fwd = old_clean.replace("\\", "/")
     new_fwd = new_clean.replace("\\", "/")
-    old_bwd = old_fwd.replace("/", "\\")
     new_bwd = new_fwd.replace("/", "\\")
 
     if old_fwd.lower() == new_fwd.lower() and os.name == "nt":
@@ -792,63 +890,86 @@ def relocate_library_paths(db_file, old_prefix, new_prefix):
     if old_fwd == new_fwd:
         raise ValueError("Old and new paths are identical.")
 
-    variants = [(old_fwd, new_fwd)]
-    if old_bwd != old_fwd:
-        variants.append((old_bwd, new_bwd))
+    is_old_drive_root = (len(old_fwd) == 2 and old_fwd[1] == ":")
+    is_new_drive_root = (len(new_fwd) == 2 and new_fwd[1] == ":")
+    new_exact_fwd = (new_fwd + "/") if is_new_drive_root else new_fwd
+    new_exact_bwd = (new_bwd + "\\") if is_new_drive_root else new_bwd
+
+    n = len(old_fwd)
+    match_v = old_fwd.lower() if os.name == "nt" else old_fwd
 
     counts = {"file_index": 0, "file_tags": 0, "file_thumbnails": 0}
     conn = sqlite3.connect(db_file, timeout=30)
     try:
         conn.execute("PRAGMA busy_timeout = 10000")
+        if os.name == "nt":
+            conn.create_function("py_lower", 1, lambda s: s.lower() if isinstance(s, str) else s)
         cursor = conn.cursor()
         cursor.execute("BEGIN IMMEDIATE")
 
-        cmp_expr = "lower(substr({col}, 1, ?)) = ?" if os.name == "nt" else "substr({col}, 1, ?) = ?"
+        if os.name == "nt":
+            def _cond(col):
+                return f"(py_lower(replace(substr({col}, 1, ?), '\\', '/')) = ? AND (length({col}) = ? OR substr({col}, ?, 1) IN ('/', '\\')))"
+        else:
+            def _cond(col):
+                return f"(replace(substr({col}, 1, ?), '\\', '/') = ? AND (length({col}) = ? OR substr({col}, ?, 1) IN ('/', '\\')))"
 
-        for old_v, new_v in variants:
-            n = len(old_v)
-            match_v = old_v.lower() if os.name == "nt" else old_v
-
-            # 1. file_index (path + parent_folder)
-            path_cond = f"({cmp_expr.format(col='path')} AND (length(path) = ? OR substr(path, ?, 1) IN ('/', '\\')))"
-            pf_cond = f"({cmp_expr.format(col='parent_folder')} AND (length(parent_folder) = ? OR substr(parent_folder, ?, 1) IN ('/', '\\')))"
-            cursor.execute(
-                f"""
-                UPDATE OR REPLACE file_index
-                SET path = CASE WHEN {path_cond} THEN ? || substr(path, ?) ELSE path END,
-                    parent_folder = CASE WHEN {pf_cond} THEN ? || substr(parent_folder, ?) ELSE parent_folder END
-                WHERE {path_cond} OR {pf_cond}
-                """,
-                (
-                    n, match_v, n, n + 1, new_v, n + 1,
-                    n, match_v, n, n + 1, new_v, n + 1,
-                    n, match_v, n, n + 1,
-                    n, match_v, n, n + 1,
-                ),
+        def _rewrite(col):
+            # Single-pass replacement: never re-matches new_prefix when moving into a subpath (e.g. D:/Art -> D:/Art/Pixiv).
+            # Inspects n+1 characters for '\' so Windows drive-root moves (D:\ -> E:\Pixiv) preserve backslashes cleanly.
+            return (
+                f"(CASE WHEN length({col}) = ? OR (? AND length({col}) = ? AND substr({col}, ?, 1) IN ('/', '\\')) THEN "
+                f"(CASE WHEN instr(substr({col}, 1, ?), '\\') > 0 THEN ? ELSE ? END) "
+                f"ELSE (CASE WHEN instr(substr({col}, 1, ?), '\\') > 0 THEN ? ELSE ? END) || substr({col}, ?) END)"
             )
-            counts["file_index"] += max(0, cursor.rowcount)
 
-            # 2. file_tags (path)
-            cursor.execute(
-                f"""
-                UPDATE OR REPLACE file_tags
-                SET path = ? || substr(path, ?)
-                WHERE {path_cond}
-                """,
-                (new_v, n + 1, n, match_v, n, n + 1),
+        def _rewrite_params():
+            sep_check_len = (n + 1) if is_old_drive_root else n
+            return (
+                n, 1 if is_old_drive_root else 0, n + 1, n + 1,
+                sep_check_len, new_exact_bwd, new_exact_fwd,
+                sep_check_len, new_bwd, new_fwd, n + 1,
             )
-            counts["file_tags"] += max(0, cursor.rowcount)
 
-            # 3. file_thumbnails (path)
-            cursor.execute(
-                f"""
-                UPDATE OR REPLACE file_thumbnails
-                SET path = ? || substr(path, ?)
-                WHERE {path_cond}
-                """,
-                (new_v, n + 1, n, match_v, n, n + 1),
-            )
-            counts["file_thumbnails"] += max(0, cursor.rowcount)
+        path_cond = _cond("path")
+        pf_cond = _cond("parent_folder")
+        path_rewrite = _rewrite("path")
+        pf_rewrite = _rewrite("parent_folder")
+        cond_params = (n, match_v, n, n + 1)
+
+        # 1. file_index (path + parent_folder)
+        cursor.execute(
+            f"""
+            UPDATE OR REPLACE file_index
+            SET path = CASE WHEN {path_cond} THEN {path_rewrite} ELSE path END,
+                parent_folder = CASE WHEN {pf_cond} THEN {pf_rewrite} ELSE parent_folder END
+            WHERE {path_cond} OR {pf_cond}
+            """,
+            cond_params + _rewrite_params() + cond_params + _rewrite_params() + cond_params + cond_params,
+        )
+        counts["file_index"] = max(0, cursor.rowcount)
+
+        # 2. file_tags (path)
+        cursor.execute(
+            f"""
+            UPDATE OR REPLACE file_tags
+            SET path = {path_rewrite}
+            WHERE {path_cond}
+            """,
+            _rewrite_params() + cond_params,
+        )
+        counts["file_tags"] = max(0, cursor.rowcount)
+
+        # 3. file_thumbnails (path)
+        cursor.execute(
+            f"""
+            UPDATE OR REPLACE file_thumbnails
+            SET path = {path_rewrite}
+            WHERE {path_cond}
+            """,
+            _rewrite_params() + cond_params,
+        )
+        counts["file_thumbnails"] = max(0, cursor.rowcount)
 
         conn.commit()
     except Exception:

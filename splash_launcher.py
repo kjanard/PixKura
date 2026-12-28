@@ -234,12 +234,25 @@ def launch_with_splash():
 
         if splash:
             QTimer.singleShot(120, lambda: splash.fade_out_and_close(180))
-    except Exception:
+    except Exception as exc:
         if splash:
             try:
                 splash.close()
             except Exception:
                 pass
+        try:
+            import logging
+            import traceback
+            logging.basicConfig(
+                level=logging.ERROR,
+                filename=os.path.join(BASE_DIR, "error.log"),
+                format="%(asctime)s - %(levelname)s - %(message)s",
+            )
+            logging.critical("Startup crash:\n" + traceback.format_exc())
+            from PyQt6.QtWidgets import QMessageBox
+            QMessageBox.critical(None, "PixKura Startup Error", f"ไม่สามารถเปิดโปรแกรม PixKura ได้:\n{exc}")
+        except Exception:
+            pass
         raise
 
     sys.exit(app.exec())
