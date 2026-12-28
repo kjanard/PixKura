@@ -4,7 +4,7 @@ All notable changes to the PixKura project will be documented in this file.
 
 ---
 
-## [Unreleased - V.35 development] - 2026-12-28
+## [Version 2.7.0-V.35] - 2026-12-28
 
 ### Added
 * **Multi-Select, Copy to Folder & Dataset Exporter**: Select multiple files in All Files / Photos / Animate / Artist Detail views (`☑️ Select`, `Ctrl/Shift+Click`, `Ctrl+A`, `Esc`), then batch ⭐ Favorite, `📁 Copy to Folder` (non-destructive `shutil.copy2`) or `📦 Export Dataset (+ .txt)` with a 5-level rating filter (SFW / General / Sensitive / NSFW / All) and `char:` / `series:` / `tag:` query filter.

@@ -1,5 +1,5 @@
 # ========================================================
-# PixKura (蔵) v2.6.0 (V.34) - Dependencies & Requirements
+# PixKura (蔵) v2.7.0 (V.35) - Dependencies & Requirements
 # ========================================================
 
 # --- GUI & Desktop Framework (Includes QtMultimedia for MP4 Video Playback) ---

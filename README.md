@@ -2,7 +2,7 @@
 
 <img src="icon.jpg" alt="PixKura Logo" width="130" style="border-radius: 24px;">
 
-# PixKura (蔵) — Version 2.6.0-V.34
+# PixKura (蔵) — Version 2.7.0-V.35
 ### *by Kurito*
 
 **A high-performance, memory-efficient desktop illustration vault, account-safe downloader & AI tag classifier for Pixiv artworks.**
@@ -71,7 +71,7 @@
 * **🛡️ Account-Safe Download Manager (`Auto-Abort 429/403/401` + Batch Queue)**: Dark gradient 2-tab UI (`📥 Single Download` + `📋 Batch Queue`) with an immediate HTTP `429 / 403 / 401` & JSON rate-limit **Circuit Breaker** that halts both single downloads and entire batch queues to protect your Pixiv account, strict `.pixiv.net`-only `PHPSESSID` cookie scoping, zero-waste disk skip before API calls, human-like randomized cooldown jitter + auto-breaks every 10 items, independent `Max/Target` limit per tab, and instant `0ms` offline auto-tagging.
 * **📂 One-Click Library Path Relocation (`Relocate Library Path...`)**: Move your Pixiv archive to a new drive or PC and update `file_index`, `file_tags`, and `file_thumbnails` atomically in 1 click without losing any AI tags, favorites, or thumbnails.
 
-### 0.5 Multi-Select, Copy & Dataset Export (V.35 in development)
+### 0.5 Multi-Select, Copy & Dataset Export (V.35)
 * **☑️ Multi-Select** in All Files / Photos / Animate / Artist Detail (`☑️ Select`, `Ctrl/Shift+Click`, `Ctrl+A`, `Esc`) with batch `⭐ Favorite`, `📁 Copy to Folder` (original files are never modified) and `📦 Export Dataset (+ .txt)`.
 * **Dataset Exporter** supports 5 rating levels (SFW / General / Sensitive / NSFW / All) plus `char:` / `series:` / `tag:` filters; the selected rating can never be bypassed by query text.
 * **Safer scanning**: if the library drive is offline or the folder is missing, PixKura keeps your index, tags and favorites untouched.
