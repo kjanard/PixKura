@@ -10,7 +10,7 @@ import threading
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Optional, Dict, Any, List, Set
+from typing import Optional, Dict, Any, List, Set, Tuple
 from collections import Counter
 import requests
 from requests.auth import HTTPBasicAuth
@@ -509,6 +509,47 @@ def _fold_latin_accents(text: str) -> str:
     return "".join(out)
 
 
+_PIXIV_USERS_SUFFIX_RE = re.compile(r'(\d+users入り)$', re.IGNORECASE)
+_PIXIV_TAG_PAREN_SERIES_RE = re.compile(r'^(.+?)\s*[\(（]([^()（）]{2,40})[\)）]$')
+
+
+def clean_pixiv_tag_text(raw_tag: str) -> Tuple[str, Optional[str]]:
+    """
+    Normalizes noisy Pixiv tag strings before offline/Danbooru matching:
+      - Strips leading '#' ('#erza_scarlet' -> 'erza_scarlet', '#lycoris_recoil' -> 'lycoris_recoil')
+      - Strips trailing bookmark suffixes ('Limbus_Company5000users入り' -> 'Limbus_Company')
+      - Splits Pixiv 'Name(Series)' suffixes ('M4A1_MOD3(ドールズフロントライン)' -> ('M4A1_MOD3', 'ドールズフロントライン'))
+    Returns (cleaned_tag, optional_series_hint_text).
+    """
+    s = str(raw_tag or "").strip()
+    if not s:
+        return "", None
+    while s.startswith(("#", "＃")):
+        s = s[1:].strip()
+    if not s:
+        return "", None
+    # Strip trailing Nusers入り bookmark suffix (e.g. Limbus_Company5000users入り)
+    m_u = _PIXIV_USERS_SUFFIX_RE.search(s)
+    if m_u and m_u.start() > 0:
+        s = s[:m_u.start()].strip(" _")
+    series_hint_txt: Optional[str] = None
+    # Split Pixiv 'Character(Series)' when not a Danbooru-style '_(' suffix
+    m_p = _PIXIV_TAG_PAREN_SERIES_RE.match(s)
+    if m_p:
+        base_part = m_p.group(1).strip()
+        paren_part = m_p.group(2).strip()
+        # Treat as series hint if base doesn't end with '_' (Danbooru tag format) or paren contains CJK/Hangul
+        has_cjk_paren = any(
+            ('\u3040' <= ch <= '\u30ff') or ('\u4e00' <= ch <= '\u9fff') or ('\uac00' <= ch <= '\ud7af')
+            for ch in paren_part
+        )
+        if base_part and paren_part and (has_cjk_paren or not base_part.endswith("_")):
+            if paren_part.lower() not in ("commission", "skeb", "r-18", "r18", "wip", "oc", "original"):
+                s = base_part.rstrip(" _")
+                series_hint_txt = paren_part
+    return s, series_hint_txt
+
+
 def _clean_title_noise(title: str) -> str:
     """Strips common Pixiv meta brackets ([skeb], (Commission), (naked ver)), date/MD5 prefixes, emojis, and folds Latin accents."""
     s = str(title or "").strip()
@@ -535,7 +576,7 @@ def extract_series_hints_from_title(
     if not cleaned:
         return []
     cleaned_sp = cleaned.replace("_", " ")
-    low = cleaned.lower()
+    low = cleaned_sp.lower()
     hints = []
     seen = set()
     for alias, series_tag in TITLE_SERIES_ALIASES.items():
@@ -615,8 +656,8 @@ def extract_character_candidates_from_title(
         if not seg:
             continue
 
-        # 0. Spaced CJK full names (e.g. '白鳥 歌野', '武部 沙織', '耳郎 響香')
-        for m_sp in _CJK_SPACED_NAME_RE.finditer(seg):
+        # 0. Spaced CJK full names (e.g. '白鳥 歌野', '白鳥_歌野', '武部 沙織', '耳郎 響香')
+        for m_sp in _CJK_SPACED_NAME_RE.finditer(seg.replace("_", " ")):
             p1, p2 = m_sp.group(1), m_sp.group(2)
             if p1 in series_alias_keys or p2 in series_alias_keys:
                 continue
@@ -1307,11 +1348,14 @@ class DanbooruClient:
         min_post_count: int = 1,
         series_hints_by_name: Optional[Dict[str, List[str]]] = None,
         local_ips_map: Optional[Dict[str, List[str]]] = None,
+        require_series_match: bool = False,
     ) -> Dict[str, Optional[str]]:
         """
         Batch-resolves CJK character names via Danbooru /wiki_pages.json `other_names`
         filtered to active character tags (category=4, post_count >= min_post_count).
         Optionally uses `series_hints_by_name` to disambiguate short names shared across franchises.
+        When `require_series_match=True`, rejects candidates that do not match the non-'original'
+        series hints via tag suffix, `local_ips_map`, or Danbooru copyright verification.
         Returns {cjk_name: canonical_char_tag_or_None}.
         """
         unique_names = []
@@ -1375,14 +1419,45 @@ class DanbooruClient:
                     try: res.close()
                     except Exception: pass
 
+            def _tag_matches_series(tag_name: str, hints_norm: List[str], extra_ips: Optional[Dict[str, List[str]]] = None) -> bool:
+                t_low = str(tag_name or "").lower()
+                t_ips = [str(ip).lower() for ip in ((extra_ips or {}).get(tag_name) or ips_map.get(tag_name) or ())]
+                for h in hints_norm:
+                    h_norm = re.sub(r'[^a-z0-9_]+', '', h)
+                    if h in t_low or (h_norm and h_norm in re.sub(r'[^a-z0-9_]+', '', t_low)):
+                        return True
+                    for ip in t_ips:
+                        if h in ip or ip in h:
+                            return True
+                return False
+
             for q, matched_titles in matches_by_query.items():
                 filtered = matched_titles
-                q_hints = hints_map.get(q) or []
-                if q_hints and len(filtered) > 1:
-                    scoped = [
-                        t for t in filtered
-                        if any((h in t) or any(h in ip for ip in ips_map.get(t, ())) for h in q_hints)
-                    ]
+                raw_hints = hints_map.get(q) or []
+                q_hints = [str(h).strip().lower() for h in raw_hints if h and str(h).strip().lower() != "original"]
+
+                if require_series_match:
+                    if not q_hints or not filtered:
+                        resolved[q] = None
+                        continue
+                    scoped = [t for t in filtered if _tag_matches_series(t, q_hints)]
+                    if not scoped:
+                        # Check Danbooru copyrights only for a tiny set of unindexed candidates (e.g. 'seele_vollerei')
+                        unindexed = [t for t in filtered if t not in ips_map][:6]
+                        if unindexed and not (cancel_check and cancel_check()):
+                            try:
+                                api_ips = self.resolve_series_for_characters(
+                                    unindexed, local_ips_map=ips_map, cancel_check=cancel_check
+                                )
+                                scoped = [t for t in unindexed if _tag_matches_series(t, q_hints, extra_ips=api_ips)]
+                            except Exception:
+                                scoped = []
+                    if not scoped:
+                        resolved[q] = None
+                        continue
+                    filtered = scoped
+                elif q_hints and len(filtered) > 1:
+                    scoped = [t for t in filtered if _tag_matches_series(t, q_hints)]
                     if scoped:
                         filtered = scoped
                 resolved[q] = collapse_same_character_tags(filtered)

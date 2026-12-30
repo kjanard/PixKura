@@ -41,6 +41,7 @@ from utils import (
 )
 from danbooru_api import (
     DanbooruClient, GelbooruClient, compute_file_md5, classify_gelbooru_tags,
+    clean_pixiv_tag_text,
     parse_pixiv_filename_info,
     extract_character_candidates_from_title, collapse_same_character_tags,
     normalize_pixiv_tag_to_general, fetch_pixiv_public_illust_tags,
@@ -3683,7 +3684,9 @@ def classify_pixiv_tag_offline(raw_tag: str, en_trans: str, vocab: dict):
     local_general = vocab.get("general") or ()
 
     candidates = []
-    for src in (en_trans, raw_tag if (raw_tag and raw_tag.isascii()) else ""):
+    cleaned_raw, _ = clean_pixiv_tag_text(raw_tag)
+    cleaned_en, _ = clean_pixiv_tag_text(en_trans)
+    for src in (cleaned_en, cleaned_raw if (cleaned_raw and cleaned_raw.isascii()) else ""):
         txt = str(src or "").strip().lower()
         if not txt:
             continue
@@ -3705,7 +3708,7 @@ def classify_pixiv_tag_offline(raw_tag: str, en_trans: str, vocab: dict):
             return (4, c)
     # Only check primary non-reversed slugs for series & general
     primary_cands = []
-    for src in (en_trans, raw_tag if (raw_tag and raw_tag.isascii()) else ""):
+    for src in (cleaned_en, cleaned_raw if (cleaned_raw and cleaned_raw.isascii()) else ""):
         txt = str(src or "").strip().lower()
         if txt:
             p = "_".join(txt.split())
@@ -4251,13 +4254,27 @@ class DanbooruTagResolverWorker(QRunnable):
                         for t in meta_obj.get("tags") or ():
                             if not isinstance(t, dict):
                                 continue
-                            raw_t = str(t.get("tag") or "").strip()
-                            en_t = str(t.get("en") or "").strip()
-                            if not raw_t or raw_t.lower() in ("r-18", "r-18g", "r18", "r18g"):
+                            raw_t_orig = str(t.get("tag") or "").strip()
+                            en_t_orig = str(t.get("en") or "").strip()
+                            if not raw_t_orig or raw_t_orig.lower() in ("r-18", "r-18g", "r18", "r18g"):
                                 continue
-                            if is_pixiv_original_tag(raw_t, en_t):
+                            raw_t, paren_series_txt = clean_pixiv_tag_text(raw_t_orig)
+                            en_t, en_paren_series = clean_pixiv_tag_text(en_t_orig)
+                            if not raw_t:
+                                continue
+                            if is_pixiv_original_tag(raw_t_orig, en_t_orig) or is_pixiv_original_tag(raw_t, en_t):
                                 cand["is_original"] = True
                                 continue
+                            if paren_series_txt:
+                                ps_c = extract_character_candidates_from_title(paren_series_txt, series_phrase_map=series_phrase_map)
+                                for sv in ps_c.get("series_hints") or ():
+                                    if sv and sv not in cand["series_hints"]:
+                                        cand["series_hints"].append(sv)
+                            if en_paren_series:
+                                ep_c = extract_character_candidates_from_title(en_paren_series, series_phrase_map=series_phrase_map)
+                                for sv in ep_c.get("series_hints") or ():
+                                    if sv and sv not in cand["series_hints"]:
+                                        cand["series_hints"].append(sv)
                             off_hit = classify_pixiv_tag_offline(raw_t, en_t, local_vocab)
                             if off_hit is not None:
                                 off_cat, off_tag = off_hit
@@ -4287,7 +4304,8 @@ class DanbooruTagResolverWorker(QRunnable):
                                 if not is_false_generic_franchise_char(dc, dc, dc, cand["is_original"], pre_s, local_ips_map)
                             ]
 
-                    has_scoped = bool(cand.get("series_hints") and (cand.get("short_cjk_hints") or cand.get("katakana_names")))
+                    non_orig_hints = [h for h in (cand.get("series_hints") or ()) if h and h != "original"]
+                    has_scoped = bool(non_orig_hints and (cand.get("short_cjk_hints") or cand.get("katakana_names")))
                     if (
                         cand["latin_groups"]
                         or cand.get("single_latin_words")
@@ -4315,7 +4333,7 @@ class DanbooruTagResolverWorker(QRunnable):
                                 seen_kata.add(k_name)
                                 all_kata.append(k_name)
                         if has_scoped:
-                            hints_tuple = tuple(sorted(cand["series_hints"]))
+                            hints_tuple = tuple(sorted(non_orig_hints))
                             cjk_set_for_title = set(cand["cjk_names"])
                             scoped_pool = list(cand.get("short_cjk_hints") or ()) + list(cand.get("katakana_names") or ())
                             for sc_name in scoped_pool:
@@ -4507,6 +4525,7 @@ class DanbooruTagResolverWorker(QRunnable):
                                     min_post_count=1,
                                     series_hints_by_name={n: hints_list for n in chunk},
                                     local_ips_map=local_ips_map,
+                                    require_series_match=True,
                                 )
                                 to_save = {}
                                 for n in chunk:
@@ -4568,18 +4587,17 @@ class DanbooruTagResolverWorker(QRunnable):
                             if res_tag and res_tag not in seen_fc:
                                 seen_fc.add(res_tag)
                                 found_chars.append(res_tag)
+                        non_orig_h = tuple(sorted(h for h in (cand.get("series_hints") or ()) if h and h != "original"))
                         for k_name in cand.get("katakana_names") or ():
                             res_tag = kata_resolved.get(k_name)
-                            if not res_tag and cand.get("series_hints"):
-                                ht = tuple(sorted(cand["series_hints"]))
-                                res_tag = scoped_cjk_resolved.get((k_name, ht))
+                            if not res_tag and non_orig_h:
+                                res_tag = scoped_cjk_resolved.get((k_name, non_orig_h))
                             if res_tag and res_tag not in seen_fc:
                                 seen_fc.add(res_tag)
                                 found_chars.append(res_tag)
-                        if cand.get("series_hints") and cand.get("short_cjk_hints"):
-                            ht = tuple(sorted(cand["series_hints"]))
+                        if non_orig_h and cand.get("short_cjk_hints"):
                             for sc_name in cand["short_cjk_hints"]:
-                                res_tag = scoped_cjk_resolved.get((sc_name, ht))
+                                res_tag = scoped_cjk_resolved.get((sc_name, non_orig_h))
                                 if res_tag and res_tag not in seen_fc:
                                     seen_fc.add(res_tag)
                                     found_chars.append(res_tag)
@@ -4827,6 +4845,7 @@ class MasterCascadeTagWorker(QRunnable):
         wave_size=60,
         pixiv_batch_only=False,
         pixiv_batch_min_group=4,
+        rescan_unknown_chars=False,
     ):
         super().__init__()
         self.root_path = root_path
@@ -4848,6 +4867,7 @@ class MasterCascadeTagWorker(QRunnable):
         self.wave_size = max(1, min(60, int(wave_size or 60)))
         self.pixiv_batch_only = bool(pixiv_batch_only)
         self.pixiv_batch_min_group = max(2, int(pixiv_batch_min_group or 4))
+        self.rescan_unknown_chars = bool(rescan_unknown_chars)
 
         self.signals = AiTagWorkerSignals()
         self.running = True
@@ -5083,8 +5103,10 @@ class MasterCascadeTagWorker(QRunnable):
                     except TypeError:
                         pass
 
-            # Resolve series-scoped short CJK names when title OR AI gave a series hint
-            scoped_hints_tuple = tuple(sorted(active_series_hints)) if active_series_hints else ()
+            # Resolve series-scoped short CJK names when title OR AI gave a non-'original' series hint
+            scoped_hints_tuple = tuple(sorted(
+                h for h in (active_series_hints or ()) if h and h != "original"
+            ))
             scoped_hints_str = ",".join(scoped_hints_tuple)
             if scoped_hints_tuple and short_cjk_hints:
                 already_found_cjk = {n for n in cjk_names if self._mem_cjk_char.get(n)} | {
@@ -5113,6 +5135,7 @@ class MasterCascadeTagWorker(QRunnable):
                                 min_post_count=1,
                                 series_hints_by_name={n: list(scoped_hints_tuple) for n in scoped_api},
                                 local_ips_map=eff_ips_map,
+                                require_series_match=True,
                             )
                             to_save = {}
                             for n in scoped_api:
@@ -5388,12 +5411,21 @@ class MasterCascadeTagWorker(QRunnable):
             ranges = build_path_prefix_ranges(self.root_path)
             or_sql = " OR ".join(["(path >= ? AND path < ?)"] * len(ranges))
             params = [v for r in ranges for v in r]
-            cursor.execute(
-                f"SELECT DISTINCT path FROM file_tags WHERE ({or_sql}) AND tag_name != '__none__' AND category NOT IN (5, 9, 10, 11, 99)",
-                params
-            )
+            if self.rescan_unknown_chars:
+                cursor.execute(
+                    f"SELECT DISTINCT path FROM file_tags WHERE ({or_sql}) AND category = 4 AND tag_name != '__none__'",
+                    params
+                )
+            else:
+                cursor.execute(
+                    f"SELECT DISTINCT path FROM file_tags WHERE ({or_sql}) AND tag_name != '__none__' AND category NOT IN (5, 9, 10, 11, 99)",
+                    params
+                )
         else:
-            cursor.execute("SELECT DISTINCT path FROM file_tags WHERE tag_name != '__none__' AND category NOT IN (5, 9, 10, 11, 99)")
+            if self.rescan_unknown_chars:
+                cursor.execute("SELECT DISTINCT path FROM file_tags WHERE category = 4 AND tag_name != '__none__'")
+            else:
+                cursor.execute("SELECT DISTINCT path FROM file_tags WHERE tag_name != '__none__' AND category NOT IN (5, 9, 10, 11, 99)")
         tagged_set = {row[0] for row in cursor.fetchall()}
         tagged_norm = {os.path.normcase(os.path.normpath(p)) for p in tagged_set}
 
@@ -5732,7 +5764,12 @@ class MasterCascadeTagWorker(QRunnable):
             DanbooruTagResolverWorker._ensure_cache_table(cursor_main)
             conn_main.commit()
 
-        mode_desc = tr("wk.cas_mode_fast") if self.pixiv_batch_only else tr("wk.cas_mode_full")
+        if not self.run_ai_tier:
+            mode_desc = tr("wk.cas_mode_no_ai")
+        elif self.pixiv_batch_only:
+            mode_desc = tr("wk.cas_mode_fast")
+        else:
+            mode_desc = tr("wk.cas_mode_full")
         _safe_emit(self.signals.model_loading, f"{mode_desc}...")
         untagged_files, total_files, already_tagged = self._collect_untagged_files(cursor_main)
         if not self.running:
@@ -6654,6 +6691,11 @@ class MasterCascadeTagWorker(QRunnable):
 
                     def _flush_ai_buf():
                         if not pending_ai_fps or not self.running:
+                            return
+                        if not self.run_ai_tier:
+                            for fp in pending_ai_fps:
+                                _advance_progress(fp)
+                            pending_ai_fps.clear()
                             return
                         ok_cnt, err_cnt = self._tag_files_with_ai(
                             conn_a, cur_a, pending_ai_fps, _on_ai_done,

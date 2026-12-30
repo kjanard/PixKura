@@ -796,7 +796,7 @@ class TestAiTagDialogUI(unittest.TestCase):
         # 3-Tier Cascade mode should be available at index 2
         self.assertEqual(dialog.combo_scan_mode.itemData(2), "cascade_3tier")
         dialog.combo_scan_mode.setCurrentIndex(2)
-        self.assertFalse(dialog.chk_unknown_chars.isEnabled())
+        self.assertTrue(dialog.chk_unknown_chars.isEnabled())
         self.assertFalse(dialog.chk_danbooru_fallback.isEnabled())
         self.assertTrue(dialog.chk_fast_pixiv_batch.isEnabled())
         dialog.combo_scan_mode.setCurrentIndex(0)

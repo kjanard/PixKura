@@ -296,6 +296,7 @@ class AiTagDialog(MinimizableDialog):
         self.combo_scan_mode.addItem(tr("ai.mode_quick"), False)
         self.combo_scan_mode.addItem(tr("ai.mode_full"), True)
         self.combo_scan_mode.addItem(tr("ai.mode_cascade"), "cascade_3tier")
+        self.combo_scan_mode.addItem(tr("ai.mode_no_ai"), "cascade_no_ai")
         self.combo_scan_mode.currentIndexChanged.connect(self._on_scan_mode_changed)
         mode_row.addWidget(lbl_mode)
         mode_row.addWidget(self.combo_scan_mode, 1)
@@ -1112,21 +1113,40 @@ class AiTagDialog(MinimizableDialog):
 
     def _on_scan_mode_changed(self, idx=0):
         scan_mode = self.combo_scan_mode.currentData()
-        if scan_mode == "cascade_3tier":
-            self.chk_unknown_chars.setEnabled(False)
-            self.chk_unknown_chars.setVisible(False)
+        if scan_mode in ("cascade_3tier", "cascade_no_ai"):
+            is_no_ai = (scan_mode == "cascade_no_ai")
+            self.chk_unknown_chars.setEnabled(True)
+            self.chk_unknown_chars.setVisible(True)
             self.chk_danbooru_fallback.setEnabled(False)
             self.chk_danbooru_fallback.setVisible(False)
             self.lbl_mode_hint.setVisible(True)
             self.chk_fast_pixiv_batch.setEnabled(True)
             self.chk_fast_pixiv_batch.setVisible(True)
-            self.btn_start.setText(tr("ai.btn_start_3tier"))
-            for preferred_key in ("speed-duo-ensemble", "all-best-ensemble"):
-                idx_pref = self.combo_model.findData(preferred_key)
-                if idx_pref >= 0 and WD14Tagger.is_model_installed(preferred_key):
-                    self.combo_model.setCurrentIndex(idx_pref)
-                    break
+            self.combo_model.setEnabled(not is_no_ai)
+            self.combo_thresh_mode.setEnabled(not is_no_ai)
+            self.combo_batch.setEnabled(not is_no_ai)
+            self.combo_provider.setEnabled(not is_no_ai)
+            if is_no_ai:
+                self.combo_prec.setEnabled(False)
+                self.slider_thresh.setEnabled(False)
+                self.custom_slider_container.setVisible(False)
+                self.btn_download_model.setVisible(False)
+                self.btn_start.setText(tr("ai.btn_start_no_ai"))
+                self.btn_start.setEnabled(True)
+            else:
+                self.btn_start.setText(tr("ai.btn_start_3tier"))
+                self.on_model_changed(self.combo_model.currentIndex())
+                for preferred_key in ("speed-duo-ensemble", "all-best-ensemble"):
+                    idx_pref = self.combo_model.findData(preferred_key)
+                    if idx_pref >= 0 and WD14Tagger.is_model_installed(preferred_key):
+                        self.combo_model.setCurrentIndex(idx_pref)
+                        break
+            self._update_api_status_labels()
         elif scan_mode is True:
+            self.combo_model.setEnabled(True)
+            self.combo_thresh_mode.setEnabled(True)
+            self.combo_batch.setEnabled(True)
+            self.combo_provider.setEnabled(True)
             self.chk_unknown_chars.setEnabled(False)
             self.chk_unknown_chars.setVisible(False)
             self.chk_danbooru_fallback.setEnabled(True)
@@ -1135,7 +1155,12 @@ class AiTagDialog(MinimizableDialog):
             self.chk_fast_pixiv_batch.setEnabled(False)
             self.chk_fast_pixiv_batch.setVisible(False)
             self.btn_start.setText(tr("ai.btn_start_ai"))
+            self.on_model_changed(self.combo_model.currentIndex())
         else:
+            self.combo_model.setEnabled(True)
+            self.combo_thresh_mode.setEnabled(True)
+            self.combo_batch.setEnabled(True)
+            self.combo_provider.setEnabled(True)
             self.chk_unknown_chars.setEnabled(True)
             self.chk_unknown_chars.setVisible(True)
             self.chk_danbooru_fallback.setEnabled(True)
@@ -1144,6 +1169,7 @@ class AiTagDialog(MinimizableDialog):
             self.chk_fast_pixiv_batch.setEnabled(False)
             self.chk_fast_pixiv_batch.setVisible(False)
             self.btn_start.setText(tr("ai.btn_start_ai"))
+            self.on_model_changed(self.combo_model.currentIndex())
 
     def backup_and_clear_tags(self):
         if self.worker or (self.backup_thread and self.backup_thread.isRunning()):
@@ -1249,7 +1275,10 @@ class AiTagDialog(MinimizableDialog):
             "color: #34d399; font-size: 11px; font-weight: bold;" if (has_dan or has_gel)
             else "color: #94a3b8; font-size: 11px;"
         )
-        if has_gel:
+        is_no_ai = (hasattr(self, "combo_scan_mode") and self.combo_scan_mode.currentData() == "cascade_no_ai")
+        if is_no_ai:
+            self.lbl_mode_hint.setText(tr("ai.hint_no_ai_4lane" if has_gel else "ai.hint_no_ai_3lane"))
+        elif has_gel:
             self.lbl_mode_hint.setText(tr("ai.hint_4lane"))
         else:
             self.lbl_mode_hint.setText(tr("ai.hint_3lane"))
@@ -1287,15 +1316,17 @@ class AiTagDialog(MinimizableDialog):
             return
         self.save_api_keys(silent=True)
         scan_mode = self.combo_scan_mode.currentData()
+        is_no_ai = (scan_mode == "cascade_no_ai")
+        is_cascade = scan_mode in ("cascade_3tier", "cascade_no_ai")
         model_key = self.combo_model.currentData() or DEFAULT_MODEL_KEY
-        if scan_mode != "cascade_3tier" and not WD14Tagger.is_model_installed(model_key):
+        if not is_cascade and not WD14Tagger.is_model_installed(model_key):
             QMessageBox.warning(self, tr("ai.msg_nomodel_title"), tr("ai.msg_nomodel_body"))
             return
 
-        use_gpu = self.combo_provider.currentData()
+        use_gpu = False if is_no_ai else self.combo_provider.currentData()
         providers_info = WD14Tagger.get_available_providers()
 
-        if use_gpu and not providers_info["has_gpu"]:
+        if not is_no_ai and use_gpu and not providers_info["has_gpu"]:
             reply = QMessageBox.warning(
                 self, tr("ai.msg_nogpu_title"),
                 tr("ai.msg_nogpu_body"),
@@ -1321,9 +1352,9 @@ class AiTagDialog(MinimizableDialog):
         self._has_stage_progress = False
         self.progress_bar.setValue(0)
         self.stage_progress_bar.setValue(0)
-        self.lbl_stage_title.setText(tr("ai.stage_prep"))
+        self.lbl_stage_title.setText(tr("ai.stage_prep_no_ai" if is_no_ai else "ai.stage_prep"))
         self.lbl_stage_status.setText(tr("ai.status_preparing"))
-        self.lbl_current_detected.setText(tr("ai.detected_first"))
+        self.lbl_current_detected.setText(tr("ai.detected_no_ai" if is_no_ai else "ai.detected_first"))
 
         # Start Stopwatch
         self.scan_start_time = time.time()
@@ -1331,7 +1362,7 @@ class AiTagDialog(MinimizableDialog):
         self.lbl_eta.setText(tr("ai.eta_calc"))
         self.timer_stopwatch.start(1000)
 
-        if scan_mode == "cascade_3tier":
+        if is_cascade:
             self.worker = MasterCascadeTagWorker(
                 root_path=target_root,
                 db_file=DB_FILE,
@@ -1343,7 +1374,9 @@ class AiTagDialog(MinimizableDialog):
                 gen_threshold=gen_thresh,
                 threshold_mode=thresh_mode,
                 inference_batch=inf_batch,
+                run_ai_tier=(not is_no_ai),
                 pixiv_batch_only=self.chk_fast_pixiv_batch.isChecked(),
+                rescan_unknown_chars=self.chk_unknown_chars.isChecked(),
             )
         else:
             rescan = bool(scan_mode)

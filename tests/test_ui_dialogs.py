@@ -2908,7 +2908,7 @@ class TestUIDialogs(unittest.TestCase):
 
             scoped_calls = []
 
-            def _fake_cjk_batch(names, cancel_check=None, min_post_count=50, series_hints_by_name=None, local_ips_map=None):
+            def _fake_cjk_batch(names, cancel_check=None, min_post_count=50, series_hints_by_name=None, local_ips_map=None, require_series_match=False):
                 scoped_calls.append((list(names), min_post_count, series_hints_by_name))
                 if min_post_count == 1 and "リティス" in names and series_hints_by_name:
                     return {"リティス": "rytis_(tensura)"}
@@ -3108,6 +3108,146 @@ class TestUIDialogs(unittest.TestCase):
             self.assertEqual(tr("corrupt.prob_empty"), "ไฟล์ว่าง (0 bytes)")
         finally:
             set_language("en", notify=False)
+
+    def test_v37_strict_cjk_s_pixiv_tag_clean_and_no_ai_mode(self):
+        """Verify Pixiv tag cleaning (#, users入り, Name(Series), CJK '_'), strict cjk_s series matching, and No-AI scan mode."""
+        from unittest.mock import MagicMock, patch
+        from danbooru_api import (
+            DanbooruClient,
+            clean_pixiv_tag_text,
+            extract_character_candidates_from_title,
+        )
+        from workers import classify_pixiv_tag_offline, MasterCascadeTagWorker
+        from ai_tag_dialog import AiTagDialog
+        from i18n import set_language, tr
+
+        # 1. clean_pixiv_tag_text
+        self.assertEqual(clean_pixiv_tag_text("#erza_scarlet"), ("erza_scarlet", None))
+        self.assertEqual(clean_pixiv_tag_text("#Wendy_marvell"), ("Wendy_marvell", None))
+        self.assertEqual(clean_pixiv_tag_text("Limbus_Company5000users入り"), ("Limbus_Company", None))
+        self.assertEqual(clean_pixiv_tag_text("Marvel_Rivals1000users入り"), ("Marvel_Rivals", None))
+        self.assertEqual(
+            clean_pixiv_tag_text("M4A1_MOD3(ドールズフロントライン)"),
+            ("M4A1_MOD3", "ドールズフロントライン"),
+        )
+        # Preserve Danbooru-style '_(' suffixes
+        self.assertEqual(clean_pixiv_tag_text("power_(chainsaw_man)"), ("power_(chainsaw_man)", None))
+
+        # 2. classify_pixiv_tag_offline uses clean_pixiv_tag_text
+        mini_vocab = {
+            "characters": {"erza_scarlet", "seele_vollerei"},
+            "series": {"limbus_company", "lycoris_recoil"},
+            "general": set(),
+            "ips": {"seele_vollerei": ["honkai_impact_3rd"]},
+        }
+        self.assertEqual(classify_pixiv_tag_offline("#erza_scarlet", "", mini_vocab), (4, "erza_scarlet"))
+        self.assertEqual(classify_pixiv_tag_offline("#lycoris_recoil", "", mini_vocab), (3, "lycoris_recoil"))
+        self.assertEqual(classify_pixiv_tag_offline("Limbus_Company5000users入り", "", mini_vocab), (3, "limbus_company"))
+
+        # 3. CJK spaced name with underscore ('白鳥_歌野')
+        cand_u = extract_character_candidates_from_title("白鳥_歌野")
+        self.assertIn("白鳥歌野", cand_u["cjk_names"])
+
+        # 4. Strict require_series_match on resolve_cjk_character_names_batch
+        cli = DanbooruClient()
+        try:
+            fake_wiki = [
+                {"title": "maomao_(kusuriya_no_hitorigoto)", "other_names": ["小猫"]},
+                {"title": "power_(chainsaw_man)", "other_names": ["パワー"]},
+                {"title": "seele_vollerei", "other_names": ["ゼーレ"]},
+            ]
+            fake_resp = MagicMock(status_code=200)
+            fake_resp.json.return_value = fake_wiki
+            with patch.object(cli, "_request_with_retry", return_value=fake_resp):
+                # Reject unrelated single candidate & reject 'original' hint
+                res_bad = cli.resolve_cjk_character_names_batch(
+                    ["小猫"],
+                    series_hints_by_name={"小猫": ["honkai_(series)"]},
+                    local_ips_map=mini_vocab["ips"],
+                    require_series_match=True,
+                )
+                self.assertIsNone(res_bad["小猫"])
+
+                res_orig = cli.resolve_cjk_character_names_batch(
+                    ["小猫"],
+                    series_hints_by_name={"小猫": ["original"]},
+                    local_ips_map=mini_vocab["ips"],
+                    require_series_match=True,
+                )
+                self.assertIsNone(res_orig["小猫"])
+
+                # Accept suffix match & local_ips_map match
+                res_ok = cli.resolve_cjk_character_names_batch(
+                    ["パワー", "ゼーレ"],
+                    series_hints_by_name={"パワー": ["chainsaw_man"], "ゼーレ": ["honkai_impact_3rd"]},
+                    local_ips_map=mini_vocab["ips"],
+                    require_series_match=True,
+                )
+                self.assertEqual(res_ok["パワー"], "power_(chainsaw_man)")
+                self.assertEqual(res_ok["ゼーレ"], "seele_vollerei")
+        finally:
+            cli.close()
+
+        # 5. AiTagDialog No-AI Metadata Only mode
+        set_language("en", notify=False)
+        with patch("ai_tag_dialog.WD14Tagger.is_model_installed", return_value=False):
+            dlg = AiTagDialog()
+            try:
+                no_ai_idx = dlg.combo_scan_mode.findData("cascade_no_ai")
+                self.assertGreaterEqual(no_ai_idx, 0)
+                dlg.combo_scan_mode.setCurrentIndex(no_ai_idx)
+                self.assertTrue(dlg.btn_start.isEnabled())
+                self.assertFalse(dlg.combo_model.isEnabled())
+                self.assertFalse(dlg.combo_prec.isEnabled())
+                self.assertTrue(dlg.chk_unknown_chars.isEnabled())
+                self.assertFalse(dlg.chk_unknown_chars.isHidden())
+                dlg.chk_unknown_chars.setChecked(True)
+                self.assertEqual(dlg.btn_start.text(), tr("ai.btn_start_no_ai"))
+
+                captured = {}
+                with patch.object(dlg.thread_pool, "start", side_effect=lambda w: captured.setdefault("w", w)):
+                    dlg.start_scan()
+                w = captured.get("w")
+                self.assertIsInstance(w, MasterCascadeTagWorker)
+                self.assertFalse(w.run_ai_tier)
+                self.assertTrue(w.rescan_unknown_chars)
+            finally:
+                if getattr(dlg, "worker", None) is not None:
+                    dlg.worker.running = False
+                dlg.timer_stopwatch.stop()
+                dlg.close()
+
+        # 6. MasterCascadeTagWorker rescan_unknown_chars=True selects untagged + general-only files, skips known-char files
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            import sqlite3
+            from database import DatabaseSetup
+            dbp = os.path.join(tmpdir, "no_ai_unknown.db")
+            DatabaseSetup(dbp)
+            f_known = os.path.join(tmpdir, "1001_p0.jpg")
+            f_unk = os.path.join(tmpdir, "1002_p0.jpg")
+            for fp in (f_known, f_unk):
+                with open(fp, "wb") as f:
+                    f.write(b"fake")
+            c = sqlite3.connect(dbp)
+            c.executemany(
+                "INSERT INTO file_index (path, filename, parent_folder, mtime, size, ctime) VALUES (?, ?, ?, 1.0, 4, 1.0)",
+                [(f_known, "1001_p0.jpg", tmpdir), (f_unk, "1002_p0.jpg", tmpdir)],
+            )
+            c.executemany(
+                "INSERT INTO file_tags (path, tag_name, category, confidence) VALUES (?, ?, ?, 0.9)",
+                [
+                    (f_known, "hatsune_miku", 4),
+                    (f_unk, "1girl", 0),
+                ],
+            )
+            c.commit()
+            w_unk = MasterCascadeTagWorker(root_path=tmpdir, db_file=dbp, run_ai_tier=False, rescan_unknown_chars=True)
+            targets, total_cnt, known_cnt = w_unk._collect_untagged_files(c.cursor())
+            c.close()
+            self.assertEqual(total_cnt, 2)
+            self.assertEqual(known_cnt, 1)
+            self.assertEqual(targets, [f_unk])
 
 
 if __name__ == "__main__":
