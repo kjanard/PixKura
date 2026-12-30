@@ -488,7 +488,7 @@ class ThumbnailGeneratorWorker(QRunnable):
                     st = os.stat(self.folder_path)
                     current_mtime = st.st_mtime
                     current_ctime = get_file_ctime(st)
-                except:
+                except OSError:
                     current_mtime = 0.0
                     current_ctime = 0.0
 
@@ -512,7 +512,7 @@ class ThumbnailGeneratorWorker(QRunnable):
                     try: 
                         all_media = [f for f in os.listdir(self.folder_path) if os.path.splitext(f)[1].lower() in ALL_MEDIA_EXT and not f.startswith('.')]
                         file_count = len(all_media)
-                    except: 
+                    except OSError:
                         all_media = []
                         file_count = 0
 

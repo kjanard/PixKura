@@ -578,10 +578,10 @@ class AiTaggingWorker(QRunnable):
         self.running = False
         while not idx_queue.empty():
             try: idx_queue.get_nowait(); idx_queue.task_done()
-            except: break
+            except (queue.Empty, ValueError): break
         while not prefetch_queue.empty():
             try: prefetch_queue.get_nowait(); prefetch_queue.task_done()
-            except: break
+            except (queue.Empty, ValueError): break
         for _pt in prefetch_threads:
             try:
                 _pt.join(timeout=2.0)

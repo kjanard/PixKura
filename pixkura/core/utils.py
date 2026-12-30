@@ -325,7 +325,7 @@ def get_drive_media_type_win32(drive_letter):
         clean_drive = drive_letter.rstrip('\\/:').upper()
         if len(clean_drive) != 1 or not clean_drive.isalpha():
             return 'UNKNOWN'
-        volume_path = r'\\.\\' + clean_drive + ':'
+        volume_path = f"\\\\.\\{clean_drive}:"
         k32 = ctypes.WinDLL('kernel32', use_last_error=True)
         k32.CreateFileW.restype = ctypes.wintypes.HANDLE
         k32.CreateFileW.argtypes = [

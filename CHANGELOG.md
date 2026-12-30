@@ -4,7 +4,11 @@ All notable changes to the PixKura project will be documented in this file.
 
 ---
 
-## [Unreleased] - Architecture Refactor & No-AI Cascade Mode
+## [Version 2.8.1-V.36.1] - 2026-12-30
+
+### Fixed
+* **Win32 Drive Media Type Device Path (`pixkura/core/utils.py`)**: Fixed double backslash typo in `get_drive_media_type_win32()` (`r'\\.\\' + clean_drive + ':'` -> `f"\\\\.\\{clean_drive}:"`) to use the canonical `\\.\X:` Win32 device namespace path.
+* **Narrowed Bare `except:` Handlers (`pixkura/workers/ai_tagging.py`, `pixkura/workers/gallery.py`)**: Replaced bare `except:` blocks with `except (queue.Empty, ValueError):` during AI tagging queue teardown and `except OSError:` around `os.stat`/`os.listdir` in `FolderCacheScanner`, preventing accidental suppression of `KeyboardInterrupt` / `SystemExit`.
 
 ### Added
 * **No-AI Cascade Scan Mode (`cascade_no_ai`) & Unknown-Char Rescan in Cascade**: Added a fast metadata-only Cascade mode (Danbooru / Gelbooru / Pixiv / offline vocab without invoking local GPU/CPU AI inference), enabled `chk_unknown_chars` rescan inside Cascade modes, and added strict `cjk_s:` series matching and Pixiv tag cleaning (`#`, `users入り`, `Name(Series)`, CJK `_`) with bilingual EN/TH catalog expansion (**938 keys**).
