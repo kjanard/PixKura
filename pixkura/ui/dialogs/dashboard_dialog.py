@@ -7,11 +7,13 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt, pyqtSignal, pyqtSlot, QThread, QRectF, QTimer
 from PyQt6.QtGui import QColor, QPainter, QPainterPath, QBrush
 
-from config import DB_FILE
-from i18n import tr
-from database import get_dashboard_analytics
-from utils import format_size
-from components import MinimizableDialog, DuplicateFinderDialog, DatasetExporterDialog, FlowLayout, LoadingOverlay
+from pixkura.core.config import DB_FILE
+from pixkura.core.i18n import tr
+from pixkura.data.database import get_dashboard_analytics
+from pixkura.core.utils import format_size
+from pixkura.ui.widgets.common import MinimizableDialog, FlowLayout, LoadingOverlay
+from pixkura.ui.dialogs.duplicate_finder import DuplicateFinderDialog
+from pixkura.ui.dialogs.dataset_exporter import DatasetExporterDialog
 
 
 _DETACHED_DASH_THREADS = set()
@@ -600,7 +602,7 @@ class DashboardDialog(MinimizableDialog):
     def load_data(self, force_refresh: bool = False):
         if self.worker is not None and self.worker.isRunning():
             return
-        from database import _DASHBOARD_ANALYTICS_CACHE
+        from pixkura.data.database import _DASHBOARD_ANALYTICS_CACHE
         if not force_refresh and self.db_file in _DASHBOARD_ANALYTICS_CACHE:
             self.on_data_loaded(dict(_DASHBOARD_ANALYTICS_CACHE[self.db_file]))
             return

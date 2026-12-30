@@ -10,16 +10,17 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt, QThreadPool, pyqtSlot, QThread, pyqtSignal, QTimer, QObject, QRunnable
 from PyQt6.QtGui import QFont, QColor, QIcon, QPixmap
 
-from config import (
+from pixkura.core.paths import BACKUPS_DIR
+from pixkura.core.config import (
     BASE_DIR, DB_FILE, DEFAULT_CHARACTER_THRESHOLD, DEFAULT_GENERAL_THRESHOLD,
     AVAILABLE_AI_MODELS, DEFAULT_MODEL_KEY, load_app_config, update_app_config,
     get_ai_model_display_name
 )
-from i18n import tr
-from tagger import WD14Tagger, get_model_paths
-from workers import AiTaggingWorker, DanbooruTagResolverWorker, MasterCascadeTagWorker
-from database import get_tag_stats, backup_database, clear_all_ai_tags
-from utils import detect_drive_media_type
+from pixkura.core.i18n import tr
+from pixkura.services.tagger import WD14Tagger, get_model_paths
+from pixkura.workers import AiTaggingWorker, DanbooruTagResolverWorker, MasterCascadeTagWorker
+from pixkura.data.database import get_tag_stats, backup_database, clear_all_ai_tags
+from pixkura.core.utils import detect_drive_media_type
 
 
 _DETACHED_THREADS = set()
@@ -67,7 +68,7 @@ class BackupAndClearThread(QThread):
 
     def run(self):
         try:
-            bkp_path = backup_database(self.db_file, os.path.join(BASE_DIR, "backups"))
+            bkp_path = backup_database(self.db_file, BACKUPS_DIR)
             deleted = clear_all_ai_tags(self.db_file, preserve_user_tags=True, root_path=self.root_path)
             self.finished.emit(True, bkp_path, deleted)
         except Exception as e:
@@ -116,7 +117,7 @@ class TagStatsWorker(QRunnable):
         except Exception:
             pass
 
-from components import MinimizableDialog
+from pixkura.ui.widgets.common import MinimizableDialog
 
 class AiTagDialog(MinimizableDialog):
     def __init__(self, parent=None, initial_root_path=None, target_artist_name=None):

@@ -9,9 +9,10 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtCore import Qt, QTimer, QThreadPool
 from PyQt6.QtGui import QIcon
-from components import MinimizableDialog
-from config import load_app_config, update_app_config
-from i18n import tr
+from pixkura.ui.widgets.common import MinimizableDialog
+from pixkura.core.paths import ICON_ICO
+from pixkura.core.config import load_app_config, update_app_config
+from pixkura.core.i18n import tr
 
 
 _SHARED_DOWNLOAD_POOL = None
@@ -103,7 +104,7 @@ class PixivDownloadDialog(MinimizableDialog):
         self.setWindowTitle(tr("dl.title"))
         self.resize(720, 680)
 
-        icon_path = os.path.join(os.path.dirname(__file__), "icon.ico")
+        icon_path = ICON_ICO
         if os.path.exists(icon_path):
             self.setWindowIcon(QIcon(icon_path))
 
@@ -621,7 +622,7 @@ class PixivDownloadDialog(MinimizableDialog):
             self._start_batch_queue(max_limit=max_limit)
             return
 
-        from workers import PixivDownloaderWorker
+        from pixkura.workers import PixivDownloaderWorker
         raw_id = self.id_input.text().strip()
 
         target_id = None
@@ -738,7 +739,7 @@ class PixivDownloadDialog(MinimizableDialog):
         self._start_next_batch_item()
 
     def _start_next_batch_item(self):
-        from workers import PixivDownloaderWorker
+        from pixkura.workers import PixivDownloaderWorker
         if self.batch_cancelled or self.batch_index >= len(self.batch_queue):
             self._finish_batch_queue()
             return

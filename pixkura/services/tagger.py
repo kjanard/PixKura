@@ -9,7 +9,7 @@ import onnxruntime as ort
 import onnx  # type: ignore[import-untyped]
 from onnxconverter_common import float16  # type: ignore[import-untyped]
 
-from config import (
+from pixkura.core.config import (
     AI_MODELS_DIR,
     DEFAULT_TAGGER_MODEL,
     DEFAULT_TAGGER_MODEL_FP16,
@@ -21,8 +21,8 @@ from config import (
     HF_MODEL_URL,
     HF_TAGS_URL
 )
-from utils import load_media_thumbnail
-from i18n import tr
+from pixkura.core.utils import load_media_thumbnail
+from pixkura.core.i18n import tr
 
 def get_model_paths(model_key=DEFAULT_MODEL_KEY):
     """
@@ -1029,7 +1029,7 @@ class WD14Tagger:
         else:
             # Smart rating inference for models without rating classes (e.g. PixAI v0.9)
             try:
-                from query_parser import NSFW_EXPLICIT_TAGS, SENSITIVE_ECCHI_TAGS
+                from pixkura.data.query_parser import NSFW_EXPLICIT_TAGS, SENSITIVE_ECCHI_TAGS
                 gen_names = {g[0] for g in general}
                 if gen_names & set(NSFW_EXPLICIT_TAGS):
                     rating = "explicit"

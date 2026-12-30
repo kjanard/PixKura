@@ -4,9 +4,7 @@ import base64
 import logging
 import threading
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_FILE = os.path.join(BASE_DIR, "pixiv_artists.db")
-CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
+from pixkura.core.paths import BASE_DIR, DB_FILE, CONFIG_FILE, MODELS_DIR
 
 _CONFIG_LOCK = threading.RLock()
 _SENSITIVE_KEYS = {"pixiv_cookie", "danbooru_api_key", "gelbooru_api_key"}
@@ -197,7 +195,7 @@ MAX_UGOIRA_TOTAL_BYTES = 500 * 1024 * 1024   # 500 MB max uncompressed archive t
 MAX_UGOIRA_FRAMES = 2000                     # Max 2,000 frames per Ugoira archive
 
 # AI Model Configuration
-AI_MODELS_DIR = os.path.join(BASE_DIR, "models")
+AI_MODELS_DIR = MODELS_DIR
 DEFAULT_TAGGER_MODEL = os.path.join(AI_MODELS_DIR, "model.onnx")
 DEFAULT_TAGGER_MODEL_FP16 = os.path.join(AI_MODELS_DIR, "model_fp16.onnx")
 DEFAULT_TAGS_CSV = os.path.join(AI_MODELS_DIR, "selected_tags.csv")
@@ -475,7 +473,7 @@ def get_ai_model_display_name(model_key: str, lang: str = None) -> str:
         return str(model_key or "")
     if lang is None:
         try:
-            from i18n import get_language
+            from pixkura.core.i18n import get_language
             lang = get_language()
         except Exception:
             lang = AppConfig.DEFAULT_LANGUAGE

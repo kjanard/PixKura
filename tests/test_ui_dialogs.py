@@ -10,13 +10,13 @@ if WORKSPACE_DIR not in sys.path:
 
 app = QApplication.instance() or QApplication(sys.argv)
 
-from config import DB_FILE
-from database import get_dashboard_analytics
-from dashboard_dialog import DashboardDialog
-from lightbox_viewer import LightboxViewerDialog
+from pixkura.core.config import DB_FILE
+from pixkura.data.database import get_dashboard_analytics
+from pixkura.ui.dialogs.dashboard_dialog import DashboardDialog
+from pixkura.ui.lightbox.dialog import LightboxViewerDialog
 
 from unittest.mock import patch
-from utils import show_in_file_manager
+from pixkura.core.utils import show_in_file_manager
 
 class TestUIDialogs(unittest.TestCase):
     def test_dashboard_analytics_query(self):
@@ -82,7 +82,7 @@ class TestUIDialogs(unittest.TestCase):
         self.assertEqual(dlg.img_view.bg_mode, "DARK")
 
         # Test open_explorer on lightbox viewer
-        with patch("utils.subprocess.Popen") as mock_popen:
+        with patch("pixkura.core.utils.subprocess.Popen") as mock_popen:
             dlg.open_explorer()
             if paths:
                 self.assertTrue(mock_popen.called)
@@ -113,7 +113,7 @@ class TestUIDialogs(unittest.TestCase):
                     self.assertFalse(called_cmd.startswith('explorer "/select,'))
 
     def test_zoomable_image_widget(self):
-        from lightbox_viewer import ZoomableImageLabel
+        from pixkura.ui.lightbox.dialog import ZoomableImageLabel
         from PyQt6.QtGui import QPixmap, QImage
         z = ZoomableImageLabel()
         img = QImage(1200, 800, QImage.Format.Format_RGB32)
@@ -169,7 +169,7 @@ class TestUIDialogs(unittest.TestCase):
         self.assertEqual(z._hud_message, "Test Badge")
 
     def test_transparent_thumbnail_generation(self):
-        from utils import make_thumbnail_rgb
+        from pixkura.core.utils import make_thumbnail_rgb
         from PIL import Image, ImageDraw
 
         # Create transparent RGBA image with a pure black line (like line art)
@@ -288,11 +288,14 @@ class TestUIDialogs(unittest.TestCase):
             shutil.rmtree(temp_dir, ignore_errors=True)
 
     def test_minimizable_dialog_flags_and_sync(self):
-        from components import MinimizableDialog, SearchHelpDialog, DatasetExporterDialog, DuplicateFinderDialog
-        from download_dialog import PixivDownloadDialog
-        from ai_tag_dialog import AiTagDialog
-        from dashboard_dialog import DashboardDialog
-        from lightbox_viewer import LightboxViewerDialog
+        from pixkura.ui.widgets.common import MinimizableDialog
+        from pixkura.ui.dialogs.search_help import SearchHelpDialog
+        from pixkura.ui.dialogs.dataset_exporter import DatasetExporterDialog
+        from pixkura.ui.dialogs.duplicate_finder import DuplicateFinderDialog
+        from pixkura.ui.dialogs.download_dialog import PixivDownloadDialog
+        from pixkura.ui.dialogs.ai_tag_dialog import AiTagDialog
+        from pixkura.ui.dialogs.dashboard_dialog import DashboardDialog
+        from pixkura.ui.lightbox.dialog import LightboxViewerDialog
         from PyQt6.QtCore import Qt
         from PyQt6.QtWidgets import QMainWindow
 
@@ -330,7 +333,7 @@ class TestUIDialogs(unittest.TestCase):
         import tempfile
         import shutil
         from PIL import Image
-        from workers import convert_frames_to_mp4
+        from pixkura.workers import convert_frames_to_mp4
 
         temp_dir = tempfile.mkdtemp()
         try:
@@ -351,7 +354,7 @@ class TestUIDialogs(unittest.TestCase):
         import tempfile
         import numpy as np
         from PIL import Image
-        from workers import decode_image_cv2_for_wd14
+        from pixkura.workers import decode_image_cv2_for_wd14
 
         fd, tmp_png = tempfile.mkstemp(suffix=".png")
         os.close(fd)
@@ -375,10 +378,11 @@ class TestUIDialogs(unittest.TestCase):
         import shutil
         import sqlite3
         from PIL import Image, ImageDraw
-        from utils import compute_dhash, hamming_distance_hex
-        from database import DatabaseSetup
-        from workers import DatasetExportWorker
-        from components import DatasetExporterDialog, DuplicateFinderDialog
+        from pixkura.core.utils import compute_dhash, hamming_distance_hex
+        from pixkura.data.database import DatabaseSetup
+        from pixkura.workers import DatasetExportWorker
+        from pixkura.ui.dialogs.dataset_exporter import DatasetExporterDialog
+        from pixkura.ui.dialogs.duplicate_finder import DuplicateFinderDialog
 
         temp_dir = tempfile.mkdtemp()
         try:
@@ -442,8 +446,8 @@ class TestUIDialogs(unittest.TestCase):
             shutil.rmtree(temp_dir, ignore_errors=True)
 
     def test_pixiv_download_dialog_and_worker_leak_hardening(self):
-        from download_dialog import PixivDownloadDialog
-        from workers import PixivDownloaderWorker
+        from pixkura.ui.dialogs.download_dialog import PixivDownloadDialog
+        from pixkura.workers import PixivDownloaderWorker
         from unittest.mock import patch, MagicMock
 
         # 1. Dialog buffer hardening test
@@ -480,11 +484,11 @@ class TestUIDialogs(unittest.TestCase):
         self.assertIsNone(worker2.session)
 
     def test_comprehensive_dialog_and_worker_leak_hardening(self):
-        from components import MinimizableDialog
-        from ai_tag_dialog import AiTagDialog
-        from lightbox_viewer import LightboxViewerDialog
-        from danbooru_api import DanbooruClient
-        from tagger import WD14Tagger
+        from pixkura.ui.widgets.common import MinimizableDialog
+        from pixkura.ui.dialogs.ai_tag_dialog import AiTagDialog
+        from pixkura.ui.lightbox.dialog import LightboxViewerDialog
+        from pixkura.services.danbooru_client import DanbooruClient
+        from pixkura.services.tagger import WD14Tagger
         from PyQt6.QtCore import Qt
 
         # 1. MinimizableDialog WA_DeleteOnClose
@@ -523,7 +527,7 @@ class TestUIDialogs(unittest.TestCase):
         import tempfile
         import shutil
         from PIL import Image
-        from workers import ThumbnailGeneratorWorker
+        from pixkura.workers import ThumbnailGeneratorWorker
 
         temp_dir = tempfile.mkdtemp(prefix="pixkura_adaptive_cover_")
         try:
@@ -560,7 +564,7 @@ class TestUIDialogs(unittest.TestCase):
 
             # Verify fast QImage legacy detector used by live viewport auto-upgrader
             from PyQt6.QtGui import QImage
-            from main import PixivManagerApp
+            from pixkura.ui.main_window import PixivManagerApp
             q_legacy = QImage.fromData(bio.getvalue())
             q_adaptive = QImage.fromData(bio1.getvalue())
             self.assertTrue(PixivManagerApp._is_legacy_empty_quadrant_cover(q_legacy))
@@ -573,7 +577,7 @@ class TestUIDialogs(unittest.TestCase):
         import tempfile
         import shutil
         import sqlite3
-        from database import DatabaseSetup, relocate_library_paths
+        from pixkura.data.database import DatabaseSetup, relocate_library_paths
 
         temp_dir = tempfile.mkdtemp(prefix="pixkura_relocate_")
         try:
@@ -628,8 +632,8 @@ class TestUIDialogs(unittest.TestCase):
         import sqlite3
         from PIL import Image
         from PyQt6.QtCore import QSize
-        from database import DatabaseSetup
-        from main import PixivManagerApp
+        from pixkura.data.database import DatabaseSetup
+        from pixkura.ui.main_window import PixivManagerApp
 
         win = PixivManagerApp()
         temp_dir = tempfile.mkdtemp(prefix="pixkura_ui_v34_")
@@ -713,8 +717,8 @@ class TestUIDialogs(unittest.TestCase):
 
             # 6. Verify O(1) VirtualGridView continuous zoom performance & scroll anchor on 50,000 items
             import time as _time
-            from components import VirtualGridView
-            from models import ThumbnailListModel
+            from pixkura.ui.widgets.virtual_grid import VirtualGridView
+            from pixkura.ui.models.thumbnail_model import ThumbnailListModel
             from PyQt6.QtCore import QPoint
 
             gv = VirtualGridView(thumb_size=180)
@@ -735,7 +739,7 @@ class TestUIDialogs(unittest.TestCase):
 
     def test_v34_download_dialog_modern_tabs_and_batch_queue_parser(self):
         """Verify modernized PixivDownloadDialog 2-tab layout and multi-URL Batch Queue parser."""
-        from download_dialog import PixivDownloadDialog, parse_batch_download_targets
+        from pixkura.ui.dialogs.download_dialog import PixivDownloadDialog, parse_batch_download_targets
         from PyQt6.QtWidgets import QLineEdit
 
         raw = """
@@ -781,8 +785,8 @@ class TestUIDialogs(unittest.TestCase):
         import sqlite3
         from PIL import Image
         from PyQt6.QtWidgets import QPushButton
-        from database import DatabaseSetup, get_file_tags
-        from lightbox_viewer import LightboxViewerDialog, ZoomableImageLabel, extract_pixiv_illust_id
+        from pixkura.data.database import DatabaseSetup, get_file_tags
+        from pixkura.ui.lightbox.dialog import LightboxViewerDialog, ZoomableImageLabel, extract_pixiv_illust_id
 
         # 1. Pixiv Illust ID extractor
         self.assertEqual(extract_pixiv_illust_id("118496907_p0 - illustration.png"), "118496907")
@@ -875,8 +879,8 @@ class TestUIDialogs(unittest.TestCase):
         import tempfile
         import shutil
         import sqlite3
-        from database import DatabaseSetup, get_dashboard_analytics
-        from dashboard_dialog import DashboardDialog
+        from pixkura.data.database import DatabaseSetup, get_dashboard_analytics
+        from pixkura.ui.dialogs.dashboard_dialog import DashboardDialog
 
         temp_dir = tempfile.mkdtemp(prefix="pixkura_dash_v34_")
         try:
@@ -951,8 +955,8 @@ class TestUIDialogs(unittest.TestCase):
         import tempfile
         import shutil
         from unittest.mock import MagicMock, patch
-        from workers import PixivDownloaderWorker
-        from download_dialog import PixivDownloadDialog
+        from pixkura.workers import PixivDownloaderWorker
+        from pixkura.ui.dialogs.download_dialog import PixivDownloadDialog
 
         # 1. HTTP & JSON API safety circuit breaker
         for code in (429, 403, 401):
@@ -1110,10 +1114,10 @@ class TestUIDialogs(unittest.TestCase):
         from PyQt6.QtGui import QImage, QPainter
         from PyQt6.QtCore import QRect
         from PyQt6.QtWidgets import QStyleOptionViewItem
-        from database import DatabaseSetup
-        from components import ThumbnailItemDelegate
-        from models import ThumbnailListModel
-        from workers import ThumbnailGeneratorWorker, close_all_thread_local_conns
+        from pixkura.data.database import DatabaseSetup
+        from pixkura.ui.widgets.virtual_grid import ThumbnailItemDelegate
+        from pixkura.ui.models.thumbnail_model import ThumbnailListModel
+        from pixkura.workers import ThumbnailGeneratorWorker, close_all_thread_local_conns
 
         temp_dir = tempfile.mkdtemp(prefix="pixkura_cover_fix_")
         try:
@@ -1162,8 +1166,8 @@ class TestUIDialogs(unittest.TestCase):
 
     def test_v34_splash_launcher_and_run_bat_wiring(self):
         """Verify PixKuraSplash renders logo, uses AppConfig single-source-of-truth version, and run.bat launches splash_launcher.py."""
-        from config import AppConfig
-        from splash_launcher import PixKuraSplash
+        from pixkura.core.config import AppConfig
+        from pixkura.ui.splash import PixKuraSplash
         splash = PixKuraSplash()
         try:
             self.assertIsNotNone(splash.lbl_logo.pixmap())
@@ -1187,8 +1191,8 @@ class TestUIDialogs(unittest.TestCase):
         from PyQt6.QtCore import Qt, QRect, QPoint, QPointF
         from PyQt6.QtGui import QImage, QPainter, QMouseEvent, QKeyEvent
         from PyQt6.QtWidgets import QStyleOptionViewItem
-        from components import VirtualGridView, ThumbnailItemDelegate
-        from models import ThumbnailListModel
+        from pixkura.ui.widgets.virtual_grid import VirtualGridView, ThumbnailItemDelegate
+        from pixkura.ui.models.thumbnail_model import ThumbnailListModel
 
         view = VirtualGridView(thumb_size=140)
         view.resize(700, 400)
@@ -1287,8 +1291,8 @@ class TestUIDialogs(unittest.TestCase):
         import shutil
         import sqlite3
         from PIL import Image
-        from database import DatabaseSetup
-        from workers import DatasetExportWorker
+        from pixkura.data.database import DatabaseSetup
+        from pixkura.workers import DatasetExportWorker
 
         temp_dir = tempfile.mkdtemp()
         try:
@@ -1385,8 +1389,8 @@ class TestUIDialogs(unittest.TestCase):
         import tempfile
         import shutil
         import sqlite3
-        from database import DatabaseSetup
-        from components import _DatasetCountWorker, DatasetExporterDialog
+        from pixkura.data.database import DatabaseSetup
+        from pixkura.ui.dialogs.dataset_exporter import _DatasetCountWorker, DatasetExporterDialog
 
         temp_dir = tempfile.mkdtemp()
         try:
@@ -1477,8 +1481,8 @@ class TestUIDialogs(unittest.TestCase):
         import tempfile
         import shutil
         from unittest.mock import patch
-        from database import DatabaseSetup, set_files_favorite, is_file_favorite
-        from main import PixivManagerApp
+        from pixkura.data.database import DatabaseSetup, set_files_favorite, is_file_favorite
+        from pixkura.ui.main_window import PixivManagerApp
 
         temp_dir = tempfile.mkdtemp()
         try:
@@ -1544,10 +1548,10 @@ class TestUIDialogs(unittest.TestCase):
         import sqlite3
         from unittest.mock import patch, MagicMock
         from PIL import Image
-        from database import DatabaseSetup
-        from workers import PixivDownloaderWorker, FolderCacheScanner, StreamScanner
-        from download_dialog import PixivDownloadDialog
-        from main import PixivManagerApp
+        from pixkura.data.database import DatabaseSetup
+        from pixkura.workers import PixivDownloaderWorker, FolderCacheScanner, StreamScanner
+        from pixkura.ui.dialogs.download_dialog import PixivDownloadDialog
+        from pixkura.ui.main_window import PixivManagerApp
 
         temp_dir = tempfile.mkdtemp()
         try:
@@ -1598,7 +1602,7 @@ class TestUIDialogs(unittest.TestCase):
             dlg.parent_app = fake_parent
             try:
                 dlg._on_file_saved(img_path, "777888", "SkyArtist")
-                with patch("download_dialog.QMessageBox.information"):
+                with patch("pixkura.ui.dialogs.download_dialog.QMessageBox.information"):
                     dlg.download_finished(False, "Download cancelled by user.")
                 fake_parent.sync_after_download.assert_called_once()
                 call_kwargs = fake_parent.sync_after_download.call_args.kwargs
@@ -1652,13 +1656,13 @@ class TestUIDialogs(unittest.TestCase):
         import shutil
         import sqlite3
         from unittest.mock import patch
-        from database import DatabaseSetup, relocate_library_paths, clear_all_ai_tags
-        from query_parser import parse_search_query, resolve_matching_paths
-        from workers import FolderCacheScanner
-        from config import update_app_config, load_app_config
-        from main import PixivManagerApp
-        from components import MinimizableDialog
-        from download_dialog import PixivDownloadDialog
+        from pixkura.data.database import DatabaseSetup, relocate_library_paths, clear_all_ai_tags
+        from pixkura.data.query_parser import parse_search_query, resolve_matching_paths
+        from pixkura.workers import FolderCacheScanner
+        from pixkura.core.config import update_app_config, load_app_config
+        from pixkura.ui.main_window import PixivManagerApp
+        from pixkura.ui.widgets.common import MinimizableDialog
+        from pixkura.ui.dialogs.download_dialog import PixivDownloadDialog
 
         temp_dir = tempfile.mkdtemp(prefix="pixkura_audit_")
         try:
@@ -1784,7 +1788,7 @@ class TestUIDialogs(unittest.TestCase):
             try:
                 win.config = {"last_folder": "D:/Old", "thumb_size": 160, "pixiv_cookie": ""}
                 update_app_config({"pixiv_cookie": "NEW_SECRET_COOKIE", "gelbooru_api_key": "NEW_GEL_KEY"}, config_path=cfg_path)
-                with patch("main.update_app_config", side_effect=lambda upd: update_app_config(upd, config_path=cfg_path)):
+                with patch("pixkura.ui.main_window.update_app_config", side_effect=lambda upd: update_app_config(upd, config_path=cfg_path)):
                     win.config["thumb_size"] = 200
                     win.save_config()
                 reloaded = load_app_config(config_path=cfg_path)
@@ -1825,14 +1829,15 @@ class TestUIDialogs(unittest.TestCase):
         from PIL import Image
         from PyQt6.QtCore import QTimer
         from PyQt6.QtWidgets import QDialog, QMessageBox
-        from database import DatabaseSetup
-        from components import (
-            SearchHelpDialog, RelocateLibraryDialog, DatasetExporterDialog, DuplicateFinderDialog
-        )
-        from download_dialog import PixivDownloadDialog
-        from ai_tag_dialog import AiTagDialog
-        from dashboard_dialog import DashboardDialog
-        from lightbox_viewer import LightboxViewerDialog
+        from pixkura.data.database import DatabaseSetup
+        from pixkura.ui.dialogs.search_help import SearchHelpDialog
+        from pixkura.ui.dialogs.relocate_library import RelocateLibraryDialog
+        from pixkura.ui.dialogs.dataset_exporter import DatasetExporterDialog
+        from pixkura.ui.dialogs.duplicate_finder import DuplicateFinderDialog
+        from pixkura.ui.dialogs.download_dialog import PixivDownloadDialog
+        from pixkura.ui.dialogs.ai_tag_dialog import AiTagDialog
+        from pixkura.ui.dialogs.dashboard_dialog import DashboardDialog
+        from pixkura.ui.lightbox.dialog import LightboxViewerDialog
 
         temp_dir = tempfile.mkdtemp(prefix="pixkura_exec_close_")
         try:
@@ -1880,12 +1885,12 @@ class TestUIDialogs(unittest.TestCase):
                     post_exec_check(dlg)
 
             with (
-                patch("ai_tag_dialog.DB_FILE", db_path),
-                patch("ai_tag_dialog.load_app_config", return_value={}),
-                patch("ai_tag_dialog.update_app_config", return_value={}),
-                patch("download_dialog.load_app_config", return_value={}),
-                patch("download_dialog.update_app_config", return_value={}),
-                patch("dashboard_dialog.get_dashboard_analytics", return_value=empty_analytics),
+                patch("pixkura.ui.dialogs.ai_tag_dialog.DB_FILE", db_path),
+                patch("pixkura.ui.dialogs.ai_tag_dialog.load_app_config", return_value={}),
+                patch("pixkura.ui.dialogs.ai_tag_dialog.update_app_config", return_value={}),
+                patch("pixkura.ui.dialogs.download_dialog.load_app_config", return_value={}),
+                patch("pixkura.ui.dialogs.download_dialog.update_app_config", return_value={}),
+                patch("pixkura.ui.dialogs.dashboard_dialog.get_dashboard_analytics", return_value=empty_analytics),
             ):
                 factories = [
                     ("SearchHelpDialog", lambda: SearchHelpDialog(), None),
@@ -1987,8 +1992,8 @@ class TestUIDialogs(unittest.TestCase):
         import shutil
         import sqlite3
         from PIL import Image
-        from database import DatabaseSetup
-        from workers import StreamScanner
+        from pixkura.data.database import DatabaseSetup
+        from pixkura.workers import StreamScanner
 
         temp_dir = tempfile.mkdtemp(prefix="pixkura_hybrid_scan_")
         try:
@@ -2042,8 +2047,8 @@ class TestUIDialogs(unittest.TestCase):
         import shutil
         import sqlite3
         from PIL import Image
-        from database import DatabaseSetup
-        from workers import DatasetExportWorker
+        from pixkura.data.database import DatabaseSetup
+        from pixkura.workers import DatasetExportWorker
 
         temp_dir = tempfile.mkdtemp(prefix="pixkura_export_mix_")
         try:
@@ -2112,19 +2117,20 @@ class TestUIDialogs(unittest.TestCase):
         from unittest.mock import MagicMock, patch
         from PyQt6.QtCore import Qt
         from PyQt6.QtTest import QTest
-        from models import ThumbnailListModel
-        from download_dialog import parse_batch_download_targets
-        from database import (
+        from pixkura.ui.models.thumbnail_model import ThumbnailListModel
+        from pixkura.ui.dialogs.download_dialog import parse_batch_download_targets
+        from pixkura.data.database import (
             DatabaseSetup, build_path_prefix_ranges, relocate_library_paths,
             get_all_characters, invalidate_tag_stats_cache, add_custom_file_tag
         )
-        from query_parser import parse_search_query, resolve_matching_paths
-        from danbooru_api import GelbooruClient, DanbooruClient
-        from tagger import WD14Tagger
-        from utils import make_thumbnail_rgb, detect_drive_media_type, get_all_drive_media_types
-        import utils as _utils_mod
-        from lightbox_viewer import LightboxViewerDialog
-        from dashboard_dialog import DashboardDialog, _quote_query_token
+        from pixkura.data.query_parser import parse_search_query, resolve_matching_paths
+        from pixkura.services.gelbooru_client import GelbooruClient
+        from pixkura.services.danbooru_client import DanbooruClient
+        from pixkura.services.tagger import WD14Tagger
+        from pixkura.core.utils import make_thumbnail_rgb, detect_drive_media_type, get_all_drive_media_types
+        from pixkura.core import utils as _utils_mod
+        from pixkura.ui.lightbox.dialog import LightboxViewerDialog
+        from pixkura.ui.dialogs.dashboard_dialog import DashboardDialog, _quote_query_token
 
         temp_dir = tempfile.mkdtemp(prefix="pixkura_r2_audit_")
         try:
@@ -2278,7 +2284,7 @@ class TestUIDialogs(unittest.TestCase):
                 _utils_mod._DRIVE_MEDIA_CACHE.clear()
                 _utils_mod._DRIVE_CACHE_TIME = 0.0
                 _utils_mod._DRIVE_ALL_SCANNED_TIME = 0.0
-            with patch("utils.get_drive_media_type_win32", return_value="SSD"):
+            with patch("pixkura.core.utils.get_drive_media_type_win32", return_value="SSD"):
                 detect_drive_media_type("C:\\dummy")
                 all_drives = get_all_drive_media_types(force_refresh=False)
                 self.assertGreaterEqual(len(all_drives), 1)
@@ -2290,7 +2296,7 @@ class TestUIDialogs(unittest.TestCase):
             img_lb = os.path.join(temp_dir, "lb.png")
             Image.new("RGB", (80, 80), (100, 120, 180)).save(img_lb)
             add_custom_file_tag(db_lb, img_lb, "my_tag")
-            with patch("lightbox_viewer.DB_FILE", db_lb), patch("database.DB_FILE", db_lb):
+            with patch("pixkura.ui.lightbox.dialog.DB_FILE", db_lb), patch("pixkura.data.database.DB_FILE", db_lb):
                 lb = LightboxViewerDialog([img_lb], current_index=0)
                 try:
                     lb.db_file = db_lb
@@ -2314,7 +2320,7 @@ class TestUIDialogs(unittest.TestCase):
                 "ext_breakdown": [], "media_breakdown": {"images": (0, 0), "gifs": (0, 0), "videos": (0, 0), "ugoira": (0, 0)},
                 "top_characters": [], "top_series": [], "top_artists": [], "top_tags": [], "custom_tags": [],
             }
-            with patch("dashboard_dialog.get_dashboard_analytics", return_value=empty_data):
+            with patch("pixkura.ui.dialogs.dashboard_dialog.get_dashboard_analytics", return_value=empty_data):
                 dd = DashboardDialog(db_file=db_lb)
                 try:
                     dd.on_data_loaded(empty_data)
@@ -2341,14 +2347,14 @@ class TestUIDialogs(unittest.TestCase):
         from PyQt6.QtGui import QMouseEvent
         from PyQt6.QtWidgets import QLineEdit
         from PyQt6.QtTest import QTest
-        from database import DatabaseSetup, add_custom_file_tag
-        from workers import FolderCacheScanner, StreamScanner, DuplicateScannerWorker
-        from components import (
-            DatasetExporterDialog, _DatasetCountWorker, QuickInspectorPanel, VirtualGridView
-        )
-        from download_dialog import PixivDownloadDialog
-        from models import ThumbnailListModel
-        from main import PixivManagerApp
+        from pixkura.data.database import DatabaseSetup, add_custom_file_tag
+        from pixkura.workers import FolderCacheScanner, StreamScanner, DuplicateScannerWorker
+        from pixkura.ui.dialogs.dataset_exporter import DatasetExporterDialog, _DatasetCountWorker
+        from pixkura.ui.widgets.quick_inspector import QuickInspectorPanel
+        from pixkura.ui.widgets.virtual_grid import VirtualGridView
+        from pixkura.ui.dialogs.download_dialog import PixivDownloadDialog
+        from pixkura.ui.models.thumbnail_model import ThumbnailListModel
+        from pixkura.ui.main_window import PixivManagerApp
 
         temp_dir = tempfile.mkdtemp(prefix="pixkura_r3_audit_")
         try:
@@ -2446,7 +2452,7 @@ class TestUIDialogs(unittest.TestCase):
                 exp_dlg.combo_rating.setCurrentIndex(idx_sfw)
                 self.assertEqual(exp_dlg._resolved_paths, [])
                 self.assertFalse(exp_dlg._candidates_loaded)
-                with patch("components.QFileDialog.getExistingDirectory") as mock_fd:
+                with patch("pixkura.ui.dialogs.dataset_exporter.QFileDialog.getExistingDirectory") as mock_fd:
                     exp_dlg.input_filter_query.setFocus()
                     QTest.keyClick(exp_dlg.input_filter_query, Qt.Key.Key_Return)
                     self.assertFalse(mock_fd.called)
@@ -2454,7 +2460,7 @@ class TestUIDialogs(unittest.TestCase):
                 exp_dlg.close()
 
             # 5. PixivDownloadDialog: Enter in cookie_input does NOT toggle btn_toggle_cookie
-            with patch("download_dialog.load_app_config", return_value={}):
+            with patch("pixkura.ui.dialogs.download_dialog.load_app_config", return_value={}):
                 dl_dlg = PixivDownloadDialog(default_dir=temp_dir)
                 try:
                     self.assertEqual(dl_dlg.cookie_input.echoMode(), QLineEdit.EchoMode.Password)
@@ -2535,13 +2541,13 @@ class TestUIDialogs(unittest.TestCase):
         from unittest.mock import patch
         from PIL import Image
         from PyQt6.QtCore import Qt
-        from utils import get_file_ctime, format_timestamp
-        from database import DatabaseSetup
-        from config import update_app_config, load_app_config
-        from workers import FolderCacheScanner, StreamScanner
-        from models import ThumbnailListModel
-        from components import QuickInspectorPanel
-        from main import PixivManagerApp
+        from pixkura.core.utils import get_file_ctime, format_timestamp
+        from pixkura.data.database import DatabaseSetup
+        from pixkura.core.config import update_app_config, load_app_config
+        from pixkura.workers import FolderCacheScanner, StreamScanner
+        from pixkura.ui.models.thumbnail_model import ThumbnailListModel
+        from pixkura.ui.widgets.quick_inspector import QuickInspectorPanel
+        from pixkura.ui.main_window import PixivManagerApp
 
         # 1. get_file_ctime prefers st_birthtime and falls back to st_ctime
         self.assertEqual(get_file_ctime(SimpleNamespace(st_birthtime=123.5, st_ctime=999.0)), 123.5)
@@ -2632,11 +2638,11 @@ class TestUIDialogs(unittest.TestCase):
             # 6. PixivManagerApp restores & persists sort_mode delta and passes date_field='ctime'
             cfg_path = os.path.join(temp_dir, "cfg.json")
             update_app_config({"last_folder": "", "thumb_size": 180, "sort_mode": 6}, config_path=cfg_path)
-            with patch("main.load_app_config", side_effect=lambda: load_app_config(config_path=cfg_path)):
+            with patch("pixkura.ui.main_window.load_app_config", side_effect=lambda: load_app_config(config_path=cfg_path)):
                 win = PixivManagerApp()
             try:
                 self.assertEqual(win.sort_combo.currentIndex(), 6)
-                with patch("main.update_app_config", side_effect=lambda upd: update_app_config(upd, config_path=cfg_path)):
+                with patch("pixkura.ui.main_window.update_app_config", side_effect=lambda upd: update_app_config(upd, config_path=cfg_path)):
                     win.config["sort_mode"] = 7
                     win.save_config()
                 self.assertEqual(load_app_config(config_path=cfg_path).get("sort_mode"), 7)
@@ -2673,9 +2679,9 @@ class TestUIDialogs(unittest.TestCase):
         import shutil
         import sqlite3
         from unittest.mock import MagicMock, patch
-        from database import DatabaseSetup
-        from workers import DanbooruTagResolverWorker
-        from ai_tag_dialog import AiTagDialog
+        from pixkura.data.database import DatabaseSetup
+        from pixkura.workers import DanbooruTagResolverWorker
+        from pixkura.ui.dialogs.ai_tag_dialog import AiTagDialog
 
         temp_dir = tempfile.mkdtemp(prefix="pixkura_aitag_ui_")
         try:
@@ -2696,7 +2702,7 @@ class TestUIDialogs(unittest.TestCase):
             conn.close()
 
             # 1. Verify AiTagDialog widgets & split Stage vs Tag lines
-            with patch("ai_tag_dialog.DB_FILE", db_path), patch("ai_tag_dialog.load_app_config", return_value={}):
+            with patch("pixkura.ui.dialogs.ai_tag_dialog.DB_FILE", db_path), patch("pixkura.ui.dialogs.ai_tag_dialog.load_app_config", return_value={}):
                 dlg = AiTagDialog(initial_root_path=temp_dir)
                 try:
                     self.assertIsNotNone(dlg.progress_bar)
@@ -2752,7 +2758,7 @@ class TestUIDialogs(unittest.TestCase):
             events = []
             w = DanbooruTagResolverWorker(root_path=temp_dir, db_file=db_path, client=fake_client, overall_range=(25, 100))
             w.signals.stage_progress.connect(lambda *args: events.append(args))
-            with patch("workers.load_local_danbooru_vocab", return_value={"characters": set(), "series": set(), "general": set(), "ips": {}}):
+            with patch("pixkura.workers.danbooru_resolver.load_local_danbooru_vocab", return_value={"characters": set(), "series": set(), "general": set(), "ips": {}}):
                 resolved_cnt, _, _ = w.resolve()
 
             self.assertGreaterEqual(len(events), 3)
@@ -2777,8 +2783,8 @@ class TestUIDialogs(unittest.TestCase):
         import sqlite3
         import json
         from unittest.mock import MagicMock, patch
-        from database import DatabaseSetup
-        from workers import PixivDownloaderWorker, DanbooruTagResolverWorker, MasterCascadeTagWorker
+        from pixkura.data.database import DatabaseSetup
+        from pixkura.workers import PixivDownloaderWorker, DanbooruTagResolverWorker, MasterCascadeTagWorker
 
         temp_dir = tempfile.mkdtemp(prefix="pixkura_152001399_")
         try:
@@ -2866,10 +2872,10 @@ class TestUIDialogs(unittest.TestCase):
         import zipfile
         from unittest.mock import MagicMock, patch
         from PIL import Image
-        from database import DatabaseSetup
-        from workers import DanbooruTagResolverWorker, CorruptScannerWorker
-        from components import CorruptFileDialog
-        from main import PixivManagerApp
+        from pixkura.data.database import DatabaseSetup
+        from pixkura.workers import DanbooruTagResolverWorker, CorruptScannerWorker
+        from pixkura.ui.dialogs.corrupt_file import CorruptFileDialog
+        from pixkura.ui.main_window import PixivManagerApp
 
         temp_dir = tempfile.mkdtemp(prefix="pixkura_scoped_corrupt_")
         try:
@@ -3006,16 +3012,17 @@ class TestUIDialogs(unittest.TestCase):
         import re
         import string
         from unittest.mock import patch
-        from i18n import TRANSLATIONS, DEFAULT_LANGUAGE, get_language, set_language, tr
-        from main import PixivManagerApp
-        from components import (
-            SearchHelpDialog, DatasetExporterDialog, DuplicateFinderDialog,
-            CorruptFileDialog, RelocateLibraryDialog,
-        )
-        from ai_tag_dialog import AiTagDialog
-        from download_dialog import PixivDownloadDialog
-        from dashboard_dialog import DashboardDialog
-        from lightbox_viewer import LightboxViewerDialog
+        from pixkura.core.i18n import TRANSLATIONS, DEFAULT_LANGUAGE, get_language, set_language, tr
+        from pixkura.ui.main_window import PixivManagerApp
+        from pixkura.ui.dialogs.search_help import SearchHelpDialog
+        from pixkura.ui.dialogs.dataset_exporter import DatasetExporterDialog
+        from pixkura.ui.dialogs.duplicate_finder import DuplicateFinderDialog
+        from pixkura.ui.dialogs.corrupt_file import CorruptFileDialog
+        from pixkura.ui.dialogs.relocate_library import RelocateLibraryDialog
+        from pixkura.ui.dialogs.ai_tag_dialog import AiTagDialog
+        from pixkura.ui.dialogs.download_dialog import PixivDownloadDialog
+        from pixkura.ui.dialogs.dashboard_dialog import DashboardDialog
+        from pixkura.ui.lightbox.dialog import LightboxViewerDialog
 
         def _ph(s):
             return {fn for _, fn, _, _ in string.Formatter().parse(s) if fn is not None}
@@ -3039,7 +3046,7 @@ class TestUIDialogs(unittest.TestCase):
         try:
             saved_updates = []
             with patch.object(PixivManagerApp, "load_config", lambda self: None), \
-                 patch("main.update_app_config", side_effect=lambda d: (saved_updates.append(dict(d)), dict(d))[1]):
+                 patch("pixkura.ui.main_window.update_app_config", side_effect=lambda d: (saved_updates.append(dict(d)), dict(d))[1]):
                 win = PixivManagerApp()
                 try:
                     self.assertEqual(win.btn_lang.text(), "🌐 EN")
@@ -3075,7 +3082,7 @@ class TestUIDialogs(unittest.TestCase):
             # 3. Sanity-check dialogs instantiate cleanly in both EN and TH (against empty temp DB)
             import tempfile
             import shutil
-            from database import DatabaseSetup
+            from pixkura.data.database import DatabaseSetup
             tmp_i18n_dir = tempfile.mkdtemp()
             tmp_i18n_db = os.path.join(tmp_i18n_dir, "i18n_test.db")
             try:
@@ -3112,14 +3119,11 @@ class TestUIDialogs(unittest.TestCase):
     def test_v37_strict_cjk_s_pixiv_tag_clean_and_no_ai_mode(self):
         """Verify Pixiv tag cleaning (#, users入り, Name(Series), CJK '_'), strict cjk_s series matching, and No-AI scan mode."""
         from unittest.mock import MagicMock, patch
-        from danbooru_api import (
-            DanbooruClient,
-            clean_pixiv_tag_text,
-            extract_character_candidates_from_title,
-        )
-        from workers import classify_pixiv_tag_offline, MasterCascadeTagWorker
-        from ai_tag_dialog import AiTagDialog
-        from i18n import set_language, tr
+        from pixkura.services.danbooru_client import DanbooruClient
+        from pixkura.services.pixiv_meta import clean_pixiv_tag_text, extract_character_candidates_from_title
+        from pixkura.workers import classify_pixiv_tag_offline, MasterCascadeTagWorker
+        from pixkura.ui.dialogs.ai_tag_dialog import AiTagDialog
+        from pixkura.core.i18n import set_language, tr
 
         # 1. clean_pixiv_tag_text
         self.assertEqual(clean_pixiv_tag_text("#erza_scarlet"), ("erza_scarlet", None))
@@ -3190,7 +3194,7 @@ class TestUIDialogs(unittest.TestCase):
 
         # 5. AiTagDialog No-AI Metadata Only mode
         set_language("en", notify=False)
-        with patch("ai_tag_dialog.WD14Tagger.is_model_installed", return_value=False):
+        with patch("pixkura.ui.dialogs.ai_tag_dialog.WD14Tagger.is_model_installed", return_value=False):
             dlg = AiTagDialog()
             try:
                 no_ai_idx = dlg.combo_scan_mode.findData("cascade_no_ai")
@@ -3221,7 +3225,7 @@ class TestUIDialogs(unittest.TestCase):
         import tempfile
         with tempfile.TemporaryDirectory() as tmpdir:
             import sqlite3
-            from database import DatabaseSetup
+            from pixkura.data.database import DatabaseSetup
             dbp = os.path.join(tmpdir, "no_ai_unknown.db")
             DatabaseSetup(dbp)
             f_known = os.path.join(tmpdir, "1001_p0.jpg")

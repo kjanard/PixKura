@@ -13,7 +13,7 @@ PngImagePlugin.MAX_TEXT_CHUNK = 104857600  # 100MB to allow large metadata chunk
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 from PyQt6.QtGui import QPainter, QColor, QPen, QBrush, QPixmap, QRegion, QPainterPath, QImage, QFont
 from PyQt6.QtCore import Qt, QRect, QTimer
-from config import EXT_IMG, EXT_GIF, EXT_VID, EXT_ZIP, MAX_UGOIRA_FRAME_BYTES
+from pixkura.core.config import EXT_IMG, EXT_GIF, EXT_VID, EXT_ZIP, MAX_UGOIRA_FRAME_BYTES
 
 
 def safe_single_shot(ms: int, widget_or_fn, callback=None):

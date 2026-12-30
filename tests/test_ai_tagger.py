@@ -16,15 +16,15 @@ ICON_JPG = os.path.join(WORKSPACE_DIR, "icon.jpg")
 from PyQt6.QtWidgets import QApplication
 from PyQt6.QtCore import Qt
 
-from config import (
+from pixkura.core.config import (
     DB_FILE, DEFAULT_TAGGER_MODEL, DEFAULT_TAGS_CSV,
     DEFAULT_CHARACTER_THRESHOLD, DEFAULT_GENERAL_THRESHOLD
 )
-from database import DatabaseSetup, get_file_tags, get_all_characters, get_all_series, get_tag_stats, get_all_search_suggestions
-from tagger import WD14Tagger
-from workers import AiTaggingWorker, StreamScanner
-from ai_tag_dialog import AiTagDialog
-from main import PixivManagerApp
+from pixkura.data.database import DatabaseSetup, get_file_tags, get_all_characters, get_all_series, get_tag_stats, get_all_search_suggestions
+from pixkura.services.tagger import WD14Tagger
+from pixkura.workers import AiTaggingWorker, StreamScanner
+from pixkura.ui.dialogs.ai_tag_dialog import AiTagDialog
+from pixkura.ui.main_window import PixivManagerApp
 
 # Create single QApplication instance for GUI tests
 _app = QApplication.instance()
@@ -119,8 +119,8 @@ class TestWD14Tagger(unittest.TestCase):
         self.assertGreater(len(res["all_tags"]), 0)
 
     def test_09_multi_model_registry(self):
-        from tagger import get_model_paths
-        from config import AVAILABLE_AI_MODELS
+        from pixkura.services.tagger import get_model_paths
+        from pixkura.core.config import AVAILABLE_AI_MODELS
         self.assertIn("wd-v1-4-convnext-v2", AVAILABLE_AI_MODELS)
         self.assertIn("wd-v3-convnext", AVAILABLE_AI_MODELS)
         self.assertIn("wd-v3-vit", AVAILABLE_AI_MODELS)
@@ -153,7 +153,7 @@ class TestWD14Tagger(unittest.TestCase):
 
     def test_11_pixai_v09_csv_ips_mapping_and_preprocess(self):
         import json
-        from workers import decode_image_cv2_for_wd14
+        from pixkura.workers import decode_image_cv2_for_wd14
 
         fd, csv_path = tempfile.mkstemp(suffix=".csv")
         os.close(fd)
@@ -216,7 +216,7 @@ class TestWD14Tagger(unittest.TestCase):
 
     def test_12_camie_v2_json_metadata_and_preprocess(self):
         import json
-        from workers import decode_image_cv2_for_wd14
+        from pixkura.workers import decode_image_cv2_for_wd14
 
         fd, json_path = tempfile.mkstemp(suffix=".json")
         os.close(fd)
@@ -292,7 +292,7 @@ class TestWD14Tagger(unittest.TestCase):
                     except OSError: pass
 
     def test_10_ensemble_registry_and_check(self):
-        from tagger import get_model_paths, WD14Tagger
+        from pixkura.services.tagger import get_model_paths, WD14Tagger
         paths = get_model_paths("wd-v3-ensemble")
         self.assertTrue(paths["meta"]["is_ensemble"])
         self.assertEqual(len(paths["meta"]["ensemble_keys"]), 3)
@@ -362,7 +362,7 @@ class TestWD14Tagger(unittest.TestCase):
         self.assertEqual([s[1] for s in specs], [448, 448, 512])
 
     def test_13_all_best_heterogeneous_fusion_and_multi_decode(self):
-        from workers import decode_image_cv2_multi
+        from pixkura.workers import decode_image_cv2_multi
 
         # 1. Test single-decode OpenCV multi-tensor generation for All Best 3-in-1
         fd_img, img_path = tempfile.mkstemp(suffix=".png")
@@ -585,13 +585,13 @@ class TestThreadLocalConnLeak(unittest.TestCase):
     (threading.local is wiped on Qt pool threads), leaking handles and commit memory without bound."""
 
     def setUp(self):
-        import workers
+        from pixkura.data import connection_pool as workers
         workers.close_all_thread_local_conns()
         self.temp_db_fd, self.temp_db_path = tempfile.mkstemp(suffix=".db")
         DatabaseSetup(self.temp_db_path)
 
     def tearDown(self):
-        import workers
+        from pixkura.data import connection_pool as workers
         workers.close_all_thread_local_conns()
         os.close(self.temp_db_fd)
         for suffix in ("", "-wal", "-shm"):
@@ -600,7 +600,7 @@ class TestThreadLocalConnLeak(unittest.TestCase):
 
     def test_qthreadpool_reuses_connections(self):
         import threading
-        import workers
+        from pixkura.data import connection_pool as workers
         from PyQt6.QtCore import QRunnable, QThreadPool
 
         db_path = self.temp_db_path
@@ -626,7 +626,7 @@ class TestThreadLocalConnLeak(unittest.TestCase):
         self.assertLessEqual(len(conns_for_db), 3)
 
     def test_same_thread_gets_same_connection_and_close_all_resets(self):
-        import workers
+        from pixkura.data import connection_pool as workers
         c1 = workers.get_thread_local_conn(self.temp_db_path)
         c2 = workers.get_thread_local_conn(self.temp_db_path)
         self.assertIs(c1, c2)
@@ -887,11 +887,7 @@ class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
                 os.remove(json_path)
 
     def test_02_filename_parsers_and_disambiguation(self):
-        from danbooru_api import (
-            parse_pixiv_filename_info,
-            extract_character_candidates_from_title,
-            collapse_same_character_tags,
-        )
+        from pixkura.services.pixiv_meta import parse_pixiv_filename_info, extract_character_candidates_from_title, collapse_same_character_tags
 
         p1 = parse_pixiv_filename_info("119405238_p12 - Hinata Sakaguchi 坂口日向.png")
         self.assertEqual(p1, {
@@ -941,7 +937,7 @@ class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
 
     def test_03_danbooru_tag_resolver_worker_and_cache(self):
         import shutil
-        from workers import DanbooruTagResolverWorker
+        from pixkura.workers import DanbooruTagResolverWorker
 
         temp_dir = tempfile.mkdtemp()
         temp_db = os.path.join(temp_dir, "resolver_test.db")
@@ -1040,15 +1036,15 @@ class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
             self.assertEqual(mock_client2.calls, {"posts": 0, "slugs": 0, "cjk": 0, "series": 0})
             self.assertEqual([c[0] for c in get_file_tags(temp_db, f_hinata_p1)["characters"]], ["sakaguchi_hinata"])
         finally:
-            import workers
+            from pixkura.data import connection_pool as workers
             workers.close_all_thread_local_conns()
             shutil.rmtree(temp_dir, ignore_errors=True)
 
     def test_04_backup_clear_and_master_cascade_3tier(self):
         import shutil
-        from database import backup_database, clear_all_ai_tags
-        from danbooru_api import normalize_pixiv_tag_to_general
-        from workers import MasterCascadeTagWorker
+        from pixkura.data.database import backup_database, clear_all_ai_tags
+        from pixkura.services.pixiv_meta import normalize_pixiv_tag_to_general
+        from pixkura.workers import MasterCascadeTagWorker
 
         # 1. Verify normalize_pixiv_tag_to_general
         self.assertEqual(normalize_pixiv_tag_to_general("タンクトップ", "tank top"), "tank_top")
@@ -1220,13 +1216,13 @@ class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
             self.assertEqual(mock_dan2.calls, {"posts": 0, "cjk_char": 0, "cjk_series": 0, "slugs": 0})
             self.assertEqual(pixiv_calls, [])
         finally:
-            import workers
+            from pixkura.data import connection_pool as workers
             workers.close_all_thread_local_conns()
             shutil.rmtree(temp_dir, ignore_errors=True)
 
     def test_05_parallel_3lane_pixiv_artist_batch_and_fast_mode(self):
         import shutil
-        from workers import MasterCascadeTagWorker
+        from pixkura.workers import MasterCascadeTagWorker
 
         temp_dir = tempfile.mkdtemp()
         temp_db = os.path.join(temp_dir, "fast_batch_test.db")
@@ -1316,13 +1312,13 @@ class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
             self.assertEqual([s[0] for s in t_r18["series"]], ["tensei_shitara_slime_datta_ken"])
             self.assertGreater(len(t_r18["all"]), 2, "Should include AI general/rating tags alongside Filename/Wiki char")
         finally:
-            import workers
+            from pixkura.data import connection_pool as workers
             workers.close_all_thread_local_conns()
             shutil.rmtree(temp_dir, ignore_errors=True)
 
     def test_06_local_danbooru_vocab_offline_resolution(self):
         import shutil
-        from workers import load_local_danbooru_vocab, classify_pixiv_tag_offline, MasterCascadeTagWorker
+        from pixkura.workers import load_local_danbooru_vocab, classify_pixiv_tag_offline, MasterCascadeTagWorker
 
         vocab = load_local_danbooru_vocab()
         self.assertGreater(len(vocab["characters"]), 1000)
@@ -1373,17 +1369,15 @@ class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
             self.assertIn("hatsune_miku", norm["555555"]["characters"])
             self.assertIn("breasts", norm["555555"]["general"])
         finally:
-            import workers
+            from pixkura.data import connection_pool as workers
             workers.close_all_thread_local_conns()
             shutil.rmtree(temp_dir, ignore_errors=True)
 
     def test_07_smart_filename_7_upgrades(self):
         import shutil
-        from danbooru_api import (
-            DanbooruClient, parse_pixiv_filename_info,
-            extract_character_candidates_from_title, collapse_same_character_tags,
-        )
-        from workers import (
+        from pixkura.services.danbooru_client import DanbooruClient
+        from pixkura.services.pixiv_meta import parse_pixiv_filename_info, extract_character_candidates_from_title, collapse_same_character_tags
+        from pixkura.workers import (
             load_local_danbooru_vocab, resolve_single_and_series_latin_offline,
             MasterCascadeTagWorker,
         )
@@ -1554,14 +1548,14 @@ class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
             self.assertEqual([c[0] for c in res_fb["characters"]], ["fubuki_(blue_archive)"])
             conn.close()
         finally:
-            import workers
+            from pixkura.data import connection_pool as workers
             workers.close_all_thread_local_conns()
             shutil.rmtree(temp_dir, ignore_errors=True)
 
     def test_08_series_from_filename_and_oc_original(self):
         import shutil
-        from danbooru_api import extract_character_candidates_from_title, extract_series_hints_from_title
-        from workers import (
+        from pixkura.services.pixiv_meta import extract_character_candidates_from_title, extract_series_hints_from_title
+        from pixkura.workers import (
             load_local_danbooru_vocab, resolve_single_and_series_latin_offline,
             MasterCascadeTagWorker, DanbooruTagResolverWorker,
         )
@@ -1659,13 +1653,13 @@ class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
                 self.assertEqual([c[0] for c in t_reb["characters"]], ["rebecca_(cyberpunk)"])
                 self.assertIn("cyberpunk_edgerunners", [s[0] for s in t_reb["series"]])
         finally:
-            import workers
+            from pixkura.data import connection_pool as workers
             workers.close_all_thread_local_conns()
             shutil.rmtree(temp_dir, ignore_errors=True)
 
     def test_09_multilingual_korean_chinese_accent_folding(self):
-        from danbooru_api import extract_character_candidates_from_title, extract_series_hints_from_title
-        from workers import load_local_danbooru_vocab, resolve_multiword_latin_group_offline
+        from pixkura.services.pixiv_meta import extract_character_candidates_from_title, extract_series_hints_from_title
+        from pixkura.workers import load_local_danbooru_vocab, resolve_multiword_latin_group_offline
 
         # 1. Korean series & character extraction (1-syllable surnames, spaced full name, joined + underscored, particle strip)
         c_kr_full = extract_character_candidates_from_title("나나쿠사 나즈나")
@@ -1730,7 +1724,7 @@ class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
 
     def test_10_pixiv_2stage_batch_first_then_r18_per_id(self):
         import shutil
-        from workers import MasterCascadeTagWorker
+        from pixkura.workers import MasterCascadeTagWorker
 
         temp_dir = tempfile.mkdtemp()
         temp_db = os.path.join(temp_dir, "two_stage_pixiv.db")
@@ -1750,7 +1744,7 @@ class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
         # Pre-populate Danbooru cache as empty so both artist groups enter pre_cached_pixiv_groups at t=0
         conn = sqlite3.connect(temp_db)
         cur = conn.cursor()
-        from workers import DanbooruTagResolverWorker
+        from pixkura.workers import DanbooruTagResolverWorker
         DanbooruTagResolverWorker._ensure_cache_table(cur)
         DanbooruTagResolverWorker._save_cache_entries(conn, cur, {
             "danbooru_full:11111111": [],
@@ -1808,14 +1802,14 @@ class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
                 self.assertEqual(t["rating"], "explicit")
                 self.assertIn("breasts", [g[0] for g in t["general"]])
         finally:
-            import workers
+            from pixkura.data import connection_pool as workers
             workers.close_all_thread_local_conns()
             shutil.rmtree(temp_dir, ignore_errors=True)
 
     def test_11_deleted_artist_404_fast_skip_and_adaptive_429_retry(self):
         import shutil
-        from danbooru_api import fetch_pixiv_artist_illusts_batch
-        from workers import MasterCascadeTagWorker, DanbooruTagResolverWorker
+        from pixkura.services.pixiv_meta import fetch_pixiv_artist_illusts_batch
+        from pixkura.workers import MasterCascadeTagWorker, DanbooruTagResolverWorker
 
         # 1. Verify fetch_pixiv_artist_illusts_batch detects HTTP 404 & "User has left pixiv"
         class FakeSession404:
@@ -1931,13 +1925,13 @@ class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
             self.assertEqual(t_r18["rating"], "explicit")
             self.assertIn("nude", [g[0] for g in t_r18["general"]])
         finally:
-            import workers
+            from pixkura.data import connection_pool as workers
             workers.close_all_thread_local_conns()
             shutil.rmtree(temp_dir, ignore_errors=True)
 
     def test_12_downloader_caches_pixiv_meta_zero_extra_requests(self):
         import shutil
-        from workers import PixivDownloaderWorker, MasterCascadeTagWorker, DanbooruTagResolverWorker
+        from pixkura.workers import PixivDownloaderWorker, MasterCascadeTagWorker, DanbooruTagResolverWorker
 
         temp_dir = tempfile.mkdtemp()
         temp_db = os.path.join(temp_dir, "dl_cache_test.db")
@@ -1988,7 +1982,7 @@ class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
             self.assertIn("pixiv_meta:88881234", cached_raw)
 
             # 2. Even after clearing file_tags, MasterCascadeTagWorker MUST reuse cached pixiv_meta with 0 Pixiv calls!
-            from database import clear_all_ai_tags
+            from pixkura.data.database import clear_all_ai_tags
             clear_all_ai_tags(temp_db)
             px_called = {"batch": 0, "single": 0}
 
@@ -2030,7 +2024,7 @@ class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
             self.assertIn("hatsune_miku", [c[0] for c in t_img["characters"]])
             self.assertIn("breasts", [g[0] for g in t_img["general"]])
         finally:
-            import workers
+            from pixkura.data import connection_pool as workers
             workers.close_all_thread_local_conns()
             shutil.rmtree(temp_dir, ignore_errors=True)
 
@@ -2039,7 +2033,7 @@ class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
         import threading
         import time
         from PIL import Image
-        from workers import MasterCascadeTagWorker
+        from pixkura.workers import MasterCascadeTagWorker
 
         temp_dir = tempfile.mkdtemp()
         temp_db = os.path.join(temp_dir, "decoupled_norm.db")
@@ -2115,14 +2109,14 @@ class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
                 self.assertEqual(t["rating"], "explicit")
                 self.assertIn("hatsune_miku", [c[0] for c in t["characters"]])
         finally:
-            import workers
+            from pixkura.data import connection_pool as workers
             workers.close_all_thread_local_conns()
             shutil.rmtree(temp_dir, ignore_errors=True)
 
     def test_14_pixiv_batch_checked_cache_and_min_group_threshold(self):
         import shutil
         from PIL import Image
-        from workers import MasterCascadeTagWorker, DanbooruTagResolverWorker
+        from pixkura.workers import MasterCascadeTagWorker, DanbooruTagResolverWorker
 
         temp_dir = tempfile.mkdtemp()
         temp_db = os.path.join(temp_dir, "batch_checked_cache.db")
@@ -2215,7 +2209,7 @@ class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
             self.assertEqual(total_tagged, 8)
             self.assertEqual(err_cnt, 0)
         finally:
-            import workers
+            from pixkura.data import connection_pool as workers
             workers.close_all_thread_local_conns()
             shutil.rmtree(temp_dir, ignore_errors=True)
 
@@ -2223,9 +2217,9 @@ class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
         import json
         import shutil
         from PIL import Image
-        from config import update_app_config, load_app_config
-        from danbooru_api import GelbooruClient, compute_file_md5, classify_gelbooru_tags
-        from workers import MasterCascadeTagWorker, DanbooruTagResolverWorker, load_local_danbooru_vocab
+        from pixkura.core.config import update_app_config, load_app_config
+        from pixkura.services.gelbooru_client import GelbooruClient, compute_file_md5, classify_gelbooru_tags
+        from pixkura.workers import MasterCascadeTagWorker, DanbooruTagResolverWorker, load_local_danbooru_vocab
 
         temp_dir = tempfile.mkdtemp()
         temp_cfg = os.path.join(temp_dir, "test_cfg.json")
@@ -2375,7 +2369,7 @@ class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
             dlg.close()
 
             # 5. Verify Danbooru 401 Unauthorized automatically falls back to anonymous & succeeds
-            from danbooru_api import DanbooruClient
+            from pixkura.services.danbooru_client import DanbooruClient
             dan = DanbooruClient(username="bad_user", api_key="bad_key", delay=0.0)
             dan_calls = []
 
@@ -2407,13 +2401,13 @@ class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
             self.assertEqual(out["123456"][0]["characters"], ["hatsune_miku"])
             dan.close()
         finally:
-            import workers
+            from pixkura.data import connection_pool as workers
             workers.close_all_thread_local_conns()
             shutil.rmtree(temp_dir, ignore_errors=True)
 
     def test_16_pixiv_oc_original_and_generic_noun_char_guard(self):
         import shutil
-        from workers import (
+        from pixkura.workers import (
             MasterCascadeTagWorker, PixivDownloaderWorker, DanbooruTagResolverWorker,
             is_pixiv_original_tag, is_false_generic_franchise_char, load_local_danbooru_vocab,
         )
@@ -2548,7 +2542,7 @@ class TestThresholdPresetsAndDanbooruResolver(unittest.TestCase):
             self.assertIn("blue_hair", [g[0] for g in t_oc["general"]])
             self.assertNotIn("oc", [g[0] for g in t_oc["general"]])
         finally:
-            import workers
+            from pixkura.data import connection_pool as workers
             workers.close_all_thread_local_conns()
             shutil.rmtree(temp_dir, ignore_errors=True)
 

@@ -2,8 +2,8 @@ import re
 import random
 from PyQt6.QtCore import Qt, QAbstractListModel, QModelIndex
 from PyQt6.QtGui import QIcon
-from utils import format_timestamp
-from i18n import tr
+from pixkura.core.utils import format_timestamp
+from pixkura.core.i18n import tr
 
 class ThumbnailListModel(QAbstractListModel):
     def __init__(self, data=None, parent=None):
@@ -59,8 +59,8 @@ class ThumbnailListModel(QAbstractListModel):
             if 'tags_info' not in item:
                 path = item.get('id', '')
                 try:
-                    from database import get_file_tags
-                    from config import DB_FILE
+                    from pixkura.data.database import get_file_tags
+                    from pixkura.core.config import DB_FILE
                     tags = get_file_tags(DB_FILE, path)
                     if tags and tags.get('all'):
                         lines = [f"📄 {name}"] + date_lines

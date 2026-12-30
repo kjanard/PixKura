@@ -3,7 +3,8 @@ import time
 import sqlite3
 import logging
 import threading
-from config import DB_FILE
+from pixkura.core.config import DB_FILE
+from pixkura.core.paths import BACKUPS_DIR
 
 
 class DatabaseSetup:
@@ -332,7 +333,7 @@ def cleanup_orphaned_records(db_file=DB_FILE) -> dict:
     return removed
 
 
-def backup_database(db_file=DB_FILE, backup_dir="backups") -> str:
+def backup_database(db_file=DB_FILE, backup_dir=BACKUPS_DIR) -> str:
     """
     Creates a transactionally consistent SQLite snapshot of `db_file` inside `backup_dir`
     using SQLite's online Backup API (safe even in WAL mode).
@@ -779,7 +780,7 @@ def get_dashboard_analytics(db_file, force_refresh: bool = False, conn_callback=
                 data["rating_breakdown"][rname] = rcnt or 0
 
         # SFW / NSFW Counts (exact parity with query_parser safety definitions)
-        from query_parser import NSFW_EXPLICIT_TAGS, SENSITIVE_ECCHI_TAGS
+        from pixkura.data.query_parser import NSFW_EXPLICIT_TAGS, SENSITIVE_ECCHI_TAGS
         nsfw_placeholders = ','.join(['?'] * len(NSFW_EXPLICIT_TAGS))
         cursor.execute(f"""
             SELECT COUNT(DISTINCT path) FROM file_tags 

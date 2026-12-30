@@ -22,7 +22,7 @@ error.log
 *.swo
 
 # --- Large AI Models & Weights (ONNX / PyTorch / Checkpoints / Tags) ---
-models/
+/models/
 *.onnx
 *.onnx_data
 *.pth

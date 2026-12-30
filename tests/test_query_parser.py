@@ -9,9 +9,9 @@ WORKSPACE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if WORKSPACE_DIR not in sys.path:
     sys.path.insert(0, WORKSPACE_DIR)
 
-from query_parser import parse_search_query, resolve_matching_paths, SearchQuery
-from config import DB_FILE, encrypt_secret, decrypt_secret, load_app_config, update_app_config
-from database import (
+from pixkura.data.query_parser import parse_search_query, resolve_matching_paths, SearchQuery
+from pixkura.core.config import DB_FILE, encrypt_secret, decrypt_secret, load_app_config, update_app_config
+from pixkura.data.database import (
     DatabaseSetup, is_file_favorite, toggle_file_favorite,
     add_custom_file_tag, remove_file_tag, cleanup_orphaned_records,
     get_file_tags
@@ -226,7 +226,7 @@ class TestQueryParser(unittest.TestCase):
         if use_live_db:
             conn = sqlite3.connect(DB_FILE, timeout=15.0)
         else:
-            from database import DatabaseSetup
+            from pixkura.data.database import DatabaseSetup
             temp_db_fd, temp_db_path = tempfile.mkstemp(suffix=".db")
             os.close(temp_db_fd)
             DatabaseSetup(temp_db_path)
