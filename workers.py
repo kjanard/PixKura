@@ -49,6 +49,7 @@ from danbooru_api import (
     SERIES_PHRASE_BLOCKLIST
 )
 from database import invalidate_tag_stats_cache
+from i18n import tr
 
 import threading
 _thread_local = threading.local()
@@ -410,7 +411,7 @@ class FolderCacheScanner(QRunnable):
     @pyqtSlot()
     def run(self):
         # 1. แจ้งเตือนตอนเริ่มอ่านฐานข้อมูล
-        _safe_emit(self.signals.api_log, "🔍 กำลังตรวจสอบข้อมูลโฟลเดอร์จาก Database...")
+        _safe_emit(self.signals.api_log, tr("wk.folder_checking_db"))
         
         conn = get_thread_local_conn(self.db_file)
         try:
@@ -462,11 +463,11 @@ class FolderCacheScanner(QRunnable):
             if not self.running: return
 
             # Phase 2: ตรวจสอบโฟลเดอร์จริงบนฮาร์ดดิสก์ (Fast stat check ใน <0.05s และสแกนไส้ในเฉพาะโฟลเดอร์ใหม่/เปลี่ยนแปลง หรือเมื่อ deep_check=True)
-            _safe_emit(self.signals.api_log, "📂 กำลังตรวจสอบการเปลี่ยนแปลงของโฟลเดอร์และไฟล์...")
+            _safe_emit(self.signals.api_log, tr("wk.folder_checking_disk"))
 
             if not self.root or not os.path.isdir(self.root):
                 logging.error(f"Root directory inaccessible or missing in FolderCacheScanner: {self.root}")
-                _safe_emit(self.signals.api_log, f"⚠️ ไม่สามารถเข้าถึงโฟลเดอร์คลังไฟล์ได้: {self.root} (ข้ามการลบข้อมูลเพื่อความปลอดภัย)")
+                _safe_emit(self.signals.api_log, tr("wk.folder_inaccessible_safe", path=self.root))
                 _safe_emit(self.signals.scan_finished, self.gen_id, len(db_folders_info))
                 return
 
@@ -487,7 +488,7 @@ class FolderCacheScanner(QRunnable):
                 logging.error(f"Error scanning root dir: {e}")
 
             if not scan_ok:
-                _safe_emit(self.signals.api_log, f"⚠️ อ่านโฟลเดอร์คลังไฟล์ไม่สำเร็จ: {self.root} (ข้ามการลบข้อมูลเพื่อความปลอดภัย)")
+                _safe_emit(self.signals.api_log, tr("wk.folder_read_fail_safe", path=self.root))
                 _safe_emit(self.signals.scan_finished, self.gen_id, len(db_folders_info))
                 return
 
@@ -693,7 +694,7 @@ class FolderCacheScanner(QRunnable):
 
             total_folders = len(real_folders)
             _safe_emit(self.signals.scan_finished, self.gen_id, total_folders)
-            log_msg = f"✅ ตรวจสอบเสร็จสิ้น: {total_folders} โฟลเดอร์ (พบใหม่ {new_count}, มีไฟล์เพิ่ม/ลด {modified_folders}, ลบออก {len(deleted_aids)})"
+            log_msg = tr("wk.folder_done", total=total_folders, new=new_count, changed=modified_folders, removed=len(deleted_aids))
             _safe_emit(self.signals.api_log, log_msg)
 
         except Exception as e:
@@ -1068,7 +1069,7 @@ class StreamScanner(QRunnable):
 
     @pyqtSlot()
     def run(self):
-        _safe_emit(self.signals.api_log, "กำลังสแกนหาไฟล์รูปภาพ/วิดีโอทั้งหมด...")
+        _safe_emit(self.signals.api_log, tr("wk.stream_scanning"))
         conn = get_thread_local_conn(self.db_file); cursor = conn.cursor()
 
         # Load artist names for artist: filter and keyword search
@@ -1184,13 +1185,13 @@ class StreamScanner(QRunnable):
         should_walk_disk = self.sync_disk or (not root_has_index)
         if not should_walk_disk:
             _safe_emit(self.signals.scan_finished, self.gen_id, emitted_count)
-            _safe_emit(self.signals.api_log, f"โหลดรายการเสร็จสิ้น พบไฟล์ทั้งหมด {emitted_count:,} ไฟล์")
+            _safe_emit(self.signals.api_log, tr("wk.stream_loaded", count=emitted_count))
             return
 
         # 2. Walk directory to find additions and modifications (single os.stat per file)
         if not self.root or not os.path.isdir(self.root):
             logging.error(f"Root directory inaccessible or missing in StreamScanner: {self.root}")
-            _safe_emit(self.signals.api_log, f"⚠️ ไม่สามารถเข้าถึงโฟลเดอร์คลังไฟล์ได้: {self.root} (ข้ามการลบข้อมูลเพื่อความปลอดภัย)")
+            _safe_emit(self.signals.api_log, tr("wk.stream_inaccessible_safe", path=self.root))
             _safe_emit(self.signals.scan_finished, self.gen_id, emitted_count)
             return
 
@@ -1286,7 +1287,7 @@ class StreamScanner(QRunnable):
             conn.commit()
             total_count = len(seen_on_disk)
             _safe_emit(self.signals.scan_finished, self.gen_id, total_count)
-            _safe_emit(self.signals.api_log, f"สแกนเสร็จสิ้น พบไฟล์ทั้งหมด {total_count} ไฟล์ (ลบไฟล์ที่หายไป {len(deleted_paths)} ไฟล์)")
+            _safe_emit(self.signals.api_log, tr("wk.stream_done", total=total_count, deleted=len(deleted_paths)))
         finally:
             try:
                 if conn is not None and conn.in_transaction:
@@ -1486,7 +1487,7 @@ class BooruNameUpdateWorker(QRunnable):
 
                         if status == "rate_limited":
                             self.running = False
-                            _safe_emit(self.signals.api_log, "🛡️ Pixiv ตอบ HTTP 429/403 — หยุดอัปเดตชื่อทันทีเพื่อป้องกัน IP/บัญชี กรุณาพัก 15–30 นาที")
+                            _safe_emit(self.signals.api_log, tr("wk.name_ratelimit"))
                             executor.shutdown(wait=False, cancel_futures=True)
                             break
                         if status == "cancelled":
@@ -1510,18 +1511,18 @@ class BooruNameUpdateWorker(QRunnable):
 
                             _safe_emit(self.signals.api_updated, aid, found_name, avatar_blob)
                             if status == "deleted":
-                                _safe_emit(self.signals.api_log, f"ID {aid}: บัญชีถูกลบ/ปิดไปแล้วจาก Pixiv -> บันทึกเป็น [Deleted User]")
+                                _safe_emit(self.signals.api_log, tr("wk.name_deleted", aid=aid))
                             else:
-                                _safe_emit(self.signals.api_log, f"Found: {found_name}")
+                                _safe_emit(self.signals.api_log, tr("wk.name_found", name=found_name))
                         else:
-                            _safe_emit(self.signals.api_log, f"ID {aid} not found in Pixiv/Danbooru/Safebooru")
+                            _safe_emit(self.signals.api_log, tr("wk.name_not_found", aid=aid))
         finally:
             try:
                 self.danbooru_client.close()
             except Exception:
                 pass
 
-        _safe_emit(self.signals.api_log, "Name Update Finished")
+        _safe_emit(self.signals.api_log, tr("wk.name_done"))
 
     def stop(self):
         self.running = False
@@ -1663,26 +1664,17 @@ class PixivDownloaderWorker(QRunnable):
         Returns True if safe to continue, False if circuit breaker tripped.
         """
         if status_code == 429:
-            self.safety_abort_reason = (
-                f"SAFETY_ABORT (HTTP 429 Rate Limited at {context}): "
-                "Pixiv จำกัดความถี่ชั่วคราว — ระบบหยุดทันทีเพื่อป้องกันบัญชีโดนแบน กรุณาพักอย่างน้อย 15–30 นาทีก่อนลองใหม่"
-            )
+            self.safety_abort_reason = tr("wk.dl_abort_429", context=context)
             self.running = False
             _safe_emit(self.signals.log, f"🛑 {self.safety_abort_reason}")
             return False
         if status_code == 403:
-            self.safety_abort_reason = (
-                f"SAFETY_ABORT (HTTP 403 Forbidden at {context}): "
-                "Pixiv ปฏิเสธคำขอ (อาจติด Anti-Bot / Cookie ไม่ถูกต้อง) — ระบบหยุดทันทีเพื่อความปลอดภัยของบัญชี"
-            )
+            self.safety_abort_reason = tr("wk.dl_abort_403", context=context)
             self.running = False
             _safe_emit(self.signals.log, f"🛑 {self.safety_abort_reason}")
             return False
         if status_code == 401:
-            self.safety_abort_reason = (
-                f"SAFETY_ABORT (HTTP 401 Unauthorized at {context}): "
-                "PHPSESSID Cookie หมดอายุหรือไม่ถูกต้อง — ระบบหยุดทันที กรุณาอัปเดต Cookie ใหม่"
-            )
+            self.safety_abort_reason = tr("wk.dl_abort_401", context=context)
             self.running = False
             _safe_emit(self.signals.log, f"🛑 {self.safety_abort_reason}")
             return False
@@ -1734,18 +1726,12 @@ class PixivDownloaderWorker(QRunnable):
         """Detect Pixiv HTTP-200 JSON rate-limit / auth errors and halt immediately."""
         msg_low = str(message or "").lower()
         if any(k in msg_low for k in ("rate limit", "too many requests", "429", "captcha", "access denied")):
-            self.safety_abort_reason = (
-                f"SAFETY_ABORT (Pixiv API Limit at {context}): {message} — "
-                "ระบบหยุดทันทีเพื่อป้องกันบัญชีโดนแบน กรุณาพักอย่างน้อย 15–30 นาทีก่อนลองใหม่"
-            )
+            self.safety_abort_reason = tr("wk.dl_abort_api_limit", context=context, msg=message)
             self.running = False
             _safe_emit(self.signals.log, f"🛑 {self.safety_abort_reason}")
             return False
         if any(k in msg_low for k in ("please login", "not logged in", "unauthorized", "invalid session")):
-            self.safety_abort_reason = (
-                f"SAFETY_ABORT (Auth Required at {context}): {message} — "
-                "PHPSESSID Cookie หมดอายุหรือไม่ถูกต้อง กรุณาอัปเดต Cookie ใหม่"
-            )
+            self.safety_abort_reason = tr("wk.dl_abort_api_auth", context=context, msg=message)
             self.running = False
             _safe_emit(self.signals.log, f"🛑 {self.safety_abort_reason}")
             return False
@@ -2602,10 +2588,7 @@ class PixivDownloaderWorker(QRunnable):
                     if not self.running:
                         break
                     if consecutive_errors >= self.MAX_CONSECUTIVE_ERRORS:
-                        self.safety_abort_reason = (
-                            f"SAFETY_ABORT (Consecutive Errors ×{consecutive_errors}): "
-                            "พบข้อผิดพลาดติดต่อกันหลายครั้ง — ระบบหยุดอัตโนมัติเพื่อป้องกันการยิงคำขอซ้ำใส่เซิร์ฟเวอร์ Pixiv"
-                        )
+                        self.safety_abort_reason = tr("wk.dl_abort_consec", count=consecutive_errors)
                         self.running = False
                         _safe_emit(self.signals.log, f"🛑 {self.safety_abort_reason}")
                         break
@@ -2841,10 +2824,7 @@ class PixivDownloaderWorker(QRunnable):
                     if not self.running:
                         break
                     if consecutive_errors >= self.MAX_CONSECUTIVE_ERRORS:
-                        self.safety_abort_reason = (
-                            f"SAFETY_ABORT (Consecutive Errors ×{consecutive_errors}): "
-                            "พบข้อผิดพลาดติดต่อกันหลายครั้ง — ระบบหยุดอัตโนมัติเพื่อป้องกันการยิงคำขอซ้ำใส่เซิร์ฟเวอร์ Pixiv"
-                        )
+                        self.safety_abort_reason = tr("wk.dl_abort_consec", count=consecutive_errors)
                         self.running = False
                         _safe_emit(self.signals.log, f"🛑 {self.safety_abort_reason}")
                         break
@@ -2990,36 +2970,36 @@ class AiTaggingWorker(QRunnable):
     def run(self):
         from tagger import WD14Tagger, get_model_paths
         if not WD14Tagger.is_model_installed(self.model_key):
-            _safe_emit(self.signals.log, "⚠️ ไม่พบไฟล์โมเดล AI กรุณาดาวน์โหลดโมเดลก่อนเริ่มสแกน")
+            _safe_emit(self.signals.log, tr("wk.ai_no_model"))
             _safe_emit(self.signals.finished, 0, 0, 0.0)
             return
 
         model_meta = get_model_paths(self.model_key)["meta"]
         precision_label = "FP16 (Turbo)" if (self.use_gpu and self.use_fp16) else "FP32 Standard"
-        _safe_emit(self.signals.model_loading, f"กำลังโหลด {model_meta['short_name']} ({precision_label}) เข้า GPU...")
+        _safe_emit(self.signals.model_loading, tr("wk.ai_loading", name=model_meta['short_name'], precision=precision_label))
         try:
             tagger = WD14Tagger(model_key=self.model_key, use_gpu=self.use_gpu, use_fp16=self.use_fp16 if self.use_gpu else False)
             tagger.load_model()
             self.tagger = tagger
-            _safe_emit(self.signals.log, f"✅ โหลดโมเดล {model_meta['short_name']} สำเร็จ (ทำงานบน: {tagger.active_provider} | {precision_label})")
+            _safe_emit(self.signals.log, tr("wk.ai_loaded", name=model_meta['short_name'], provider=tagger.active_provider, precision=precision_label))
             if self.threshold_mode in ("recommended", "strict"):
-                mode_label = "แนะนำอัตโนมัติ (Recommended)" if self.threshold_mode == "recommended" else "เข้มงวดพิเศษ (Strict)"
+                mode_label = tr("wk.ai_mode_rec") if self.threshold_mode == "recommended" else tr("wk.ai_mode_strict")
                 if getattr(tagger, "is_heterogeneous", False):
-                    _safe_emit(self.signals.log, f"🎯 เกณฑ์ความมั่นใจ: {mode_label} [ปรับจูนแยกตามแต่ละโมเดลอัตโนมัติ]")
+                    _safe_emit(self.signals.log, tr("wk.ai_thresh_het", mode=mode_label))
                 else:
                     rec_c, rec_g = WD14Tagger.get_recommended_thresholds(self.model_key, mode=self.threshold_mode)
-                    _safe_emit(self.signals.log, f"🎯 เกณฑ์ความมั่นใจ: {mode_label} (Character ≥ {rec_c:.2f}, General ≥ {rec_g:.2f})")
+                    _safe_emit(self.signals.log, tr("wk.ai_thresh_std", mode=mode_label, c=rec_c, g=rec_g))
             else:
-                _safe_emit(self.signals.log, f"🎯 เกณฑ์ความมั่นใจ: กำหนดเอง (Custom ≥ {self.char_threshold:.2f})")
+                _safe_emit(self.signals.log, tr("wk.ai_thresh_custom", c=self.char_threshold))
         except Exception as e:
-            _safe_emit(self.signals.log, f"❌ โหลดโมเดลไม่สำเร็จ: {e}")
+            _safe_emit(self.signals.log, tr("wk.ai_load_fail", err=e))
             _safe_emit(self.signals.finished, 0, 1, 0.0)
             return
 
         conn = get_thread_local_conn(self.db_file)
         cursor = conn.cursor()
 
-        _safe_emit(self.signals.log, "🔍 กำลังค้นหาไฟล์ที่ต้องสแกนแท็ก (Direct Disk Walk)...")
+        _safe_emit(self.signals.log, tr("wk.ai_scanning_disk"))
         target_files = []
         try:
             # 1. Determine search folder on disk
@@ -3053,7 +3033,7 @@ class AiTaggingWorker(QRunnable):
             # 3. Filter target files
             if self.rescan_existing:
                 target_files = disk_files
-                _safe_emit(self.signals.log, f"🔄 โหมดสแกนใหม่ทั้งหมด (Full Re-scan): เตรียมสแกนทับทั้งหมด {len(target_files):,} ไฟล์...")
+                _safe_emit(self.signals.log, tr("wk.ai_mode_full", count=len(target_files)))
             elif self.rescan_unknown_chars:
                 if self.root_path:
                     from database import build_path_prefix_ranges
@@ -3094,9 +3074,7 @@ class AiTaggingWorker(QRunnable):
                 skipped_count = len(disk_files) - len(target_files)
                 _safe_emit(
                     self.signals.log,
-                    f"🔍 โหมดทวนหาตัวละคร (Unknown Character Re-scan): เตรียมสแกนทั้งหมด {len(target_files):,} ไฟล์ "
-                    f"(ไฟล์ใหม่ {new_count:,} + ภาพที่ไม่ทราบตัวละคร {unknown_count:,} ไฟล์ | "
-                    f"ข้าม {skipped_count:,} ภาพที่รู้จักตัวละครอยู่แล้ว)..."
+                    tr("wk.ai_mode_unknown", total=len(target_files), new=new_count, unknown=unknown_count, skipped=skipped_count)
                 )
             else:
                 if self.root_path:
@@ -3119,22 +3097,21 @@ class AiTaggingWorker(QRunnable):
                 skipped_count = len(disk_files) - len(target_files)
                 _safe_emit(
                     self.signals.log,
-                    f"⚡ โหมดด่วน (Quick Mode): พบไฟล์ใหม่ที่ยังไม่มีแท็ก {len(target_files):,} ไฟล์ "
-                    f"(ข้าม {skipped_count:,} ไฟล์ที่มีแท็กแล้ว จากทั้งหมด {len(disk_files):,} ไฟล์)..."
+                    tr("wk.ai_mode_quick", total=len(target_files), skipped=skipped_count, all=len(disk_files))
                 )
 
         except Exception as e:
-            _safe_emit(self.signals.log, f"❌ เกิดข้อผิดพลาดในการค้นหาไฟล์: {e}")
+            _safe_emit(self.signals.log, tr("wk.ai_find_err", err=e))
             _safe_emit(self.signals.finished, 0, 1, 0.0)
             self._cleanup_tagger()
             return
 
         total_files = len(target_files)
         if total_files == 0:
-            _safe_emit(self.signals.log, "✨ ไม่มีไฟล์ใหม่ที่ต้องสแกนแท็กด้วย AI (ไฟล์ทั้งหมดมีแท็กแล้ว)")
+            _safe_emit(self.signals.log, tr("wk.ai_none_new"))
             self._cleanup_tagger()
             if self.use_danbooru_fallback and not self._user_stopped:
-                _safe_emit(self.signals.log, "🌐 กำลังส่งต่อภาพ Unknown Character ให้ Danbooru Tag Resolver ตรวจสอบ...")
+                _safe_emit(self.signals.log, tr("wk.ai_handoff_dan"))
                 resolver = DanbooruTagResolverWorker(
                     root_path=self.root_path,
                     db_file=self.db_file,
@@ -3155,13 +3132,13 @@ class AiTaggingWorker(QRunnable):
 
         if self.storage_mode == "hdd":
             is_hdd = True
-            profile_label = "HDD จานหมุน (Low I/O)"
+            profile_label = tr("wk.ai_prof_hdd")
         elif self.storage_mode == "ssd":
             is_hdd = False
-            profile_label = "SSD/NVMe (High Concurrency)"
+            profile_label = tr("wk.ai_prof_ssd")
         else:  # auto
             is_hdd = (detected_media == "HDD")
-            profile_label = f"Auto ({'ตรวจพบ HDD จานหมุน' if is_hdd else ('ตรวจพบ SSD' if detected_media == 'SSD' else 'ความเร็วสูง')})"
+            profile_label = tr("wk.ai_prof_auto_hdd") if is_hdd else (tr("wk.ai_prof_auto_ssd") if detected_media == 'SSD' else tr("wk.ai_prof_auto_fast"))
 
         if is_hdd:
             # Files in same folder are physically adjacent on HDD → reduces random I/O dramatically
@@ -3177,10 +3154,10 @@ class AiTaggingWorker(QRunnable):
         het_cap = 8 if len(sub_specs) <= 2 else 4
         INFERENCE_BATCH = min(self.inference_batch, het_cap) if is_heterogeneous else self.inference_batch
 
+        cap_txt = f" [Auto-VRAM Cap {len(sub_specs)}]" if is_heterogeneous and self.inference_batch > het_cap else ""
         _safe_emit(
             self.signals.log,
-            f"🚀 เริ่มการสแกน Turbo Batch Pipeline ทั้งหมด {total_files:,} ไฟล์ "
-            f"(GPU Batch={INFERENCE_BATCH}{f' [Auto-VRAM Cap {len(sub_specs)} ค่าย]' if is_heterogeneous and self.inference_batch > het_cap else ''} | Storage: {profile_label} [{num_prefetchers} I/O Threads])..."
+            tr("wk.ai_start_pipe", total=total_files, batch=INFERENCE_BATCH, cap=cap_txt, profile=profile_label, threads=num_prefetchers)
         )
 
         start_time = time.time()
@@ -3269,7 +3246,7 @@ class AiTaggingWorker(QRunnable):
                 while self.is_paused and self.running:
                     self._pause_cond.wait(0.2)
             if not self.running:
-                _safe_emit(self.signals.log, "🛑 การสแกนถูกหยุดโดยผู้ใช้")
+                _safe_emit(self.signals.log, tr("wk.ai_stopped"))
                 break
 
             # Collect up to INFERENCE_BATCH items from prefetch queue
@@ -3353,7 +3330,7 @@ class AiTaggingWorker(QRunnable):
                 ai_span = 25 if self.use_danbooru_fallback else 100
                 overall_pct = int((items_processed / max(1, total_files)) * ai_span)
                 _safe_emit(self.signals.progress, items_processed, total_files, filename, fps, eta_sec)
-                _safe_emit(self.signals.stage_progress, "AI Scan (GPU/NPU)", "ไฟล์", items_processed, total_files, overall_pct, filename, fps, eta_sec)
+                _safe_emit(self.signals.stage_progress, tr("wk.ai_stage_scan"), tr("wk.ai_unit_files"), items_processed, total_files, overall_pct, filename, fps, eta_sec)
 
             # Batched commit to SQLite
             if len(batch_tags) >= self.batch_size * 5 or items_processed >= total_files:
@@ -3414,11 +3391,11 @@ class AiTaggingWorker(QRunnable):
             invalidate_tag_stats_cache(self.db_file)
 
         total_elapsed = time.time() - start_time
-        _safe_emit(self.signals.log, f"🎉 สแกน AI เสร็จสิ้น: สำเร็จ {processed_count:,} ไฟล์, ข้อผิดพลาด {error_count} (เวลา {total_elapsed:.1f} วินาที)")
+        _safe_emit(self.signals.log, tr("wk.ai_finished", ok=processed_count, err=error_count, elapsed=total_elapsed))
         self._cleanup_tagger()
 
         if self.use_danbooru_fallback and not was_stopped:
-            _safe_emit(self.signals.log, "🌐 เริ่มขั้นตอนที่ 2: ค้นหาตัวละครที่ยังเป็น Unknown Character ผ่าน Danbooru API (ไม่แตะ Pixiv)...")
+            _safe_emit(self.signals.log, tr("wk.ai_step2_dan"))
             resolver = DanbooruTagResolverWorker(
                 root_path=self.root_path,
                 db_file=self.db_file,
@@ -4071,7 +4048,7 @@ class DanbooruTagResolverWorker(QRunnable):
         self._ensure_cache_table(cursor)
         conn.commit()
 
-        _safe_emit(self.signals.model_loading, "🌐 กำลังรวบรวมภาพ Unknown Character เพื่อค้นหาบน Danbooru...")
+        _safe_emit(self.signals.model_loading, tr("wk.dan_collecting"))
         unknown_files, total_scanned, known_count = self._collect_unknown_char_files(cursor)
         if not self.running:
             return 0, 0, 0.0
@@ -4079,10 +4056,10 @@ class DanbooruTagResolverWorker(QRunnable):
         total_unknown = len(unknown_files)
         _safe_emit(
             self.signals.log,
-            f"🌐 พบภาพที่ยังไม่ทราบชื่อตัวละคร {total_unknown:,} ไฟล์ (ข้าม {known_count:,} ไฟล์ที่มีตัวละครแล้ว จาก {total_scanned:,} ไฟล์)"
+            tr("wk.dan_found_unknown", unknown=total_unknown, known=known_count, total=total_scanned)
         )
         if total_unknown == 0:
-            _safe_emit(self.signals.log, "✨ ไม่มีภาพ Unknown Character ที่ต้องค้นหาเพิ่มเติม")
+            _safe_emit(self.signals.log, tr("wk.dan_none_unknown"))
             return 0, 0, 0.0
 
         own_client = self._external_client is None
@@ -4105,8 +4082,8 @@ class DanbooruTagResolverWorker(QRunnable):
                     unique_ids.append(iid)
 
             # --- Stage 1: Batch Pixiv ID post lookup on Danbooru ---
-            _safe_emit(self.signals.model_loading, f"🌐 Stage 1: ค้นหาโพสต์บน Danbooru ({len(unique_ids):,} Illust IDs)...")
-            _safe_emit(self.signals.log, f"📡 Stage 1: กำลังตรวจ {len(unique_ids):,} Illust ID บน Danbooru (Cache + Batch `pixiv:` API, ไม่แตะ Pixiv)...")
+            _safe_emit(self.signals.model_loading, tr("wk.dan_s1_loading", count=len(unique_ids)))
+            _safe_emit(self.signals.log, tr("wk.dan_s1_log", count=len(unique_ids)))
 
             post_cache_keys = [f"pixiv:{iid}" for iid in unique_ids]
             cached_posts = self._load_cache_entries(cursor, post_cache_keys)
@@ -4124,13 +4101,13 @@ class DanbooruTagResolverWorker(QRunnable):
 
             cached_hit_ids = len(unique_ids) - len(ids_to_query)
             if cached_hit_ids > 0:
-                _safe_emit(self.signals.log, f"⚡ Stage 1 Cache Hit: ใช้ผลลัพธ์เดิมในเครื่อง {cached_hit_ids:,} IDs (เหลือยิง API {len(ids_to_query):,} IDs)")
+                _safe_emit(self.signals.log, tr("wk.dan_s1_cache_hit", hit=cached_hit_ids, miss=len(ids_to_query)))
 
             if not ids_to_query:
                 _safe_emit(
                     self.signals.stage_progress,
-                    "Stage 1: ค้นหาโพสต์ Danbooru (Cache)",
-                    "Illust IDs",
+                    tr("wk.dan_stage1_cache"),
+                    tr("wk.dan_unit_ids"),
                     len(unique_ids),
                     max(1, len(unique_ids)),
                     self._calc_overall(0.55),
@@ -4173,8 +4150,8 @@ class DanbooruTagResolverWorker(QRunnable):
                 )
                 _safe_emit(
                     self.signals.stage_progress,
-                    "Stage 1: ค้นหาโพสต์ Danbooru",
-                    "Illust IDs",
+                    tr("wk.dan_stage1_label"),
+                    tr("wk.dan_unit_ids"),
                     done_ids,
                     len(ids_to_query),
                     ov_pct,
@@ -4201,12 +4178,12 @@ class DanbooruTagResolverWorker(QRunnable):
                         "Danbooru Post"
                     ))
 
-            _safe_emit(self.signals.log, f"✅ Stage 1 จับคู่จากโพสต์ Danbooru ได้ {len(stage1_resolved_paths):,} ไฟล์")
+            _safe_emit(self.signals.log, tr("wk.dan_s1_done", count=len(stage1_resolved_paths)))
 
             # --- Stage 2: Strict Title / Wiki other_names Lookup ---
             remaining_files = [fp for fp in unknown_files if fp not in stage1_resolved_paths]
             if self.running and remaining_files:
-                _safe_emit(self.signals.model_loading, f"🌐 Stage 2: วิเคราะห์ชื่อไฟล์ & Danbooru Wiki ({len(remaining_files):,} ไฟล์)...")
+                _safe_emit(self.signals.model_loading, tr("wk.dan_s2_loading", count=len(remaining_files)))
                 local_vocab = load_local_danbooru_vocab()
                 local_chars = local_vocab["characters"]
                 local_non_chars = local_vocab["series"] | local_vocab["general"]
@@ -4351,9 +4328,7 @@ class DanbooruTagResolverWorker(QRunnable):
 
                 _safe_emit(
                     self.signals.log,
-                    f"📝 Stage 2: สกัดชื่อตัวละครที่เข้าเกณฑ์ได้ {len(all_slugs):,} ชื่ออังกฤษ + "
-                    f"{len(all_cjk):,} ชื่อญี่ปุ่น/CJK + {len(all_kata):,} คาตาคานะ + "
-                    f"{len(all_scoped_cjk):,} ชื่ออ้างอิงเรื่อง จาก {len(file_candidates):,} ไฟล์"
+                    tr("wk.dan_s2_extracted", slugs=len(all_slugs), cjk=len(all_cjk), kata=len(all_kata), scoped=len(all_scoped_cjk), files=len(file_candidates))
                 )
 
                 # Pre-load Stage 2 caches so we know the exact Stage 2 total before issuing Wiki/Tag API requests
@@ -4435,7 +4410,7 @@ class DanbooruTagResolverWorker(QRunnable):
                     _safe_emit(
                         self.signals.stage_progress,
                         label,
-                        "ชื่อ/Wiki",
+                        tr("wk.dan_unit_wiki"),
                         s2_done,
                         max(1, s2_total),
                         ov_s2,
@@ -4445,9 +4420,9 @@ class DanbooruTagResolverWorker(QRunnable):
                     )
 
                 if s2_total == 0:
-                    _emit_s2("Stage 2: วิเคราะห์ชื่อไฟล์ & Wiki (Cache)", "Cache Hit 100%")
+                    _emit_s2(tr("wk.dan_stage2_cache"), "Cache Hit 100%")
                 else:
-                    _emit_s2("Stage 2: วิเคราะห์ชื่อไฟล์ & Wiki", f"เตรียมค้นหา {s2_total:,} ชื่อ...")
+                    _emit_s2(tr("wk.dan_stage2_init"), tr("wk.dan_s2_prep", count=s2_total))
 
                 for i in range(0, len(slugs_to_query), 60):
                     self._wait_if_paused()
@@ -4466,7 +4441,7 @@ class DanbooruTagResolverWorker(QRunnable):
                         errors += 1
                         logging.warning(f"Danbooru Stage 2 slug batch error: {e}")
                     s2_done += len(chunk)
-                    _emit_s2("Stage 2: ตรวจชื่ออังกฤษ (Danbooru)", f"{s2_done:,}/{s2_total:,}")
+                    _emit_s2(tr("wk.dan_stage2_slug"), f"{s2_done:,}/{s2_total:,}")
 
                 for i in range(0, len(cjk_to_query), 20):
                     self._wait_if_paused()
@@ -4485,7 +4460,7 @@ class DanbooruTagResolverWorker(QRunnable):
                         errors += 1
                         logging.warning(f"Danbooru Stage 2 wiki batch error: {e}")
                     s2_done += len(chunk)
-                    _emit_s2("Stage 2: ค้นหาชื่อญี่ปุ่น/CJK (Wiki)", f"{s2_done:,}/{s2_total:,}")
+                    _emit_s2(tr("wk.dan_stage2_cjk"), f"{s2_done:,}/{s2_total:,}")
 
                 if kata_to_query and self.running:
                     for i in range(0, len(kata_to_query), 20):
@@ -4508,13 +4483,13 @@ class DanbooruTagResolverWorker(QRunnable):
                             self._save_cache_entries(conn, cursor, to_save)
                         except TypeError:
                             s2_done += len(kata_to_query) - i
-                            _emit_s2("Stage 2: ค้นหาชื่อคาตาคานะ (Wiki)", f"{s2_done:,}/{s2_total:,}")
+                            _emit_s2(tr("wk.dan_stage2_kata"), f"{s2_done:,}/{s2_total:,}")
                             break
                         except Exception as e:
                             errors += 1
                             logging.warning(f"Danbooru Stage 2 katakana wiki batch error: {e}")
                         s2_done += len(chunk)
-                        _emit_s2("Stage 2: ค้นหาชื่อคาตาคานะ (Wiki)", f"{s2_done:,}/{s2_total:,}")
+                        _emit_s2(tr("wk.dan_stage2_kata"), f"{s2_done:,}/{s2_total:,}")
 
                 if scoped_by_hints and self.running:
                     for ht, names_list in scoped_by_hints.items():
@@ -4541,13 +4516,13 @@ class DanbooruTagResolverWorker(QRunnable):
                                 self._save_cache_entries(conn, cursor, to_save)
                             except TypeError:
                                 s2_done += len(names_list) - i
-                                _emit_s2("Stage 2: ค้นหาชื่ออ้างอิงเรื่อง (Wiki)", f"{s2_done:,}/{s2_total:,}")
+                                _emit_s2(tr("wk.dan_stage2_scoped"), f"{s2_done:,}/{s2_total:,}")
                                 break
                             except Exception as e:
                                 errors += 1
                                 logging.warning(f"Danbooru Stage 2 series-scoped CJK wiki batch error: {e}")
                             s2_done += len(chunk)
-                            _emit_s2("Stage 2: ค้นหาชื่ออ้างอิงเรื่อง (Wiki)", f"{s2_done:,}/{s2_total:,}")
+                            _emit_s2(tr("wk.dan_stage2_scoped"), f"{s2_done:,}/{s2_total:,}")
 
                 # Collect matched characters per file & resolve Series/Copyright
                 stage2_matches = []  # (fp, char_list, cand)
@@ -4653,7 +4628,7 @@ class DanbooruTagResolverWorker(QRunnable):
                             else:
                                 to_api.append(c)
                         if to_api and self.running:
-                            _safe_emit(self.signals.model_loading, f"🌐 Stage 2: ดึงชื่อเรื่อง (Series) จาก Danbooru สำหรับ {len(to_api):,} ตัวละคร...")
+                            _safe_emit(self.signals.model_loading, tr("wk.dan_s2_series", count=len(to_api)))
                             api_series = client.resolve_series_for_characters(
                                 to_api,
                                 local_ips_map=local_ips_map,
@@ -4709,14 +4684,14 @@ class DanbooruTagResolverWorker(QRunnable):
 
                 _safe_emit(
                     self.signals.log,
-                    f"✅ Stage 2 จับคู่จากชื่อไฟล์ & Danbooru Wiki ได้อีก {len(stage2_matches):,} ไฟล์"
-                    + (f" (+เติมชื่อเรื่องให้ไฟล์ Unknown Series อีก {series_only_added:,} ไฟล์)" if series_only_added else "")
+                    tr("wk.dan_s2_done", count=len(stage2_matches))
+                    + (tr("wk.dan_s2_done_series", count=series_only_added) if series_only_added else "")
                 )
 
             # --- Additive Safe Database Commit ---
             total_resolved = len(resolved_records)
             if total_resolved > 0 and self.running:
-                _safe_emit(self.signals.model_loading, f"💾 กำลังบันทึกผลลัพธ์จาก Danbooru ลงฐานข้อมูล ({total_resolved:,} ไฟล์)...")
+                _safe_emit(self.signals.model_loading, tr("wk.dan_saving", count=total_resolved))
                 resolved_paths = [r[0] for r in resolved_records]
                 paths_with_rating = set()
                 for i in range(0, len(resolved_paths), 500):
@@ -4757,8 +4732,8 @@ class DanbooruTagResolverWorker(QRunnable):
                     _safe_emit(self.signals.progress, done, total_resolved, os.path.basename(fp), fps, eta)
                     _safe_emit(
                         self.signals.stage_progress,
-                        "Save DB: บันทึกผลลงฐานข้อมูล",
-                        "ไฟล์",
+                        tr("wk.dan_save_label"),
+                        tr("wk.dan_unit_files"),
                         done,
                         total_resolved,
                         self._calc_overall(0.90 + 0.10 * (done / max(1, total_resolved))),
@@ -4779,12 +4754,12 @@ class DanbooruTagResolverWorker(QRunnable):
 
                 invalidate_tag_stats_cache(self.db_file)
             else:
-                _safe_emit(self.signals.log, "ℹ️ ไม่พบชื่อตัวละครเพิ่มเติมจาก Danbooru สำหรับไฟล์ชุดนี้")
+                _safe_emit(self.signals.log, tr("wk.dan_no_more"))
                 if self.running:
                     _safe_emit(
                         self.signals.stage_progress,
-                        "เสร็จสมบูรณ์",
-                        "ไฟล์",
+                        tr("wk.dan_done_label"),
+                        tr("wk.dan_unit_files"),
                         total_unknown,
                         total_unknown,
                         self._calc_overall(1.0),
@@ -4796,13 +4771,13 @@ class DanbooruTagResolverWorker(QRunnable):
             total_elapsed = time.time() - start_time
             _safe_emit(
                 self.signals.log,
-                f"🎉 Danbooru Tag Resolver เสร็จสิ้น: ระบุตัวละครได้ {total_resolved:,} / {total_unknown:,} ไฟล์ (ใช้เวลา {total_elapsed:.1f} วินาที)"
+                tr("wk.dan_finished", resolved=total_resolved, total=total_unknown, elapsed=total_elapsed)
             )
             return total_resolved, errors, total_elapsed
 
         except Exception as e:
             logging.error(f"DanbooruTagResolverWorker error: {e}")
-            _safe_emit(self.signals.log, f"❌ เกิดข้อผิดพลาดในการค้นหาผ่าน Danbooru: {e}")
+            _safe_emit(self.signals.log, tr("wk.dan_err", err=e))
             return len(resolved_records), errors + 1, time.time() - start_time
         finally:
             if own_client:
@@ -4922,11 +4897,11 @@ class MasterCascadeTagWorker(QRunnable):
                     break
 
         if not WD14Tagger.is_model_installed(chosen_model):
-            _safe_emit(self.signals.log, "⚠️ [Tier 3 AI] ไม่พบโมเดล AI ในเครื่อง กรุณาดาวน์โหลดโมเดลก่อนใช้งาน")
+            _safe_emit(self.signals.log, tr("wk.cas_ai_no_model"))
             return None
 
         meta = get_model_paths(chosen_model)["meta"]
-        _safe_emit(self.signals.model_loading, f"🤖 กำลังโหลด {meta['short_name']} เข้า GPU สำหรับ Tier 3 (โหลดครั้งเดียวใช้ทุก Wave)...")
+        _safe_emit(self.signals.model_loading, tr("wk.cas_ai_loading", name=meta['short_name']))
         try:
             tagger = WD14Tagger(model_key=chosen_model, use_gpu=self.use_gpu, use_fp16=self.use_fp16 if self.use_gpu else False)
             tagger.load_model()
@@ -4946,10 +4921,10 @@ class MasterCascadeTagWorker(QRunnable):
             self._ai_target_dtype = tagger.input_dtype
             het_cap = 8 if len(self._ai_sub_specs) <= 2 else 4
             self._ai_batch_cap = min(self.inference_batch, het_cap) if self._ai_is_heterogeneous else self.inference_batch
-            _safe_emit(self.signals.log, f"✅ [Tier 3 AI] โหลด {meta['short_name']} สำเร็จ ({tagger.active_provider}) — พร้อมสลับทำงานทันทีในทุก Wave")
+            _safe_emit(self.signals.log, tr("wk.cas_ai_loaded", name=meta['short_name'], provider=tagger.active_provider))
             return tagger
         except Exception as e:
-            _safe_emit(self.signals.log, f"❌ [Tier 3 AI] โหลดโมเดลไม่สำเร็จ: {e}")
+            _safe_emit(self.signals.log, tr("wk.cas_ai_fail", err=e))
             return None
 
     def _enrich_unknown_chars_from_title(self, conn, cursor, danbooru_client, local_ips_map, fp, res, now):
@@ -5757,7 +5732,7 @@ class MasterCascadeTagWorker(QRunnable):
             DanbooruTagResolverWorker._ensure_cache_table(cursor_main)
             conn_main.commit()
 
-        mode_desc = "⚡ โหมดเร่งสปีด (3-Lane ขนาน + Pixiv Batch 48 + Wiki/AI)" if self.pixiv_batch_only else "🚀 โหมด 3-Lane ขนานเต็มรูปแบบ (Danbooru || Pixiv Batch 48 + เก็บตก || AI)"
+        mode_desc = tr("wk.cas_mode_fast") if self.pixiv_batch_only else tr("wk.cas_mode_full")
         _safe_emit(self.signals.model_loading, f"{mode_desc}...")
         untagged_files, total_files, already_tagged = self._collect_untagged_files(cursor_main)
         if not self.running:
@@ -5766,11 +5741,10 @@ class MasterCascadeTagWorker(QRunnable):
         total_target_files = len(untagged_files)
         _safe_emit(
             self.signals.log,
-            f"{mode_desc}: พบไฟล์ที่ยังไม่มีแท็ก {total_target_files:,} ไฟล์ "
-            f"(ข้าม {already_tagged:,} ไฟล์ที่มีแท็กแล้ว จากทั้งหมด {total_files:,} ไฟล์)"
+            tr("wk.cas_start", mode=mode_desc, untagged=total_target_files, tagged=already_tagged, total=total_files)
         )
         if total_target_files == 0:
-            _safe_emit(self.signals.log, "✨ ไฟล์ทั้งหมดในขอบเขตมีแท็กครบถ้วนแล้ว!")
+            _safe_emit(self.signals.log, tr("wk.cas_all_tagged"))
             return 0, 0, 0.0
 
         untagged_files.sort(key=lambda p: (os.path.dirname(p), p))
@@ -5790,14 +5764,10 @@ class MasterCascadeTagWorker(QRunnable):
         if local_vocab["characters"] or local_vocab["general"]:
             _safe_emit(
                 self.signals.log,
-                f"📚 โหลดคลังคำศัพท์ Danbooru ในเครื่องแล้ว: ตัวละคร {len(local_vocab['characters']):,} | "
-                f"เรื่อง {len(local_vocab['series']):,} | แท็กทั่วไป {len(local_vocab['general']):,} รายการ (เช็กออฟไลน์ 0ms)"
+                tr("wk.cas_vocab_loaded", chars=len(local_vocab['characters']), series=len(local_vocab['series']), gen=len(local_vocab['general']))
             )
         if gelbooru_active:
-            _safe_emit(
-                self.signals.log,
-                "🟦 [Tier 1B Gelbooru] ตรวจพบ Gelbooru API Key — เปิดใช้งานสายค้นหา MD5 ความเร็วสูง (~7 req/s) ดักจับภาพ R-18 ก่อนส่งต่อ Pixiv!"
-            )
+            _safe_emit(self.signals.log, tr("wk.cas_gel_on"))
         fetch_single_fn = self._pixiv_fetcher if self._pixiv_fetcher is not None else fetch_pixiv_public_illust_tags
         fetch_batch_fn = self._pixiv_batch_fetcher if self._pixiv_batch_fetcher is not None else fetch_pixiv_artist_illusts_batch
         d_min, d_max = self.pixiv_delay_range
@@ -5978,8 +5948,7 @@ class MasterCascadeTagWorker(QRunnable):
             pre_cached_pixiv_groups = _group_missed_by_artist(cached_empty_missed)
             _safe_emit(
                 self.signals.log,
-                f"⚡ แยกคิวขนาน 3 สาย: Danbooru ใหม่ {len(uncached_dan_ids):,} IDs || "
-                f"คิว Pixiv รอเก็บตกทันที {len(cached_empty_missed):,} IDs || ไฟล์ไม่มีเลข Pixiv {len(non_pixiv_files):,} ไฟล์"
+                tr("wk.cas_queues", dan=len(uncached_dan_ids), px=len(cached_empty_missed), nonpx=len(non_pixiv_files))
             )
 
             # Unbounded queues ensure upstream lanes NEVER stall behind downstream pacing
@@ -6033,7 +6002,7 @@ class MasterCascadeTagWorker(QRunnable):
                             gb_part = f" | Gelbooru: {t1b:,}" if gelbooru_active else ""
                             _safe_emit(
                                 self.signals.log,
-                                f"🌐 [Lane 1 Danbooru] ชุด {b_idx}/{total_batches} | Danbooru: {t1:,}{gb_part} | Pixiv: {t2:,} | AI: {t3:,} ({min(proc, total_target_files):,}/{total_target_files:,})"
+                                tr("wk.cas_l1_log", idx=b_idx, tot=total_batches, t1=t1, gb=gb_part, t2=t2, t3=t3, proc=min(proc, total_target_files), total=total_target_files)
                             )
                 except Exception as e:
                     with self._stat_lock:
@@ -6072,7 +6041,7 @@ class MasterCascadeTagWorker(QRunnable):
                             gb_auth_warned = True
                             _safe_emit(
                                 self.signals.log,
-                                f"⚠️ [Lane 1B Gelbooru] {gelbooru_client.auth_error_msg or 'API Key ไม่ถูกต้อง'} — ส่งต่อสาย Pixiv/AI อัตโนมัติ"
+                                tr("wk.cas_l1b_auth", msg=gelbooru_client.auth_error_msg or tr("wk.cas_l1b_auth_default"))
                             )
                         _put_safe(pixiv_queue, (aid, items_list))
                         return
@@ -6129,7 +6098,7 @@ class MasterCascadeTagWorker(QRunnable):
                             gb_auth_warned = True
                             _safe_emit(
                                 self.signals.log,
-                                f"⚠️ [Lane 1B Gelbooru] {gelbooru_client.auth_error_msg or 'API Key ไม่ถูกต้อง'} — ส่งต่อสาย Pixiv/AI อัตโนมัติ"
+                                tr("wk.cas_l1b_auth", msg=gelbooru_client.auth_error_msg or tr("wk.cas_l1b_auth_default"))
                             )
                         to_save_gb = {}
                         for m in uncached_md5s:
@@ -6196,7 +6165,7 @@ class MasterCascadeTagWorker(QRunnable):
                             t1, t1b, t2, t3, proc = counters["t1"], counters["t1b"], counters["t2"], counters["t3"], counters["processed"]
                         _safe_emit(
                             self.signals.log,
-                            f"🟦 [Lane 1B Gelbooru] ตรวจ MD5 แล้ว {gb_checked:,} ไฟล์ | เจอ: {t1b:,} | Danbooru: {t1:,} | Pixiv: {t2:,} | AI: {t3:,} ({min(proc, total_target_files):,}/{total_target_files:,})"
+                            tr("wk.cas_l1b_log", checked=gb_checked, t1b=t1b, t1=t1, t2=t2, t3=t3, proc=min(proc, total_target_files), total=total_target_files)
                         )
 
                 try:
@@ -6269,15 +6238,11 @@ class MasterCascadeTagWorker(QRunnable):
                     wait_s = min(120.0, 30.0 * (2 ** (consecutive_429 - 1)))
                     _safe_emit(
                         self.signals.log,
-                        f"⚠️ [{label}] จำกัดความเร็ว (HTTP {http_status}) ครั้งที่ {consecutive_429}/3 — "
-                        f"พัก {int(wait_s)} วิ และลดสปีดอัตโนมัติ (×{pace_mult:.2f}) เพื่อกัน 429 ซ้ำ..."
+                        tr("wk.cas_l2_rl", label=label, code=http_status, cnt=consecutive_429, wait=int(wait_s), mult=pace_mult)
                     )
                     if consecutive_429 >= 3:
                         counters["px_ratelimited"] = True
-                        _safe_emit(
-                            self.signals.log,
-                            "🛑 [Lane 2 Pixiv] ติด 429 ติดต่อกัน 3 ครั้ง — หยุดสาย Pixiv ชั่วคราวอย่างปลอดภัย (Danbooru และงานที่แคชแล้วถูกบันทึกครบ)"
-                        )
+                        _safe_emit(self.signals.log, tr("wk.cas_l2_rl_stop"))
                         return False
                     self._interruptible_sleep(wait_s)
                     return True
@@ -6393,7 +6358,7 @@ class MasterCascadeTagWorker(QRunnable):
                                 counters["px_deleted_artist_skipped"] += len(skip_fps)
                             _safe_emit(
                                 self.signals.log,
-                                f"⏭️ [Lane 2 Pixiv] ศิลปิน {artist_id} ลบบัญชีแล้ว (404) — ข้าม {len(all_uncached):,} IDs ส่งเข้า AI + ชื่อไฟล์ทันที"
+                                tr("wk.cas_l2_deleted", aid=artist_id, cnt=len(all_uncached))
                             )
                             if skip_fps:
                                 _put_safe(ai_queue, skip_fps)
@@ -6445,8 +6410,7 @@ class MasterCascadeTagWorker(QRunnable):
                             t1, t2, t3 = counters["t1"], counters["t2"], counters["t3"]
                         _safe_emit(
                             self.signals.log,
-                            f"📦 [Lane 2A Pixiv Batch] กวาดชุดเหมาศิลปินแล้ว {batch_req_cnt:,} กลุ่ม (×{pace_mult:.2f}) | "
-                            f"Danbooru: {t1:,} | Pixiv: {t2:,} | AI: {t3:,} | รอเก็บตก R-18: {len(deferred_single_items):,} IDs"
+                            tr("wk.cas_l2a_log", batches=batch_req_cnt, mult=pace_mult, t1=t1, t2=t2, t3=t3, def_cnt=len(deferred_single_items))
                         )
 
                 def _fetch_single_item(artist_id, iid, fps):
@@ -6556,7 +6520,7 @@ class MasterCascadeTagWorker(QRunnable):
                             total_def = len(deferred_single_items)
                             _safe_emit(
                                 self.signals.log,
-                                f"🔄 [Lane 2 Pixiv] กวาดชุดเหมา 48 ID ครบทุกศิลปินแล้ว — เริ่มเก็บตกงาน R-18 / รายชิ้นจาก Pixiv อีก {total_def:,} IDs (ไม่ใช้ Cookie | Adaptive ×{pace_mult:.2f})..."
+                                tr("wk.cas_l2c_start", tot=total_def, mult=pace_mult)
                             )
                             done_def = 0
                             while deferred_single_items and self.running and not counters["px_ratelimited"]:
@@ -6569,7 +6533,7 @@ class MasterCascadeTagWorker(QRunnable):
                                         t1, t2, t3, proc = counters["t1"], counters["t2"], counters["t3"], counters["processed"]
                                     _safe_emit(
                                         self.signals.log,
-                                        f"🔍 [Lane 2 Pixiv R-18] เก็บตกแล้ว {done_def:,}/{total_def:,} IDs (×{pace_mult:.2f}) | Danbooru: {t1:,} | Pixiv: {t2:,} | AI: {t3:,} ({min(proc, total_target_files):,}/{total_target_files:,})"
+                                        tr("wk.cas_l2c_log", done=done_def, tot=total_def, mult=pace_mult, t1=t1, t2=t2, t3=t3, proc=min(proc, total_target_files), total=total_target_files)
                                     )
                             if deferred_single_items and self.running and counters["px_ratelimited"]:
                                 skip_fps = [fp for _, _, fps in deferred_single_items for fp in fps]
@@ -6749,8 +6713,7 @@ class MasterCascadeTagWorker(QRunnable):
             gb_summary = f" | Gelbooru {counters['t1b']:,}" if (gelbooru_active or counters["t1b"] > 0) else ""
             _safe_emit(
                 self.signals.log,
-                f"🎉 3-Lane Parallel เสร็จสิ้น: Danbooru {counters['t1']:,}{gb_summary} | Pixiv {counters['t2']:,} (Batch 48 ฮิต {counters['px_batch_hits']:,} ID) | AI {counters['t3']:,} ไฟล์ "
-                f"(รวม {total_tagged:,} ไฟล์ ใน {total_elapsed:.1f} วินาที)"
+                tr("wk.cas_finished", t1=counters['t1'], gb=gb_summary, t2=counters['t2'], bhits=counters['px_batch_hits'], t3=counters['t3'], tot=total_tagged, elapsed=total_elapsed)
             )
             return total_tagged, counters["errors"], total_elapsed
         finally:
@@ -7112,7 +7075,7 @@ class CorruptScannerWorker(QRunnable):
         try:
             sz = os.path.getsize(path)
             if sz == 0:
-                return "Empty file (0 bytes)"
+                return tr("corrupt.prob_empty")
             ext = os.path.splitext(path)[1].lower()
             if ext in (EXT_IMG | EXT_GIF):
                 with Image.open(path) as im:
@@ -7123,7 +7086,7 @@ class CorruptScannerWorker(QRunnable):
                 with zipfile.ZipFile(path, "r") as z:
                     bad_member = z.testzip()
                     if bad_member:
-                        return f"Bad ZIP member CRC: {bad_member}"
+                        return tr("corrupt.prob_zip", member=bad_member)
             elif ext in EXT_VID:
                 if _CV2_AVAILABLE and _cv2 is not None:
                     cap = _cv2.VideoCapture(path)
@@ -7132,7 +7095,7 @@ class CorruptScannerWorker(QRunnable):
                     finally:
                         cap.release()
                     if not ok:
-                        return "Video unreadable (failed to read first frame)"
+                        return tr("corrupt.prob_video")
         except Exception as e:
             return f"{type(e).__name__}: {str(e)[:120]}"
         return None

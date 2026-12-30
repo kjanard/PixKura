@@ -8,6 +8,7 @@ from PyQt6.QtCore import Qt, pyqtSignal, pyqtSlot, QThread, QRectF, QTimer
 from PyQt6.QtGui import QColor, QPainter, QPainterPath, QBrush
 
 from config import DB_FILE
+from i18n import tr
 from database import get_dashboard_analytics
 from utils import format_size
 from components import MinimizableDialog, DuplicateFinderDialog, DatasetExporterDialog, FlowLayout, LoadingOverlay
@@ -149,7 +150,7 @@ class DashboardDialog(MinimizableDialog):
         self._builder_tokens = []
         self._tag_cloud_mode = "ALL"  # 'ALL' | 'CUSTOM'
 
-        self.setWindowTitle("📊 Library Visual Dashboard & Analytics (สถิติคลังภาพ)")
+        self.setWindowTitle(tr("dash.title"))
         self.resize(1060, 790)
         self.setStyleSheet("""
             QDialog {
@@ -238,28 +239,26 @@ class DashboardDialog(MinimizableDialog):
 
         title_box = QVBoxLayout()
         title_box.setSpacing(2)
-        lbl_title = QLabel("📊 Library Visual Dashboard & Analytics")
+        lbl_title = QLabel(tr("dash.banner_title"))
         lbl_title.setStyleSheet("font-size: 17px; font-weight: bold; color: #93c5fd;")
-        lbl_sub = QLabel(
-            "วิเคราะห์สถิติคลังภาพ Pixiv ครบทุกมิติ — ตัวละคร ซีรีส์ ศิลปิน พื้นที่จัดเก็บ และตัวช่วยผสมแท็กค้นหา"
-        )
+        lbl_sub = QLabel(tr("dash.banner_sub"))
         lbl_sub.setStyleSheet("font-size: 12px; color: #9ca3af;")
         title_box.addWidget(lbl_title)
         title_box.addWidget(lbl_sub)
         h_layout.addLayout(title_box, 1)
 
-        self.btn_duplicates = QPushButton("🔍 Duplicates")
-        self.btn_duplicates.setToolTip("Find Duplicate or Similar Artworks (dHash)")
+        self.btn_duplicates = QPushButton(tr("dash.btn_duplicates"))
+        self.btn_duplicates.setToolTip(tr("dash.btn_duplicates_tip"))
         self.btn_duplicates.clicked.connect(self.open_duplicate_finder)
         h_layout.addWidget(self.btn_duplicates)
 
-        self.btn_export_ds = QPushButton("📦 Export Dataset")
-        self.btn_export_ds.setToolTip("Export Artworks + .txt Captions for LoRA / Colab")
+        self.btn_export_ds = QPushButton(tr("dash.btn_export"))
+        self.btn_export_ds.setToolTip(tr("dash.btn_export_tip"))
         self.btn_export_ds.clicked.connect(self.open_dataset_exporter)
         h_layout.addWidget(self.btn_export_ds)
 
-        self.btn_refresh = QPushButton("🔄 Refresh")
-        self.btn_refresh.setToolTip("Recompute fresh analytics from SQLite")
+        self.btn_refresh = QPushButton(tr("dash.btn_refresh"))
+        self.btn_refresh.setToolTip(tr("dash.btn_refresh_tip"))
         self.btn_refresh.clicked.connect(lambda: self.load_data(force_refresh=True))
         h_layout.addWidget(self.btn_refresh)
         layout.addWidget(header_card)
@@ -268,11 +267,11 @@ class DashboardDialog(MinimizableDialog):
         kpi_row = QHBoxLayout()
         kpi_row.setSpacing(10)
 
-        self.card_files = self.create_kpi_card("📁 Total Artworks", "0", "0 Folders", "#f9fafb", lambda: self.tabs.setCurrentIndex(1))
-        self.card_storage = self.create_kpi_card("💾 Total Storage", "0 B", "⭐ 0 Favs | 🎨 0 OC", "#38bdf8", lambda: self.tabs.setCurrentIndex(3))
-        self.card_tagged = self.create_kpi_card("🤖 AI Tagged", "0", "0% Coverage", "#a78bfa", lambda: self.tabs.setCurrentIndex(3))
-        self.card_sfw = self.create_kpi_card("🟢 SFW Safe Art", "0", "0% Safe", "#34d399", lambda: self.handle_item_click("rating:sfw"))
-        self.card_nsfw = self.create_kpi_card("🔞 NSFW (18+)", "0", "0% Adult", "#f87171", lambda: self.handle_item_click("rating:nsfw"))
+        self.card_files = self.create_kpi_card(tr("dash.kpi_files"), "0", tr("dash.kpi_files_sub_init"), "#f9fafb", lambda: self.tabs.setCurrentIndex(1))
+        self.card_storage = self.create_kpi_card(tr("dash.kpi_storage"), "0 B", tr("dash.kpi_storage_sub", favs=0, oc=0), "#38bdf8", lambda: self.tabs.setCurrentIndex(3))
+        self.card_tagged = self.create_kpi_card(tr("dash.kpi_tagged"), "0", tr("dash.kpi_tagged_sub", pct=0.0), "#a78bfa", lambda: self.tabs.setCurrentIndex(3))
+        self.card_sfw = self.create_kpi_card(tr("dash.kpi_sfw"), "0", tr("dash.kpi_sfw_sub_init"), "#34d399", lambda: self.handle_item_click("rating:sfw"))
+        self.card_nsfw = self.create_kpi_card(tr("dash.kpi_nsfw"), "0", tr("dash.kpi_nsfw_sub_init"), "#f87171", lambda: self.handle_item_click("rating:nsfw"))
 
         for c in (self.card_files, self.card_storage, self.card_tagged, self.card_sfw, self.card_nsfw):
             kpi_row.addWidget(c['frame'], 1)
@@ -282,9 +281,9 @@ class DashboardDialog(MinimizableDialog):
         safety_box = QVBoxLayout()
         safety_box.setSpacing(4)
         safety_header = QHBoxLayout()
-        safety_title = QLabel("🛡️ Content Safety Ratio (🟢 General / ⚠️ Sensitive / 🔞 NSFW)")
+        safety_title = QLabel(tr("dash.safety_title"))
         safety_title.setStyleSheet("font-size: 12px; font-weight: bold; color: #d1d5db;")
-        self.lbl_safety_ratio = QLabel("Loading...")
+        self.lbl_safety_ratio = QLabel(tr("common.loading"))
         self.lbl_safety_ratio.setStyleSheet("font-size: 11px; color: #9ca3af;")
         safety_header.addWidget(safety_title)
         safety_header.addStretch()
@@ -300,19 +299,19 @@ class DashboardDialog(MinimizableDialog):
 
         self.tab_chars = QWidget()
         self.setup_characters_tab()
-        self.tabs.addTab(self.tab_chars, "🏆 Characters && Series")
+        self.tabs.addTab(self.tab_chars, tr("dash.tab_chars"))
 
         self.tab_artists = QWidget()
         self.setup_artists_tab()
-        self.tabs.addTab(self.tab_artists, "🎨 Top Artists")
+        self.tabs.addTab(self.tab_artists, tr("dash.tab_artists"))
 
         self.tab_tags = QWidget()
         self.setup_tag_cloud_tab()
-        self.tabs.addTab(self.tab_tags, "☁️ Tag Cloud")
+        self.tabs.addTab(self.tab_tags, tr("dash.tab_cloud"))
 
         self.tab_storage = QWidget()
         self.setup_storage_tab()
-        self.tabs.addTab(self.tab_storage, "💾 Storage && Health")
+        self.tabs.addTab(self.tab_storage, tr("dash.tab_storage"))
 
         layout.addWidget(self.tabs, 1)
 
@@ -328,11 +327,9 @@ class DashboardDialog(MinimizableDialog):
 
         b_top = QHBoxLayout()
         b_top.setSpacing(8)
-        self.btn_multi_mode = QPushButton("➕ ผสมหลายแท็ก (Multi-Tag)")
+        self.btn_multi_mode = QPushButton(tr("dash.builder_multi"))
         self.btn_multi_mode.setCheckable(True)
-        self.btn_multi_mode.setToolTip(
-            "เปิดโหมดนี้ (หรือกด Ctrl+คลิก) เพื่อจิ้มเลือกผสมหลายแท็ก/ตัวละคร/เรตติ้งก่อนกดค้นหาทีเดียว"
-        )
+        self.btn_multi_mode.setToolTip(tr("dash.builder_multi_tip"))
         self.btn_multi_mode.setStyleSheet(
             "QPushButton { background-color: #1f2232; border: 1px solid #374151; border-radius: 6px; padding: 4px 10px; font-size: 12px; font-weight: 600; color: #d1d5db; }"
             "QPushButton:hover { border-color: #3b82f6; color: #ffffff; }"
@@ -340,17 +337,17 @@ class DashboardDialog(MinimizableDialog):
         )
         b_top.addWidget(self.btn_multi_mode)
 
-        self.lbl_builder_hint = QLabel("💡 คลิกปกติ = ค้นหาทันที • Ctrl+คลิก (หรือเปิดโหมดผสม) = เพิ่มลงตะกร้าค้นหา")
+        self.lbl_builder_hint = QLabel(tr("dash.builder_lbl"))
         self.lbl_builder_hint.setStyleSheet("font-size: 11px; color: #9ca3af;")
         b_top.addWidget(self.lbl_builder_hint, 1)
 
-        self.btn_clear_builder = QPushButton("🗑️ ล้าง")
+        self.btn_clear_builder = QPushButton(tr("dash.builder_clear"))
         self.btn_clear_builder.setStyleSheet("padding: 4px 10px; font-size: 12px;")
         self.btn_clear_builder.setVisible(False)
         self.btn_clear_builder.clicked.connect(self.clear_query_builder)
         b_top.addWidget(self.btn_clear_builder)
 
-        self.btn_run_builder = QPushButton("🔎 ค้นหาชุดนี้ (0)")
+        self.btn_run_builder = QPushButton(tr("dash.builder_run", count=0))
         self.btn_run_builder.setStyleSheet(
             "QPushButton { background-color: #2563eb; border: 1px solid #60a5fa; border-radius: 6px; padding: 4px 12px; color: #ffffff; font-size: 12px; font-weight: bold; }"
             "QPushButton:hover { background-color: #3b82f6; }"
@@ -387,7 +384,7 @@ class DashboardDialog(MinimizableDialog):
         footer.addWidget(btn_view_nsfw)
 
         footer.addStretch()
-        btn_close = QPushButton("ปิดหน้าต่าง")
+        btn_close = QPushButton(tr("dash.btn_close"))
         btn_close.clicked.connect(self.accept)
         footer.addWidget(btn_close)
         layout.addLayout(footer)
@@ -421,7 +418,7 @@ class DashboardDialog(MinimizableDialog):
 
         self.search_chars_input = QLineEdit()
         self.search_chars_input.setProperty("class", "dash-search")
-        self.search_chars_input.setPlaceholderText("🔍 กรองชื่อตัวละครหรือซีรีส์ (Top 150 Characters / Top 100 Series)...")
+        self.search_chars_input.setPlaceholderText(tr("dash.search_chars_ph"))
         self.search_chars_input.textChanged.connect(self._render_chars_and_series)
         outer.addWidget(self.search_chars_input)
 
@@ -429,7 +426,7 @@ class DashboardDialog(MinimizableDialog):
         cols.setSpacing(14)
 
         col_chars = QVBoxLayout()
-        self.lbl_chars_hdr = QLabel("👤 Top Characters")
+        self.lbl_chars_hdr = QLabel(tr("dash.hdr_chars_init"))
         self.lbl_chars_hdr.setStyleSheet("font-size: 13px; font-weight: bold; color: #60a5fa;")
         col_chars.addWidget(self.lbl_chars_hdr)
         scroll_c = QScrollArea()
@@ -445,7 +442,7 @@ class DashboardDialog(MinimizableDialog):
         cols.addLayout(col_chars, 3)
 
         col_series = QVBoxLayout()
-        self.lbl_series_hdr = QLabel("📚 Top Series / Copyright")
+        self.lbl_series_hdr = QLabel(tr("dash.hdr_series_init"))
         self.lbl_series_hdr.setStyleSheet("font-size: 13px; font-weight: bold; color: #a78bfa;")
         col_series.addWidget(self.lbl_series_hdr)
         scroll_s = QScrollArea()
@@ -471,7 +468,7 @@ class DashboardDialog(MinimizableDialog):
         top = QHBoxLayout()
         self.search_artists_input = QLineEdit()
         self.search_artists_input.setProperty("class", "dash-search")
-        self.search_artists_input.setPlaceholderText("🔍 กรองชื่อศิลปินหรือ Artist ID (Top 100 ศิลปินที่มีภาพมากที่สุด)...")
+        self.search_artists_input.setPlaceholderText(tr("dash.search_artists_ph"))
         self.search_artists_input.textChanged.connect(self._render_artists)
         top.addWidget(self.search_artists_input, 1)
         self.lbl_artists_count = QLabel("")
@@ -499,17 +496,17 @@ class DashboardDialog(MinimizableDialog):
         top.setSpacing(8)
         self.search_tags_input = QLineEdit()
         self.search_tags_input.setProperty("class", "dash-search")
-        self.search_tags_input.setPlaceholderText("🔍 กรองแท็ก (Top 200 General Tags / Custom Tags)...")
+        self.search_tags_input.setPlaceholderText(tr("dash.search_tags_ph"))
         self.search_tags_input.textChanged.connect(self._render_tag_cloud)
         top.addWidget(self.search_tags_input, 1)
 
-        self.btn_cloud_all = QPushButton("☁️ All Tags")
+        self.btn_cloud_all = QPushButton(tr("dash.btn_cloud_all"))
         self.btn_cloud_all.setCheckable(True)
         self.btn_cloud_all.setChecked(True)
         self.btn_cloud_all.clicked.connect(lambda: self._set_tag_cloud_mode("ALL"))
         top.addWidget(self.btn_cloud_all)
 
-        self.btn_cloud_custom = QPushButton("⭐ Custom Tags")
+        self.btn_cloud_custom = QPushButton(tr("dash.btn_cloud_custom"))
         self.btn_cloud_custom.setCheckable(True)
         self.btn_cloud_custom.clicked.connect(lambda: self._set_tag_cloud_mode("CUSTOM"))
         top.addWidget(self.btn_cloud_custom)
@@ -538,23 +535,23 @@ class DashboardDialog(MinimizableDialog):
         # Left: Media Type Cards + File Extension Storage Breakdown
         left_col = QVBoxLayout()
         left_col.setSpacing(8)
-        lbl_m = QLabel("💾 พื้นที่จัดเก็บและประเภทไฟล์ (Media & Storage Breakdown)")
+        lbl_m = QLabel(tr("dash.storage_hdr"))
         lbl_m.setStyleSheet("font-size: 13px; font-weight: bold; color: #38bdf8;")
         left_col.addWidget(lbl_m)
 
         media_grid = QGridLayout()
         media_grid.setSpacing(8)
-        self.mcard_images = self.create_kpi_card("🖼️ Images", "0", "0 B", "#60a5fa", lambda: self.handle_item_click("type:image"))
-        self.mcard_gifs = self.create_kpi_card("🎞️ GIFs", "0", "0 B", "#34d399", lambda: self.handle_item_click("type:gif"))
-        self.mcard_videos = self.create_kpi_card("🎬 Videos", "0", "0 B", "#f87171", lambda: self.handle_item_click("type:video"))
-        self.mcard_ugoira = self.create_kpi_card("📦 Ugoira (.zip)", "0", "0 B", "#c084fc", lambda: self.handle_item_click("type:ugoira"))
+        self.mcard_images = self.create_kpi_card(tr("dash.mcard_images"), "0", "0 B", "#60a5fa", lambda: self.handle_item_click("type:image"))
+        self.mcard_gifs = self.create_kpi_card(tr("dash.mcard_gifs"), "0", "0 B", "#34d399", lambda: self.handle_item_click("type:gif"))
+        self.mcard_videos = self.create_kpi_card(tr("dash.mcard_videos"), "0", "0 B", "#f87171", lambda: self.handle_item_click("type:video"))
+        self.mcard_ugoira = self.create_kpi_card(tr("dash.mcard_ugoira"), "0", "0 B", "#c084fc", lambda: self.handle_item_click("type:ugoira"))
         media_grid.addWidget(self.mcard_images['frame'], 0, 0)
         media_grid.addWidget(self.mcard_gifs['frame'], 0, 1)
         media_grid.addWidget(self.mcard_videos['frame'], 1, 0)
         media_grid.addWidget(self.mcard_ugoira['frame'], 1, 1)
         left_col.addLayout(media_grid)
 
-        lbl_ext = QLabel("📂 แยกตามนามสกุลไฟล์ (เรียงตามขนาดพื้นที่):")
+        lbl_ext = QLabel(tr("dash.ext_hdr"))
         lbl_ext.setStyleSheet("font-size: 12px; font-weight: bold; color: #9ca3af; margin-top: 6px;")
         left_col.addWidget(lbl_ext)
 
@@ -573,7 +570,7 @@ class DashboardDialog(MinimizableDialog):
         # Right: 4-Level Safety Breakdown & Tag Coverage Health
         right_col = QVBoxLayout()
         right_col.setSpacing(8)
-        lbl_r = QLabel("🛡️ สัดส่วนเรตติ้งละเอียด 4 ระดับ (คลิกเพื่อดูแต่ละระดับ)")
+        lbl_r = QLabel(tr("dash.health_hdr"))
         lbl_r.setStyleSheet("font-size: 13px; font-weight: bold; color: #fbbf24;")
         right_col.addWidget(lbl_r)
 
@@ -584,11 +581,7 @@ class DashboardDialog(MinimizableDialog):
         self.layout_ratings.setSpacing(8)
         right_col.addWidget(self.widget_ratings)
 
-        lbl_h = QLabel("🩺 สุขภาพฐานข้อมูลแท็ก (Tag Library Health)")
-        lbl_h.setStyleSheet("font-size: 13px; font-weight: bold; color: #34d399; margin-top: 10px;")
-        right_col.addWidget(lbl_h)
-
-        self.lbl_health_summary = QLabel("Loading...")
+        self.lbl_health_summary = QLabel(tr("common.loading"))
         self.lbl_health_summary.setWordWrap(True)
         self.lbl_health_summary.setStyleSheet(
             "background-color: #181b26; border: 1px solid #2b3248; border-radius: 8px; "
@@ -601,7 +594,7 @@ class DashboardDialog(MinimizableDialog):
     def _update_loading_elapsed(self):
         if self.loading_overlay.isVisible():
             sec = int(max(0, time.monotonic() - self._load_started_at))
-            self.loading_overlay.label.setText(f"📊 กำลังวิเคราะห์สถิติคลังภาพจากฐานข้อมูล... ({sec} วิ)")
+            self.loading_overlay.label.setText(tr("dash.loading_text", sec=sec))
 
     # --- Data Loading ---
     def load_data(self, force_refresh: bool = False):
@@ -612,11 +605,11 @@ class DashboardDialog(MinimizableDialog):
             self.on_data_loaded(dict(_DASHBOARD_ANALYTICS_CACHE[self.db_file]))
             return
         self.btn_refresh.setEnabled(False)
-        self.btn_refresh.setText("⏳ Loading...")
+        self.btn_refresh.setText(tr("dash.btn_loading"))
         self._load_started_at = time.monotonic()
         self.loading_overlay.start(
-            "📊 กำลังวิเคราะห์สถิติคลังภาพจากฐานข้อมูล...",
-            sub_text="ครั้งแรกอาจใช้เวลาสักครู่สำหรับคลังขนาดใหญ่ — รอบถัดไปเปิดทันที 0ms",
+            tr("dash.loading_text", sec=0),
+            sub_text=tr("dash.loading_sub"),
         )
         self._load_elapsed_timer.start()
         self.worker = AnalyticsWorker(self.db_file, force_refresh=force_refresh)
@@ -630,7 +623,7 @@ class DashboardDialog(MinimizableDialog):
             self.loading_overlay.stop()
         self._data = data or {}
         self.btn_refresh.setEnabled(True)
-        self.btn_refresh.setText("🔄 Refresh")
+        self.btn_refresh.setText(tr("dash.btn_refresh"))
 
         tot_files = self._data.get("total_files", 0)
         tot_folders = self._data.get("total_folders", 0)
@@ -643,21 +636,21 @@ class DashboardDialog(MinimizableDialog):
         rb = self._data.get("rating_breakdown") or {}
 
         self.card_files['val'].setText(f"{tot_files:,}")
-        self.card_files['sub'].setText(f"{tot_folders:,} Artist Folders")
+        self.card_files['sub'].setText(tr("dash.kpi_files_sub", count=tot_folders))
 
         self.card_storage['val'].setText(format_size(tot_bytes))
-        self.card_storage['sub'].setText(f"⭐ {favs:,} Favs | 🎨 {oc_cnt:,} OC")
+        self.card_storage['sub'].setText(tr("dash.kpi_storage_sub", favs=favs, oc=oc_cnt))
 
         coverage = min(100.0, (tagged / tot_files * 100.0)) if tot_files > 0 else 0.0
         self.card_tagged['val'].setText(f"{tagged:,}")
-        self.card_tagged['sub'].setText(f"{coverage:.1f}% Coverage")
+        self.card_tagged['sub'].setText(tr("dash.kpi_tagged_sub", pct=coverage))
 
         sfw_pct = (sfw / tagged * 100.0) if tagged > 0 else 0.0
         nsfw_pct = (nsfw / tagged * 100.0) if tagged > 0 else 0.0
         self.card_sfw['val'].setText(f"{sfw:,}")
-        self.card_sfw['sub'].setText(f"{sfw_pct:.1f}% Safe Art")
+        self.card_sfw['sub'].setText(tr("dash.kpi_sfw_sub", pct=sfw_pct))
         self.card_nsfw['val'].setText(f"{nsfw:,}")
-        self.card_nsfw['sub'].setText(f"{nsfw_pct:.1f}% Adult Art")
+        self.card_nsfw['sub'].setText(tr("dash.kpi_nsfw_sub", pct=nsfw_pct))
 
         # 3-Color Safety Bar (General / Sensitive / NSFW)
         gen_c = rb.get("general", 0)
@@ -668,9 +661,7 @@ class DashboardDialog(MinimizableDialog):
         tot_r = max(1, gen_c + sens_c + nsfw_r)
         self.safety_bar.set_counts(gen_c, sens_c, nsfw_r)
         self.lbl_safety_ratio.setText(
-            f"🟢 General: {gen_c:,} ({gen_c/tot_r*100:.1f}%)  |  "
-            f"⚠️ Sensitive: {sens_c:,} ({sens_c/tot_r*100:.1f}%)  |  "
-            f"🔞 NSFW: {nsfw_r:,} ({nsfw_r/tot_r*100:.1f}%)"
+            tr("dash.safety_ratio", gen=gen_c, gp=gen_c/tot_r*100, sens=sens_c, sp=sens_c/tot_r*100, nsfw=nsfw_r, np=nsfw_r/tot_r*100)
         )
 
         self._render_chars_and_series()
@@ -722,7 +713,7 @@ class DashboardDialog(MinimizableDialog):
             (r, n, c) for r, (n, c) in enumerate(all_chars, 1)
             if not kw or kw in n.lower() or kw in n.replace("_", " ").lower()
         ]
-        self.lbl_chars_hdr.setText(f"👤 Top Characters ({len(filtered_chars)}/{len(all_chars)})")
+        self.lbl_chars_hdr.setText(tr("dash.hdr_chars", shown=len(filtered_chars), total=len(all_chars)))
         max_c = all_chars[0][1] if all_chars else 1
         for rank, c_name, cnt in filtered_chars[:100]:
             disp = c_name.replace("_", " ").title()
@@ -730,7 +721,7 @@ class DashboardDialog(MinimizableDialog):
                 self._make_rank_row(rank, disp, f"char:{c_name}", cnt, max_c, "#3b82f6", "#1d2233", "#93c5fd")
             )
         if not filtered_chars:
-            lbl = QLabel("ไม่พบตัวละครที่ตรงกับคำค้นหา" if kw else "ยังไม่มีข้อมูลตัวละคร")
+            lbl = QLabel(tr("dash.empty_chars_kw") if kw else tr("dash.empty_chars"))
             lbl.setStyleSheet("color: #6b7280; padding: 10px;")
             self.layout_chars.addWidget(lbl)
         self.layout_chars.addStretch()
@@ -741,7 +732,7 @@ class DashboardDialog(MinimizableDialog):
             (r, n, c) for r, (n, c) in enumerate(all_series, 1)
             if not kw or kw in n.lower() or kw in n.replace("_", " ").lower()
         ]
-        self.lbl_series_hdr.setText(f"📚 Top Series ({len(filtered_series)}/{len(all_series)})")
+        self.lbl_series_hdr.setText(tr("dash.hdr_series", shown=len(filtered_series), total=len(all_series)))
         max_s = all_series[0][1] if all_series else 1
         for rank, s_name, cnt in filtered_series[:80]:
             disp = s_name.replace("_", " ").title()
@@ -749,7 +740,7 @@ class DashboardDialog(MinimizableDialog):
                 self._make_rank_row(rank, disp, f"series:{s_name}", cnt, max_s, "#8b5cf6", "#231d36", "#d8b4fe")
             )
         if not filtered_series:
-            lbl = QLabel("ไม่พบซีรีส์ที่ตรงกับคำค้นหา" if kw else "ยังไม่มีข้อมูลซีรีส์")
+            lbl = QLabel(tr("dash.empty_series_kw") if kw else tr("dash.empty_series"))
             lbl.setStyleSheet("color: #6b7280; padding: 10px;")
             self.layout_series.addWidget(lbl)
         self.layout_series.addStretch()
@@ -763,7 +754,7 @@ class DashboardDialog(MinimizableDialog):
             (r, aid, name, cnt) for r, (aid, name, cnt) in enumerate(all_artists, 1)
             if not kw or kw in str(aid).lower() or kw in str(name).lower()
         ]
-        self.lbl_artists_count.setText(f"แสดง {len(filtered)} / {len(all_artists)} ศิลปิน")
+        self.lbl_artists_count.setText(tr("dash.artists_count", shown=len(filtered), total=len(all_artists)))
         max_a = all_artists[0][2] if all_artists else 1
 
         for idx, (rank, aid, name, cnt) in enumerate(filtered):
@@ -773,7 +764,7 @@ class DashboardDialog(MinimizableDialog):
             self.layout_artists.addWidget(row_w, idx // 2, idx % 2)
 
         if not filtered:
-            lbl = QLabel("ไม่พบศิลปินที่ตรงกับคำค้นหา" if kw else "ยังไม่มีข้อมูลศิลปิน")
+            lbl = QLabel(tr("dash.empty_artists_kw") if kw else tr("dash.empty_artists"))
             lbl.setStyleSheet("color: #6b7280; padding: 14px;")
             self.layout_artists.addWidget(lbl, 0, 0)
 
@@ -822,7 +813,7 @@ class DashboardDialog(MinimizableDialog):
             self.layout_cloud.addWidget(btn)
 
         if not filtered:
-            lbl = QLabel("ไม่พบแท็กที่ตรงกับคำค้นหา" if kw else "ยังไม่มีแท็กในหมวดนี้", self.widget_cloud)
+            lbl = QLabel(tr("dash.empty_tags_kw") if kw else tr("dash.empty_tags"), self.widget_cloud)
             lbl.setStyleSheet("color: #6b7280; padding: 12px;")
             self.layout_cloud.addWidget(lbl)
 
@@ -867,7 +858,7 @@ class DashboardDialog(MinimizableDialog):
             )
             rl.addWidget(bar, 1)
 
-            lbl_stat = QLabel(f"{cnt:,} ไฟล์ • <b>{format_size(bsz)}</b> ({pct:.1f}%)")
+            lbl_stat = QLabel(tr("dash.ext_stat", count=cnt, size=format_size(bsz), pct=pct))
             lbl_stat.setFixedWidth(185)
             lbl_stat.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             lbl_stat.setStyleSheet("color: #d1d5db; font-size: 11px;")
@@ -880,10 +871,10 @@ class DashboardDialog(MinimizableDialog):
         rb = self._data.get("rating_breakdown") or {}
         tot_r = max(1, sum(rb.values()))
         levels = [
-            ("🟢 General (SFW)", "rating:sfw", rb.get("general", 0), "#10b981", "#064e3b", "#d1fae5"),
-            ("⚠️ Sensitive / Ecchi", "rating:sensitive", rb.get("sensitive", 0), "#f59e0b", "#451a03", "#fef3c7"),
-            ("🟠 Questionable", "rating:questionable", rb.get("questionable", 0), "#f97316", "#431407", "#ffedd5"),
-            ("🔴 Explicit (R-18)", "rating:explicit", rb.get("explicit", 0), "#ef4444", "#450a0a", "#fee2e2"),
+            (tr("dash.lvl_general"), "rating:sfw", rb.get("general", 0), "#10b981", "#064e3b", "#d1fae5"),
+            (tr("dash.lvl_sensitive"), "rating:sensitive", rb.get("sensitive", 0), "#f59e0b", "#451a03", "#fef3c7"),
+            (tr("dash.lvl_questionable"), "rating:questionable", rb.get("questionable", 0), "#f97316", "#431407", "#ffedd5"),
+            (tr("dash.lvl_explicit"), "rating:explicit", rb.get("explicit", 0), "#ef4444", "#450a0a", "#fee2e2"),
         ]
         for label, q, cnt, accent, bg, txt in levels:
             pct = (cnt / tot_r) * 100.0
@@ -900,11 +891,7 @@ class DashboardDialog(MinimizableDialog):
         avg_sz = (tot_b // tot_files) if tot_files > 0 else 0
 
         self.lbl_health_summary.setText(
-            f"• <b>ความครอบคลุมแท็ก AI:</b> {tagged:,} / {tot_files:,} ไฟล์ "
-            f"(ยังไม่ได้สแกน {untagged:,} ไฟล์)<br>"
-            f"• <b>ผลงานออริจินัล (OC / Original):</b> {oc_cnt:,} ไฟล์<br>"
-            f"• <b>รายการโปรด (Favorites):</b> ⭐ {favs:,} ไฟล์<br>"
-            f"• <b>ขนาดไฟล์เฉลี่ยต่อภาพ:</b> {format_size(avg_sz)} (รวม {format_size(tot_b)})"
+            tr("dash.health_summary", tagged=tagged, total=tot_files, untagged=untagged, oc=oc_cnt, favs=favs, avg=format_size(avg_sz), size=format_size(tot_b))
         )
 
     # --- Multi-Tag Query Builder ---
@@ -937,7 +924,7 @@ class DashboardDialog(MinimizableDialog):
         has_tokens = len(self._builder_tokens) > 0
         self.btn_clear_builder.setVisible(has_tokens)
         self.btn_run_builder.setVisible(has_tokens)
-        self.btn_run_builder.setText(f"🔎 ค้นหาชุดนี้ ({len(self._builder_tokens)})")
+        self.btn_run_builder.setText(tr("dash.builder_run", count=len(self._builder_tokens)))
         self.builder_chips_widget.setVisible(has_tokens)
 
         for tok in self._builder_tokens:

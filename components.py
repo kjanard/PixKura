@@ -18,6 +18,7 @@ from PyQt6.QtCore import Qt, QUrl, QTimer, QRectF, QRect, QPoint, QSize, QEvent,
 from PyQt6.QtGui import QDesktopServices, QPainter, QColor, QPixmap, QImage, QIcon, QPen, QBrush, QPainterPath
 
 from config import AppConfig, DB_FILE
+from i18n import tr
 from utils import format_size, show_in_file_manager, safe_single_shot, get_file_ctime, format_timestamp
 
 _DETACHED_COMPONENT_THREADS = set()
@@ -113,12 +114,12 @@ class LoadingOverlay(QWidget):
         self.spinner = LoadingSpinner(card, center_on_parent=False)
         card_layout.addWidget(self.spinner, alignment=Qt.AlignmentFlag.AlignCenter)
         
-        self.label = QLabel("Loading...", card)
+        self.label = QLabel(tr("comp.overlay_default"), card)
         self.label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.label.setStyleSheet("color: #93c5fd; font-size: 14px; font-weight: bold;")
         card_layout.addWidget(self.label, alignment=Qt.AlignmentFlag.AlignCenter)
 
-        self.sub_label = QLabel("กำลังประมวลผลในพื้นหลัง หน้าต่างยังไม่ค้างครับ", card)
+        self.sub_label = QLabel(tr("comp.overlay_sub"), card)
         self.sub_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.sub_label.setStyleSheet("color: #9ca3af; font-size: 11px;")
         self.sub_label.setVisible(False)
@@ -127,13 +128,18 @@ class LoadingOverlay(QWidget):
         layout.addWidget(card, alignment=Qt.AlignmentFlag.AlignCenter)
         self.setVisible(False)
 
+    def retranslate_ui(self):
+        if not self.isVisible():
+            self.label.setText(tr("comp.overlay_default"))
+            self.sub_label.setText(tr("comp.overlay_sub"))
+
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.fillRect(self.rect(), QColor(10, 11, 16, 195))
         painter.end()
 
-    def start(self, text="Loading...", sub_text=""):
-        self.label.setText(text)
+    def start(self, text=None, sub_text=""):
+        self.label.setText(text if text is not None else tr("comp.overlay_default"))
         if sub_text:
             self.sub_label.setText(sub_text)
             self.sub_label.setVisible(True)
@@ -229,7 +235,7 @@ class SearchHelpDialog(MinimizableDialog):
     def __init__(self, parent=None, on_apply_query=None):
         super().__init__(parent)
         self.on_apply_query = on_apply_query
-        self.setWindowTitle("❓ Search Syntax Guide & Safety Help (คู่มือการค้นหาและความปลอดภัย)")
+        self.setWindowTitle(tr("help.title"))
         self.resize(740, 640)
         self.setStyleSheet("""
             QDialog {
@@ -291,135 +297,32 @@ class SearchHelpDialog(MinimizableDialog):
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(12)
 
-        title_label = QLabel("🔍 PixKura Search & Safety Engine")
+        title_label = QLabel(tr("help.header"))
         title_label.setStyleSheet("font-size: 16px; font-weight: bold; color: #60a5fa;")
         layout.addWidget(title_label)
 
-        sub_label = QLabel("รองรับการค้นหาแบบ Danbooru Boolean Query (AND, OR, NOT), รายการโปรด (is:fav), การคัดกรองเรตติ้งความปลอดภัย และประเภท/ขนาดไฟล์")
+        sub_label = QLabel(tr("help.subtitle"))
         sub_label.setStyleSheet("font-size: 12px; color: #9ca3af;")
         sub_label.setWordWrap(True)
         layout.addWidget(sub_label)
 
         doc_view = QTextEdit()
         doc_view.setReadOnly(True)
-        doc_html = """
-        <style>
-            h3 { color: #60a5fa; margin-top: 14px; margin-bottom: 6px; font-size: 14px; }
-            code { background-color: #27273a; color: #38bdf8; padding: 2px 6px; border-radius: 4px; font-family: Consolas, monospace; }
-            .badge-sfw { background-color: #064e3b; color: #34d399; padding: 2px 6px; border-radius: 4px; font-weight: bold; }
-            .badge-nsfw { background-color: #7f1d1d; color: #f87171; padding: 2px 6px; border-radius: 4px; font-weight: bold; }
-            .badge-sens { background-color: #78350f; color: #fbbf24; padding: 2px 6px; border-radius: 4px; font-weight: bold; }
-            table { width: 100%; border-collapse: collapse; margin-top: 6px; }
-            th { text-align: left; color: #9ca3af; border-bottom: 1px solid #374151; padding: 6px; }
-            td { padding: 6px; border-bottom: 1px solid #1f2937; }
-        </style>
-
-        <h3>🛡️ 1. Safety, Favorites & Rating Filters (ความปลอดภัยและรายการโปรด)</h3>
-        <p>สามารถเลือกจากช่อง <b>Safety</b> ในแถบเครื่องมือ หรือพิมพ์คีย์เวิร์ดในช่องค้นหา:</p>
-        <table>
-            <tr><th>คำสั่ง</th><th>ประเภท</th><th>คำอธิบาย</th></tr>
-            <tr>
-                <td><code>is:fav</code> หรือ <code>is:favorite</code></td>
-                <td><span class="badge-sens">⭐ FAVORITES</span></td>
-                <td>แสดงเฉพาะภาพที่กดติดดาวรายการโปรดไว้ (กดปุ่ม ⭐ หรือปุ่มลัด <code>S</code> ใน Lightbox)</td>
-            </tr>
-            <tr>
-                <td><code>rating:sfw</code> หรือ <code>is:sfw</code></td>
-                <td><span class="badge-sfw">🟢 SFW ONLY</span></td>
-                <td>แสดงเฉพาะภาพปลอดภัย (General) ไม่โป๊ <b>ช่วยป้องกันภาพ 18+ หลุดเข้าไปเทรนใน Colab</b></td>
-            </tr>
-            <tr>
-                <td><code>rating:nsfw</code> หรือ <code>is:nsfw</code></td>
-                <td><span class="badge-nsfw">🔞 NSFW ONLY</span></td>
-                <td>แสดงเฉพาะภาพเรตผู้ใหญ่ 18+ (Explicit / R-18) หรือมีแท็กทางเพศชัดเจน</td>
-            </tr>
-            <tr>
-                <td><code>rating:sensitive</code> หรือ <code>is:ecchi</code></td>
-                <td><span class="badge-sens">⚠️ SENSITIVE</span></td>
-                <td>แสดงภาพล่อแหลม วับๆ แวมๆ เช่น ชุดว่ายน้ำ บิกินี่ ชุดชั้นใน (Ecchi)</td>
-            </tr>
-            <tr>
-                <td><code>rating:all</code></td>
-                <td><span>⚪ ALL</span></td>
-                <td>แสดงทั้งหมดโดยไม่จำกัดเรตติ้งความปลอดภัย</td>
-            </tr>
-        </table>
-
-        <h3>👤 2. Characters, Series & Artists (ตัวละคร ซีรีส์ และนักวาด)</h3>
-        <table>
-            <tr><th>ไวยากรณ์</th><th>ตัวอย่าง</th><th>ผลลัพธ์</th></tr>
-            <tr>
-                <td><code>char:name</code></td>
-                <td><code>char:hatsune_miku</code></td>
-                <td>ค้นหาเฉพาะภาพที่มีตัวละครนั้น</td>
-            </tr>
-            <tr>
-                <td><code>series:name</code></td>
-                <td><code>series:genshin_impact</code></td>
-                <td>ค้นหาเฉพาะภาพที่มาจากซีรีส์หรือเกมนั้น</td>
-            </tr>
-            <tr>
-                <td><code>artist:name</code></td>
-                <td><code>artist:morikura</code></td>
-                <td>ค้นหาตามชื่อนักวาดหรือรหัสโฟลเดอร์ Pixiv ID</td>
-            </tr>
-        </table>
-
-        <h3>🏷️ 3. Boolean Logic & Tag Operators (การผสมเงื่อนไข)</h3>
-        <table>
-            <tr><th>เครื่องหมาย</th><th>ตัวอย่าง</th><th>ผลลัพธ์</th></tr>
-            <tr>
-                <td><b>AND</b> (เว้นวรรค หรือ <code>AND</code> / <code>&&</code>)</td>
-                <td><code>solo 1girl</code> หรือ <code>tag:solo AND tag:swimsuit</code></td>
-                <td>ภาพต้องมีครบทุกแท็กที่ระบุ (AND อัตโนมัติ)</td>
-            </tr>
-            <tr>
-                <td><b>OR</b> (หรือ <code>||</code>)</td>
-                <td><code>cat_ears OR dog_ears</code> หรือ <code>tag:a || tag:b</code></td>
-                <td>ภาพที่มีแท็กใดแท็กหนึ่ง อย่างน้อยหนึ่งแท็ก (รองรับ OR หลายชั้น)</td>
-            </tr>
-            <tr>
-                <td><b>NOT</b> (หรือ <code>-</code> / <code>!</code>)</td>
-                <td><code>solo -glasses</code> หรือ <code>tag:swimsuit NOT tag:glasses</code></td>
-                <td>คัดออก / ไม่รวมภาพที่มีแท็กหรือตัวละครนั้น</td>
-            </tr>
-            <tr>
-                <td><b>NOR</b> (ไม่เอาทั้งคู่)</td>
-                <td><code>cat_ears NOR dog_ears</code> หรือ <code>tag:a NOR tag:b</code></td>
-                <td>คัดทิ้งทั้งสองเงื่อนไข (Neither A nor B = NOT A AND NOT B)</td>
-            </tr>
-        </table>
-
-        <h3>📁 4. File Types & Sizes (ประเภทและขนาดไฟล์)</h3>
-        <table>
-            <tr><th>คำสั่ง</th><th>ตัวอย่าง</th><th>คำอธิบาย</th></tr>
-            <tr>
-                <td><code>type:ext</code></td>
-                <td><code>type:mp4</code>, <code>type:gif</code>, <code>type:png</code>, <code>type:video</code></td>
-                <td>กรองเฉพาะไฟล์ภาพเคลื่อนไหว หรือวิดีโอ หรือภาพนิ่ง</td>
-            </tr>
-            <tr>
-                <td><code>size:&gt;XX</code> หรือ <code>size:&lt;XX</code></td>
-                <td><code>size:>5mb</code>, <code>size:<1mb</code></td>
-                <td>กรองตามขนาดไฟล์ (รองรับ kb, mb, gb)</td>
-            </tr>
-        </table>
-        """
-        doc_view.setHtml(doc_html)
+        doc_view.setHtml(tr("help.html"))
         layout.addWidget(doc_view)
 
-        layout.addWidget(QLabel("💡 Quick Try (คลิกตัวอย่างเพื่อใส่ลงช่องค้นหาทันที):"))
+        layout.addWidget(QLabel(tr("help.quick_try")))
         chips_layout = QHBoxLayout()
         chips_layout.setSpacing(8)
 
         examples = [
-            ("⭐ Favorites", "is:fav", "chip"),
-            ("🛡️ SFW Only", "rating:sfw", "chip-sfw"),
-            ("🔞 NSFW Only", "rating:nsfw", "chip-nsfw"),
-            ("👗 Swimsuit -Glasses", "swimsuit -glasses", "chip"),
-            ("👤 Miku SFW", "char:hatsune_miku rating:sfw", "chip-sfw"),
-            ("🎬 MP4 Video", "type:mp4", "chip"),
-            ("📦 Large (>5MB)", "size:>5mb", "chip"),
+            (tr("help.chip_fav"), "is:fav", "chip"),
+            (tr("help.chip_sfw"), "rating:sfw", "chip-sfw"),
+            (tr("help.chip_nsfw"), "rating:nsfw", "chip-nsfw"),
+            (tr("help.chip_swim"), "swimsuit -glasses", "chip"),
+            (tr("help.chip_miku"), "char:hatsune_miku rating:sfw", "chip-sfw"),
+            (tr("help.chip_mp4"), "type:mp4", "chip"),
+            (tr("help.chip_large"), "size:>5mb", "chip"),
         ]
 
         for label_text, query_text, chip_class in examples:
@@ -433,7 +336,7 @@ class SearchHelpDialog(MinimizableDialog):
 
         footer = QHBoxLayout()
         footer.addStretch()
-        btn_close = QPushButton("ปิดหน้าต่าง (Close)")
+        btn_close = QPushButton(tr("common.close"))
         btn_close.clicked.connect(self.accept)
         footer.addWidget(btn_close)
         layout.addLayout(footer)
@@ -622,7 +525,7 @@ class DatasetExporterDialog(MinimizableDialog):
         self._count_worker = None
         self._is_closing = False
 
-        self.setWindowTitle("📦 Dataset Exporter & Training Copy (ส่งออกรูปภาพ / ชุดข้อมูลเทรนโมเดล)")
+        self.setWindowTitle(tr("export.title"))
         self.resize(700, 620)
         self.setStyleSheet("""
             QDialog { background-color: #121216; color: #e5e7eb; }
@@ -653,20 +556,20 @@ class DatasetExporterDialog(MinimizableDialog):
         layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(10)
 
-        lbl_title = QLabel("📦 Export AI Dataset / Copy Training Images (ไม่แก้ไขไฟล์ต้นฉบับในคลัง)")
+        lbl_title = QLabel(tr("export.banner"))
         lbl_title.setStyleSheet("font-size: 15px; font-weight: bold; color: #38bdf8;")
         layout.addWidget(lbl_title)
 
         # --- Group 1: Source Scope & Filter Conditions ---
-        filter_group = QGroupBox("🎯 แหล่งที่มาและเงื่อนไขคัดกรอง (Scope && Filter Conditions)")
+        filter_group = QGroupBox(tr("export.grp_scope"))
         flt_layout = QVBoxLayout(filter_group)
         flt_layout.setSpacing(8)
 
         self.scope_group = QButtonGroup(self)
-        self.rb_scope_selected = QRadioButton(f"☑️ เฉพาะภาพที่เลือก ({len(self.selected_file_paths):,} ไฟล์)")
+        self.rb_scope_selected = QRadioButton(tr("export.rb_selected", count=len(self.selected_file_paths)))
         self.rb_scope_view = QRadioButton(
-            f"🔎 ภาพทั้งหมดในหน้าปัจจุบัน ({len(self.view_file_paths):,} ไฟล์)"
-            if self.view_file_paths else "📚 ภาพทั้งหมดในคลัง (Entire Library)"
+            tr("export.rb_current_view", count=len(self.view_file_paths))
+            if self.view_file_paths else tr("export.rb_library")
         )
         self.scope_group.addButton(self.rb_scope_selected)
         self.scope_group.addButton(self.rb_scope_view)
@@ -689,15 +592,15 @@ class DatasetExporterDialog(MinimizableDialog):
         self.rb_scope_view.toggled.connect(self._schedule_count_refresh)
 
         rating_row = QHBoxLayout()
-        lbl_rat = QLabel("ระดับความปลอดภัย (Rating):")
+        lbl_rat = QLabel(tr("export.lbl_rating"))
         lbl_rat.setFixedWidth(165)
         rating_row.addWidget(lbl_rat)
         self.combo_rating = QComboBox()
-        self.combo_rating.addItem("🛡️ SFW Only (General + Sensitive — ปลอดภัยสำหรับ Colab)", "SFW")
-        self.combo_rating.addItem("🟢 General Only (ใสสะอาด 100%)", "GENERAL")
-        self.combo_rating.addItem("🟡 Sensitive / Ecchi Only", "SENSITIVE")
-        self.combo_rating.addItem("🔞 NSFW Only (18+ / Questionable + Explicit)", "NSFW")
-        self.combo_rating.addItem("🌐 All Ratings (ไม่กรองเรท)", "ALL")
+        self.combo_rating.addItem(tr("export.rating_sfw"), "SFW")
+        self.combo_rating.addItem(tr("export.rating_general"), "GENERAL")
+        self.combo_rating.addItem(tr("export.rating_sensitive"), "SENSITIVE")
+        self.combo_rating.addItem(tr("export.rating_nsfw"), "NSFW")
+        self.combo_rating.addItem(tr("export.rating_all"), "ALL")
         default_rat = (initial_rating or ("ALL" if self.selected_file_paths else "SFW")).upper()
         r_idx = self.combo_rating.findData(default_rat)
         self.combo_rating.setCurrentIndex(r_idx if r_idx >= 0 else 0)
@@ -706,64 +609,64 @@ class DatasetExporterDialog(MinimizableDialog):
         flt_layout.addLayout(rating_row)
 
         query_row = QHBoxLayout()
-        lbl_q = QLabel("กรองตัวละคร / ซีรีส์ / แท็ก:")
+        lbl_q = QLabel(tr("export.lbl_filter"))
         lbl_q.setFixedWidth(165)
         query_row.addWidget(lbl_q)
         self.input_filter_query = QLineEdit(initial_query or "")
-        self.input_filter_query.setPlaceholderText("เช่น char:hatsune_miku, series:blue_archive solo -monochrome (เว้นว่าง = ไม่กรองเพิ่ม)")
+        self.input_filter_query.setPlaceholderText(tr("export.filter_placeholder"))
         self.input_filter_query.textChanged.connect(self._schedule_count_refresh)
         query_row.addWidget(self.input_filter_query, 1)
         flt_layout.addLayout(query_row)
 
-        self.lbl_count = QLabel("⏳ กำลังคำนวณจำนวนไฟล์ที่พร้อมส่งออก...")
+        self.lbl_count = QLabel(tr("export.count_loading"))
         self.lbl_count.setStyleSheet("color: #34d399; font-weight: bold; font-size: 13px; padding-top: 2px;")
         flt_layout.addWidget(self.lbl_count)
 
         layout.addWidget(filter_group)
 
         # --- Group 2: Export Mode & Caption Options ---
-        opt_group = QGroupBox("⚙️ รูปแบบการส่งออกและการตั้งค่าแท็ก (Export && Caption Options)")
+        opt_group = QGroupBox(tr("export.grp_options"))
         opt_layout = QVBoxLayout(opt_group)
         opt_layout.setSpacing(8)
 
         mode_row = QHBoxLayout()
-        lbl_mode = QLabel("รูปแบบการส่งออก:")
+        lbl_mode = QLabel(tr("export.lbl_mode"))
         lbl_mode.setFixedWidth(165)
         mode_row.addWidget(lbl_mode)
         self.combo_export_mode = QComboBox()
-        self.combo_export_mode.addItem("📦 Images + .txt Captions (ชุดข้อมูลเทรน LoRA / Kohya_ss)", "DATASET")
-        self.combo_export_mode.addItem("🖼️ Copy Images Only (คัดลอกเฉพาะไฟล์ภาพ ไม่สร้าง .txt)", "COPY_ONLY")
-        self.combo_export_mode.addItem("📝 .txt Captions Only (สร้างเฉพาะไฟล์แท็กข้างไฟล์เดิม)", "TXT_ONLY")
+        self.combo_export_mode.addItem(tr("export.mode_dataset"), "DATASET")
+        self.combo_export_mode.addItem(tr("export.mode_copy"), "COPY_ONLY")
+        self.combo_export_mode.addItem(tr("export.mode_txt"), "TXT_ONLY")
         m_idx = self.combo_export_mode.findData((initial_mode or "DATASET").upper())
         self.combo_export_mode.setCurrentIndex(m_idx if m_idx >= 0 else 0)
         self.combo_export_mode.currentIndexChanged.connect(self._on_export_mode_changed)
         mode_row.addWidget(self.combo_export_mode, 1)
         opt_layout.addLayout(mode_row)
 
-        self.chk_spaces = QCheckBox("🔤 แปลง _ เป็นเว้นวรรค (เช่น hatsune_miku -> hatsune miku สำหรับ Kohya_ss)")
+        self.chk_spaces = QCheckBox(tr("export.chk_spaces"))
         self.chk_spaces.setChecked(True)
         opt_layout.addWidget(self.chk_spaces)
 
         prefix_row = QHBoxLayout()
-        lbl_pre = QLabel("Trigger Words (คั่นด้วย ,):")
+        lbl_pre = QLabel(tr("export.lbl_trigger"))
         lbl_pre.setFixedWidth(165)
         prefix_row.addWidget(lbl_pre)
         self.input_prefix = QLineEdit()
-        self.input_prefix.setPlaceholderText("เช่น miku_lora, masterpiece, best quality (เว้นว่างได้)")
+        self.input_prefix.setPlaceholderText(tr("export.trigger_placeholder"))
         prefix_row.addWidget(self.input_prefix, 1)
         opt_layout.addLayout(prefix_row)
 
         excl_row = QHBoxLayout()
-        lbl_excl = QLabel("ตัดแท็กที่ไม่เอา (Blacklist):")
+        lbl_excl = QLabel(tr("export.lbl_blacklist"))
         lbl_excl.setFixedWidth(165)
         excl_row.addWidget(lbl_excl)
         self.input_exclude_tags = QLineEdit()
-        self.input_exclude_tags.setPlaceholderText("เช่น watermark, signature, monochrome, comic, speech_bubble (เว้นว่างได้)")
+        self.input_exclude_tags.setPlaceholderText(tr("export.blacklist_placeholder"))
         excl_row.addWidget(self.input_exclude_tags, 1)
         opt_layout.addLayout(excl_row)
 
         thresh_row = QHBoxLayout()
-        lbl_conf = QLabel("ความมั่นใจแท็กขั้นต่ำ:")
+        lbl_conf = QLabel(tr("export.lbl_min_conf"))
         lbl_conf.setFixedWidth(165)
         thresh_row.addWidget(lbl_conf)
         self.slider_conf = QSlider(Qt.Orientation.Horizontal)
@@ -777,13 +680,13 @@ class DatasetExporterDialog(MinimizableDialog):
         opt_layout.addLayout(thresh_row)
 
         dir_row = QHBoxLayout()
-        lbl_dir = QLabel("โฟลเดอร์ปลายทาง:")
+        lbl_dir = QLabel(tr("export.lbl_dest"))
         lbl_dir.setFixedWidth(165)
         dir_row.addWidget(lbl_dir)
         self.input_dir = QLineEdit(self.output_dir)
-        self.input_dir.setPlaceholderText("เลือกโฟลเดอร์สำหรับบันทึกภาพ / Dataset...")
+        self.input_dir.setPlaceholderText(tr("export.dest_placeholder"))
         dir_row.addWidget(self.input_dir, 1)
-        self.btn_browse = QPushButton("📂 เลือกโฟลเดอร์...")
+        self.btn_browse = QPushButton(tr("export.btn_browse"))
         self.btn_browse.clicked.connect(self.browse_dir)
         dir_row.addWidget(self.btn_browse)
         opt_layout.addLayout(dir_row)
@@ -795,17 +698,17 @@ class DatasetExporterDialog(MinimizableDialog):
         self.progress_bar.setValue(0)
         layout.addWidget(self.progress_bar)
 
-        self.lbl_status = QLabel("พร้อมส่งออกข้อมูล...")
+        self.lbl_status = QLabel(tr("export.status_ready"))
         self.lbl_status.setStyleSheet("color: #9ca3af;")
         layout.addWidget(self.lbl_status)
 
         btn_row = QHBoxLayout()
-        self.btn_export = QPushButton("🚀 เริ่มส่งออก Dataset (Images + .txt)")
+        self.btn_export = QPushButton(tr("export.btn_start_dataset"))
         self.btn_export.setStyleSheet("background-color: #059669; border-color: #10b981; color: white; padding: 8px 18px;")
         self.btn_export.clicked.connect(self.start_export)
         btn_row.addWidget(self.btn_export)
 
-        self.btn_cancel = QPushButton("🛑 หยุด (Cancel)")
+        self.btn_cancel = QPushButton(tr("export.btn_cancel"))
         self.btn_cancel.setStyleSheet(
             "QPushButton { background-color: #991b1b; border-color: #ef4444; color: white; padding: 8px 14px; }"
             "QPushButton:hover { background-color: #dc2626; }"
@@ -815,13 +718,13 @@ class DatasetExporterDialog(MinimizableDialog):
         self.btn_cancel.clicked.connect(self.cancel_export)
         btn_row.addWidget(self.btn_cancel)
 
-        self.btn_open_out = QPushButton("📂 เปิดโฟลเดอร์ปลายทาง")
+        self.btn_open_out = QPushButton(tr("export.btn_open_out"))
         self.btn_open_out.setVisible(False)
         self.btn_open_out.clicked.connect(self._open_output_folder)
         btn_row.addWidget(self.btn_open_out)
 
         btn_row.addStretch()
-        btn_close = QPushButton("ปิด (Close)")
+        btn_close = QPushButton(tr("common.close"))
         btn_close.clicked.connect(self.close)
         btn_row.addWidget(btn_close)
         layout.addLayout(btn_row)
@@ -853,16 +756,16 @@ class DatasetExporterDialog(MinimizableDialog):
         self.input_dir.setEnabled(needs_dir)
         self.btn_browse.setEnabled(needs_dir)
         if mode == "COPY_ONLY":
-            self.btn_export.setText("📁 เริ่มคัดลอกไฟล์ภาพ (Copy Images)")
+            self.btn_export.setText(tr("export.btn_start_copy"))
         elif mode == "TXT_ONLY":
-            self.btn_export.setText("📝 เริ่มสร้างไฟล์แท็ก (.txt Only)")
+            self.btn_export.setText(tr("export.btn_start_txt"))
         else:
-            self.btn_export.setText("🚀 เริ่มส่งออก Dataset (Images + .txt)")
+            self.btn_export.setText(tr("export.btn_start_dataset"))
 
     def _schedule_count_refresh(self):
         self._candidates_loaded = False
         self._resolved_paths = []
-        self.lbl_count.setText("⏳ กำลังคำนวณจำนวนไฟล์ที่ตรงเงื่อนไข...")
+        self.lbl_count.setText(tr("export.count_matching"))
         self._filter_debounce.start()
 
     def _start_async_count(self):
@@ -891,11 +794,9 @@ class DatasetExporterDialog(MinimizableDialog):
         self._candidates_loaded = True
         base_paths = self._active_base_paths()
         if base_paths:
-            self.lbl_count.setText(
-                f"📊 ตรงตามเงื่อนไขพร้อมส่งออก: {len(self._resolved_paths):,} / {len(base_paths):,} ไฟล์"
-            )
+            self.lbl_count.setText(tr("export.count_result_sub", resolved=len(self._resolved_paths), base=len(base_paths)))
         else:
-            self.lbl_count.setText(f"📊 ตรงตามเงื่อนไขพร้อมส่งออก: {len(self._resolved_paths):,} ไฟล์")
+            self.lbl_count.setText(tr("export.count_result", resolved=len(self._resolved_paths)))
 
     def _stop_count_worker(self):
         w = self._count_worker
@@ -948,7 +849,7 @@ class DatasetExporterDialog(MinimizableDialog):
         super().reject()
 
     def browse_dir(self):
-        d = QFileDialog.getExistingDirectory(self, "เลือกโฟลเดอร์สำหรับบันทึกภาพ / Dataset", self.input_dir.text())
+        d = QFileDialog.getExistingDirectory(self, tr("export.browse_title"), self.input_dir.text())
         if d:
             self.input_dir.setText(d)
 
@@ -961,7 +862,7 @@ class DatasetExporterDialog(MinimizableDialog):
         if self.worker is not None:
             self.worker.stop()
             self.btn_cancel.setEnabled(False)
-            self.lbl_status.setText("🛑 กำลังหยุดการส่งออก...")
+            self.lbl_status.setText(tr("export.status_stopping"))
 
     def start_export(self):
         mode = self.combo_export_mode.currentData() or "DATASET"
@@ -970,7 +871,7 @@ class DatasetExporterDialog(MinimizableDialog):
 
         out_dir = self.input_dir.text().strip()
         if copy_images and not out_dir:
-            QMessageBox.warning(self, "แจ้งเตือน", "กรุณาเลือกโฟลเดอร์ปลายทางสำหรับบันทึกไฟล์")
+            QMessageBox.warning(self, tr("common.warning"), tr("export.warn_no_dir"))
             return
         if hasattr(self, "_filter_debounce"):
             self._filter_debounce.stop()
@@ -993,7 +894,7 @@ class DatasetExporterDialog(MinimizableDialog):
                 finally:
                     conn.close()
         if not self._resolved_paths:
-            QMessageBox.warning(self, "แจ้งเตือน", "ไม่พบไฟล์ที่ตรงตามเงื่อนไขสำหรับส่งออก")
+            QMessageBox.warning(self, tr("common.warning"), tr("export.warn_no_files"))
             return
 
         from workers import DatasetExportWorker
@@ -1002,7 +903,7 @@ class DatasetExporterDialog(MinimizableDialog):
         self.btn_open_out.setVisible(False)
         self.progress_bar.setValue(0)
         self.lbl_status.setText(
-            "⏳ กำลังคัดลอกไฟล์รูปภาพ..." if mode == "COPY_ONLY" else "⏳ กำลังส่งออกไฟล์รูปภาพและ .txt captions..."
+            tr("export.status_copying") if mode == "COPY_ONLY" else tr("export.status_exporting")
         )
 
         self.worker = DatasetExportWorker(
@@ -1026,7 +927,7 @@ class DatasetExporterDialog(MinimizableDialog):
             return
         pct = int((cur / tot) * 100) if tot > 0 else 0
         self.progress_bar.setValue(pct)
-        self.lbl_status.setText(f"กำลังดำเนินการ ({cur:,}/{tot:,}): {fname}")
+        self.lbl_status.setText(tr("export.status_progress", cur=cur, tot=tot, name=fname))
 
     @pyqtSlot(int, str)
     def on_finished(self, count, out_dir):
@@ -1041,17 +942,17 @@ class DatasetExporterDialog(MinimizableDialog):
             self.btn_open_out.setVisible(True)
 
         if was_cancelled:
-            self.lbl_status.setText(f"🛑 หยุดการส่งออกแล้ว (ดำเนินการไปแล้ว {count:,} ไฟล์)")
+            self.lbl_status.setText(tr("export.status_cancelled", count=count))
             QMessageBox.information(
-                self, "หยุดการส่งออกแล้ว",
-                f"หยุดการทำงานแล้ว (คัดลอก/ส่งออกไปแล้ว {count:,} ไฟล์)"
+                self, tr("export.done_cancelled_title"),
+                tr("export.done_cancelled_body", count=count)
             )
         else:
             self.progress_bar.setValue(100)
-            self.lbl_status.setText(f"✅ เสร็จสมบูรณ์ทั้งหมด {count:,} ไฟล์ ไปยัง {out_dir}")
+            self.lbl_status.setText(tr("export.status_done", count=count, out_dir=out_dir))
             QMessageBox.information(
-                self, "ส่งออกข้อมูลสำเร็จ",
-                f"ดำเนินการส่งออก/คัดลอกจำนวน {count:,} ไฟล์ เรียบร้อยแล้ว!\n(ไฟล์ต้นฉบับในคลังเดิมไม่ถูกแก้ไข)"
+                self, tr("export.done_ok_title"),
+                tr("export.done_ok_body", count=count)
             )
 
 
@@ -1070,7 +971,7 @@ class DuplicateFinderDialog(MinimizableDialog):
         self.affected_artists = set()
         self._is_closing = False
 
-        self.setWindowTitle("🔍 Duplicate & Similar Artwork Finder (ค้นหาภาพซ้ำด้วย Perceptual dHash)")
+        self.setWindowTitle(tr("dup.title"))
         self.resize(820, 620)
         self.setStyleSheet("""
             QDialog { background-color: #121216; color: #e5e7eb; }
@@ -1097,21 +998,21 @@ class DuplicateFinderDialog(MinimizableDialog):
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(10)
 
-        lbl_title = QLabel("🔍 ค้นหาภาพซ้ำและภาพที่คล้ายกัน (64-bit Perceptual dHash)")
+        lbl_title = QLabel(tr("dup.header"))
         lbl_title.setStyleSheet("font-size: 15px; font-weight: bold; color: #60a5fa;")
         layout.addWidget(lbl_title)
 
         top_row = QHBoxLayout()
-        top_row.addWidget(QLabel("ความละเอียดการเทียบภาพ:"))
+        top_row.addWidget(QLabel(tr("dup.lbl_dist")))
         self.combo_dist = QComboBox()
-        self.combo_dist.addItem("🎯 เหมือนกันเป๊ะ 100% (Hamming Distance = 0)", 0)
-        self.combo_dist.addItem("🔍 ภาพเดียวกันแต่ต่างขนาด/การบีบอัด (Distance <= 2)", 2)
-        self.combo_dist.addItem("✨ ภาพคล้ายคลึง / Variations (Distance <= 4) [แนะนำ]", 4)
-        self.combo_dist.addItem("🌐 ค้นหากว้าง (Distance <= 6)", 6)
+        self.combo_dist.addItem(tr("dup.dist_0"), 0)
+        self.combo_dist.addItem(tr("dup.dist_2"), 2)
+        self.combo_dist.addItem(tr("dup.dist_4"), 4)
+        self.combo_dist.addItem(tr("dup.dist_6"), 6)
         self.combo_dist.setCurrentIndex(1)
         top_row.addWidget(self.combo_dist, 1)
 
-        self.btn_scan = QPushButton("🚀 เริ่มสแกนหาภาพซ้ำ (Start Scan)")
+        self.btn_scan = QPushButton(tr("dup.btn_scan"))
         self.btn_scan.setStyleSheet("background-color: #059669; color: white;")
         self.btn_scan.clicked.connect(self.start_scan)
         top_row.addWidget(self.btn_scan)
@@ -1122,7 +1023,7 @@ class DuplicateFinderDialog(MinimizableDialog):
         self.progress_bar.setValue(0)
         layout.addWidget(self.progress_bar)
 
-        self.lbl_status = QLabel("กดปุ่ม 'เริ่มสแกนหาภาพซ้ำ' เพื่อคำนวณ dHash และเปรียบเทียบภาพในคลัง")
+        self.lbl_status = QLabel(tr("dup.status_idle"))
         self.lbl_status.setStyleSheet("color: #9ca3af;")
         layout.addWidget(self.lbl_status)
 
@@ -1132,21 +1033,21 @@ class DuplicateFinderDialog(MinimizableDialog):
         layout.addWidget(self.list_results, 1)
 
         footer = QHBoxLayout()
-        btn_preview = QPushButton("🖼️ เปิดดูใน Lightbox")
+        btn_preview = QPushButton(tr("dup.btn_preview"))
         btn_preview.clicked.connect(self.open_selected_in_lightbox)
         footer.addWidget(btn_preview)
 
-        btn_explorer = QPushButton("📂 แสดงใน Explorer")
+        btn_explorer = QPushButton(tr("dup.btn_explorer"))
         btn_explorer.clicked.connect(self.open_selected_in_explorer)
         footer.addWidget(btn_explorer)
 
-        btn_delete = QPushButton("🗑️ ลบไฟล์ที่เลือกออกจากดิสก์")
+        btn_delete = QPushButton(tr("dup.btn_delete"))
         btn_delete.setStyleSheet("background-color: #7f1d1d; border-color: #ef4444; color: #fecaca;")
         btn_delete.clicked.connect(self.delete_selected_files)
         footer.addWidget(btn_delete)
 
         footer.addStretch()
-        btn_close = QPushButton("ปิด (Close)")
+        btn_close = QPushButton(tr("common.close"))
         btn_close.clicked.connect(self.close)
         footer.addWidget(btn_close)
         layout.addLayout(footer)
@@ -1159,7 +1060,7 @@ class DuplicateFinderDialog(MinimizableDialog):
         self.btn_scan.setEnabled(False)
         self.list_results.clear()
         self.progress_bar.setValue(0)
-        self.lbl_status.setText("⏳ กำลังคำนวณ Perceptual dHash และค้นหาภาพซ้ำ...")
+        self.lbl_status.setText(tr("dup.status_scanning"))
 
         dist = self.combo_dist.currentData()
         self.worker = DuplicateScannerWorker(
@@ -1177,7 +1078,7 @@ class DuplicateFinderDialog(MinimizableDialog):
             return
         pct = int((cur / tot) * 100) if tot > 0 else 0
         self.progress_bar.setValue(pct)
-        self.lbl_status.setText(f"กำลังตรวจสอบ ({cur:,}/{tot:,}): {fname}")
+        self.lbl_status.setText(tr("dup.status_progress", cur=cur, tot=tot, name=fname))
 
     @pyqtSlot(list)
     def on_finished(self, groups):
@@ -1189,22 +1090,23 @@ class DuplicateFinderDialog(MinimizableDialog):
         self.list_results.clear()
 
         if not self.duplicate_groups:
-            self.lbl_status.setText("✨ ไม่พบภาพซ้ำในคลังรูปภาพของคุณ")
+            self.lbl_status.setText(tr("dup.status_none"))
             return
 
         total_dups = sum(len(g) for g in self.duplicate_groups)
-        self.lbl_status.setText(f"✅ พบกลุ่มภาพซ้ำ/คล้ายกันทั้งหมด {len(self.duplicate_groups):,} กลุ่ม (รวม {total_dups:,} ไฟล์) - ดับเบิลคลิกเพื่อดูภาพ")
+        self.lbl_status.setText(tr("dup.status_found", groups=len(self.duplicate_groups), files=total_dups))
 
         for g_idx, group in enumerate(self.duplicate_groups, 1):
-            hdr = QListWidgetItem(f"━━━ 📁 กลุ่มที่ #{g_idx} ({len(group)} ไฟล์ที่คล้ายกัน) ━━━")
+            hdr = QListWidgetItem(tr("dup.group_header", idx=g_idx, count=len(group)))
             hdr.setFlags(Qt.ItemFlag.NoItemFlags)
             hdr.setForeground(QColor("#60a5fa"))
             self.list_results.addItem(hdr)
 
             for rank, (path, size, mtime, dhash) in enumerate(group):
-                tag = "👑 [ไฟล์ใหญ่สุด/ต้นฉบับ]" if rank == 0 else "📄 [ไฟล์ซ้ำ/ขนาดเล็กกว่า]"
+                tag = tr("dup.badge_orig") if rank == 0 else tr("dup.badge_dup")
                 folder_name = os.path.basename(os.path.dirname(path))
-                item = QListWidgetItem(f"   {tag} {os.path.basename(path)}  ({format_size(size)})  — โฟลเดอร์: {folder_name}  [dHash: {dhash}]")
+                suffix = tr("dup.item_suffix", folder=folder_name, dhash=dhash)
+                item = QListWidgetItem(f"   {tag} {os.path.basename(path)}  ({format_size(size)})  {suffix}")
                 item.setData(Qt.ItemDataRole.UserRole, path)
                 self.list_results.addItem(item)
 
@@ -1238,8 +1140,8 @@ class DuplicateFinderDialog(MinimizableDialog):
         if not selected_items:
             return
         reply = QMessageBox.question(
-            self, "ยืนยันการลบไฟล์ซ้ำ",
-            f"คุณต้องการลบไฟล์ที่เลือกจำนวน {len(selected_items)} ไฟล์ ออกจากดิสก์ถาวรใช่หรือไม่?",
+            self, tr("dup.confirm_del_title"),
+            tr("dup.confirm_del_body", count=len(selected_items)),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
         )
         if reply != QMessageBox.StandardButton.Yes:
@@ -1296,7 +1198,7 @@ class DuplicateFinderDialog(MinimizableDialog):
             if conn is not None:
                 try: conn.close()
                 except Exception: pass
-        self.lbl_status.setText(f"🗑️ ลบไฟล์ซ้ำเรียบร้อยแล้ว {deleted} ไฟล์")
+        self.lbl_status.setText(tr("dup.status_deleted", count=deleted))
 
     def _cleanup_dup_worker(self):
         self._is_closing = True
@@ -1336,7 +1238,7 @@ class CorruptFileDialog(MinimizableDialog):
         self.corrupt_files = []  # [(path, problem), ...]
         self._is_closing = False
 
-        self.setWindowTitle("🩺 Corrupt File Checker (ตรวจไฟล์เสียแบบอ่านอย่างเดียว)")
+        self.setWindowTitle(tr("corrupt.title"))
         self.resize(800, 560)
         self.setStyleSheet("""
             QDialog { background-color: #121216; color: #e5e7eb; }
@@ -1360,25 +1262,25 @@ class CorruptFileDialog(MinimizableDialog):
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(10)
 
-        lbl_title = QLabel("🩺 ตรวจหาไฟล์ภาพ / วิดีโอ / Ugoira ที่เสียหาย (ไม่แก้ไขหรือลบไฟล์ต้นฉบับ)")
+        lbl_title = QLabel(tr("corrupt.header"))
         lbl_title.setStyleSheet("font-size: 15px; font-weight: bold; color: #38bdf8;")
         layout.addWidget(lbl_title)
 
         top_row = QHBoxLayout()
         self.input_root = QLineEdit(self.root_path)
-        self.input_root.setPlaceholderText("เลือกโฟลเดอร์ที่ต้องการตรวจ...")
+        self.input_root.setPlaceholderText(tr("corrupt.placeholder"))
         top_row.addWidget(self.input_root, 1)
 
-        self.btn_browse = QPushButton("📂 Browse...")
+        self.btn_browse = QPushButton(tr("corrupt.btn_browse"))
         self.btn_browse.clicked.connect(self._browse_root)
         top_row.addWidget(self.btn_browse)
 
-        self.btn_scan = QPushButton("🚀 เริ่มตรวจไฟล์เสีย")
+        self.btn_scan = QPushButton(tr("corrupt.btn_scan"))
         self.btn_scan.setStyleSheet("background-color: #059669; border-color: #10b981; color: white;")
         self.btn_scan.clicked.connect(self.start_scan)
         top_row.addWidget(self.btn_scan)
 
-        self.btn_stop = QPushButton("⏹️ หยุด")
+        self.btn_stop = QPushButton(tr("corrupt.btn_stop"))
         self.btn_stop.setStyleSheet("background-color: #991b1b; border-color: #ef4444; color: white;")
         self.btn_stop.setEnabled(False)
         self.btn_stop.clicked.connect(self.stop_scan)
@@ -1390,7 +1292,7 @@ class CorruptFileDialog(MinimizableDialog):
         self.progress_bar.setValue(0)
         layout.addWidget(self.progress_bar)
 
-        self.lbl_status = QLabel("กดปุ่ม 'เริ่มตรวจไฟล์เสีย' เพื่อตรวจสอบแบบอ่านอย่างเดียว")
+        self.lbl_status = QLabel(tr("corrupt.status_idle"))
         self.lbl_status.setStyleSheet("color: #9ca3af;")
         layout.addWidget(self.lbl_status)
 
@@ -1399,17 +1301,17 @@ class CorruptFileDialog(MinimizableDialog):
         layout.addWidget(self.list_results, 1)
 
         footer = QHBoxLayout()
-        self.btn_explorer = QPushButton("📂 แสดงใน Explorer")
+        self.btn_explorer = QPushButton(tr("corrupt.btn_explorer"))
         self.btn_explorer.clicked.connect(self._open_selected_in_explorer)
         footer.addWidget(self.btn_explorer)
 
-        self.btn_export_csv = QPushButton("📄 Export CSV...")
+        self.btn_export_csv = QPushButton(tr("corrupt.btn_export_csv"))
         self.btn_export_csv.setEnabled(False)
         self.btn_export_csv.clicked.connect(self.export_csv)
         footer.addWidget(self.btn_export_csv)
 
         footer.addStretch()
-        btn_close = QPushButton("ปิด (Close)")
+        btn_close = QPushButton(tr("common.close"))
         btn_close.clicked.connect(self.close)
         footer.addWidget(btn_close)
         layout.addLayout(footer)
@@ -1419,7 +1321,7 @@ class CorruptFileDialog(MinimizableDialog):
             _b.setDefault(False)
 
     def _browse_root(self):
-        folder = QFileDialog.getExistingDirectory(self, "เลือกโฟลเดอร์ที่ต้องการตรวจสอบ", self.input_root.text())
+        folder = QFileDialog.getExistingDirectory(self, tr("corrupt.browse_title"), self.input_root.text())
         if folder:
             self.root_path = folder
             self.input_root.setText(folder)
@@ -1427,7 +1329,7 @@ class CorruptFileDialog(MinimizableDialog):
     def start_scan(self):
         target = self.input_root.text().strip()
         if not target or not os.path.isdir(target):
-            QMessageBox.warning(self, "โฟลเดอร์ไม่ถูกต้อง", "กรุณาเลือกโฟลเดอร์ที่มีอยู่จริงก่อนเริ่มตรวจสอบ")
+            QMessageBox.warning(self, tr("corrupt.warn_invalid_title"), tr("corrupt.warn_invalid_body"))
             return
         from workers import CorruptScannerWorker
         self.root_path = target
@@ -1438,7 +1340,7 @@ class CorruptFileDialog(MinimizableDialog):
         self.btn_browse.setEnabled(False)
         self.btn_stop.setEnabled(True)
         self.btn_export_csv.setEnabled(False)
-        self.lbl_status.setText("⏳ กำลังรวบรวมรายชื่อไฟล์และตรวจสอบความสมบูรณ์...")
+        self.lbl_status.setText(tr("corrupt.status_starting"))
 
         self.worker = CorruptScannerWorker(target)
         self.worker.signals.progress.connect(self.on_progress)
@@ -1449,7 +1351,7 @@ class CorruptFileDialog(MinimizableDialog):
         if self.worker is not None:
             self.worker.stop()
             self.btn_stop.setEnabled(False)
-            self.lbl_status.setText("🛑 กำลังหยุดการตรวจสอบ...")
+            self.lbl_status.setText(tr("corrupt.status_stopping"))
 
     @pyqtSlot(int, int, str)
     def on_progress(self, cur, tot, fname):
@@ -1457,7 +1359,7 @@ class CorruptFileDialog(MinimizableDialog):
             return
         pct = int((cur / tot) * 100) if tot > 0 else 0
         self.progress_bar.setValue(pct)
-        self.lbl_status.setText(f"กำลังตรวจ ({cur:,}/{tot:,}): {fname}")
+        self.lbl_status.setText(tr("corrupt.status_progress", cur=cur, tot=tot, name=fname))
 
     @pyqtSlot(list, int)
     def on_finished(self, bad_files, total_checked):
@@ -1473,13 +1375,11 @@ class CorruptFileDialog(MinimizableDialog):
 
         if not self.corrupt_files:
             self.btn_export_csv.setEnabled(False)
-            self.lbl_status.setText(f"✅ ตรวจเสร็จแล้ว {total_checked:,} ไฟล์ — ไม่พบไฟล์เสียหาย!")
+            self.lbl_status.setText(tr("corrupt.status_clean", total=total_checked))
             return
 
         self.btn_export_csv.setEnabled(True)
-        self.lbl_status.setText(
-            f"⚠️ ตรวจแล้ว {total_checked:,} ไฟล์ — พบไฟล์เสีย {len(self.corrupt_files):,} ไฟล์ (ดับเบิลคลิกเพื่อเปิดใน Explorer)"
-        )
+        self.lbl_status.setText(tr("corrupt.status_found", total=total_checked, bad=len(self.corrupt_files)))
         for path, problem in self.corrupt_files:
             item = QListWidgetItem(f"❌ {os.path.basename(path)}  —  [{problem}]  ({os.path.dirname(path)})")
             item.setData(Qt.ItemDataRole.UserRole, path)
@@ -1502,14 +1402,14 @@ class CorruptFileDialog(MinimizableDialog):
         target = output_path
         if not target:
             default_csv = os.path.join(self.root_path or os.getcwd(), "corrupt_files.csv")
-            target, _ = QFileDialog.getSaveFileName(self, "Save Corrupt Files Report (CSV)", default_csv, "CSV Files (*.csv)")
+            target, _ = QFileDialog.getSaveFileName(self, tr("corrupt.save_csv_title"), default_csv, "CSV Files (*.csv)")
         if not target:
             return False
         with open(target, "w", newline="", encoding="utf-8-sig") as f:
             writer = csv.writer(f)
             writer.writerow(["path", "problem"])
             writer.writerows(self.corrupt_files)
-        self.lbl_status.setText(f"📄 บันทึกรายงานแล้ว: {target} ({len(self.corrupt_files):,} ไฟล์)")
+        self.lbl_status.setText(tr("corrupt.status_exported", path=target, count=len(self.corrupt_files)))
         return True
 
     def _cleanup_corrupt_worker(self):
@@ -1637,6 +1537,7 @@ class QuickInspectorPanel(QFrame):
         self.current_mode = None  # 'file' | 'folder' | None
         self.current_path = None
         self.current_artist_name = None
+        self._last_folder_args = None
         self.setMinimumWidth(270)
         self.setMaximumWidth(420)
 
@@ -1647,13 +1548,13 @@ class QuickInspectorPanel(QFrame):
         # Header
         hdr = QHBoxLayout()
         hdr.setContentsMargins(0, 0, 0, 0)
-        lbl_hdr = QLabel("ℹ️ Quick Inspector")
-        lbl_hdr.setStyleSheet("font-size: 13px; font-weight: bold; color: #93c5fd; background: transparent; border: none;")
-        hdr.addWidget(lbl_hdr)
+        self.lbl_hdr = QLabel(tr("insp.header"))
+        self.lbl_hdr.setStyleSheet("font-size: 13px; font-weight: bold; color: #93c5fd; background: transparent; border: none;")
+        hdr.addWidget(self.lbl_hdr)
         hdr.addStretch()
         self.btn_close = QPushButton("✕")
         self.btn_close.setFixedSize(24, 24)
-        self.btn_close.setToolTip("Close Inspector (I)")
+        self.btn_close.setToolTip(tr("insp.close_tip"))
         self.btn_close.setStyleSheet(
             "QPushButton { background: transparent; border: none; color: #9ca3af; font-weight: bold; padding: 0px; }"
             "QPushButton:hover { color: #ffffff; background: #2d2d38; border-radius: 4px; }"
@@ -1676,7 +1577,7 @@ class QuickInspectorPanel(QFrame):
         self.body_layout.setSpacing(10)
 
         # Preview image box
-        self.lbl_preview = QLabel("คลิกเลือกภาพหรือโฟลเดอร์\nเพื่อดูรายละเอียดและแท็ก")
+        self.lbl_preview = QLabel(tr("insp.empty_preview"))
         self.lbl_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_preview.setFixedHeight(192)
         self.lbl_preview.setStyleSheet(
@@ -1685,7 +1586,7 @@ class QuickInspectorPanel(QFrame):
         self.body_layout.addWidget(self.lbl_preview)
 
         # Title & Meta
-        self.lbl_title = QLabel("No selection")
+        self.lbl_title = QLabel(tr("insp.empty_title"))
         self.lbl_title.setWordWrap(True)
         self.lbl_title.setStyleSheet("font-size: 13px; font-weight: bold; color: #f3f4f6; background: transparent;")
         self.body_layout.addWidget(self.lbl_title)
@@ -1702,17 +1603,17 @@ class QuickInspectorPanel(QFrame):
         # Quick action buttons
         act_row = QHBoxLayout()
         act_row.setSpacing(6)
-        self.btn_fav = QPushButton("☆ Fav")
+        self.btn_fav = QPushButton(tr("insp.btn_fav"))
         self.btn_fav.setStyleSheet("padding: 5px 8px; font-size: 12px;")
         self.btn_fav.clicked.connect(self._on_fav_clicked)
         act_row.addWidget(self.btn_fav)
 
-        self.btn_primary = QPushButton("🔍 Lightbox")
+        self.btn_primary = QPushButton(tr("insp.btn_lightbox"))
         self.btn_primary.setStyleSheet("padding: 5px 8px; font-size: 12px;")
         self.btn_primary.clicked.connect(self._on_primary_clicked)
         act_row.addWidget(self.btn_primary)
 
-        self.btn_explorer = QPushButton("📂 Open")
+        self.btn_explorer = QPushButton(tr("insp.btn_folder"))
         self.btn_explorer.setStyleSheet("padding: 5px 8px; font-size: 12px;")
         self.btn_explorer.clicked.connect(self._on_explorer_clicked)
         act_row.addWidget(self.btn_explorer)
@@ -1767,28 +1668,40 @@ class QuickInspectorPanel(QFrame):
                 continue
             btn = QPushButton(tag_name.replace("_", " "))
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setToolTip(f"Click to search: {prefix}{tag_name}")
+            btn.setToolTip(tr("insp.chip_tip", query=f"{prefix}{tag_name}"))
             btn.setStyleSheet(chip_css)
             query = f"{prefix}{tag_name}"
             btn.clicked.connect(lambda _checked=False, q=query: self.tag_clicked.emit(q))
             fl.addWidget(btn)
         if len(tags_list) > max_items:
-            more = QLabel(f"+{len(tags_list) - max_items} more")
+            more = QLabel(tr("insp.more", count=len(tags_list) - max_items))
             more.setStyleSheet("font-size: 11px; color: #6b7280; padding: 2px 4px;")
             fl.addWidget(more)
 
         gl.addWidget(chips_host)
         self.tags_outer_layout.addWidget(group_widget)
 
+    def retranslate_ui(self):
+        self.lbl_hdr.setText(tr("insp.header"))
+        self.btn_close.setToolTip(tr("insp.close_tip"))
+        if self.current_mode == "file" and self.current_path:
+            self.inspect_file(self.current_path, icon=getattr(self, "_last_icon", None), db_file=self.db_file)
+        elif self.current_mode == "folder" and self._last_folder_args:
+            self.inspect_folder(*self._last_folder_args)
+        else:
+            self.clear_inspection()
+
     def clear_inspection(self):
         self.current_mode = None
         self.current_path = None
         self.current_artist_name = None
+        self._last_icon = None
+        self._last_folder_args = None
         self.lbl_preview.setPixmap(QPixmap())
-        self.lbl_preview.setText("คลิกเลือกภาพหรือโฟลเดอร์\nเพื่อดูรายละเอียดและแท็ก")
-        self.lbl_title.setText("ไม่ได้เลือกรายการ")
+        self.lbl_preview.setText(tr("insp.empty_preview"))
+        self.lbl_title.setText(tr("insp.empty_title"))
         self.lbl_rating.setVisible(False)
-        self.lbl_meta.setText("คลิก 1 ครั้งที่รูปภาพเพื่อดูแท็กและกดค้นหาทันที")
+        self.lbl_meta.setText(tr("insp.empty_meta"))
         self.btn_fav.setVisible(False)
         self.btn_primary.setVisible(False)
         self.btn_explorer.setVisible(False)
@@ -1805,7 +1718,7 @@ class QuickInspectorPanel(QFrame):
             self.lbl_preview.setPixmap(scaled)
         else:
             self.lbl_preview.setPixmap(QPixmap())
-            self.lbl_preview.setText("No preview")
+            self.lbl_preview.setText(tr("insp.no_preview"))
 
     def inspect_file(self, file_path, icon=None, db_file=None):
         from database import get_file_tags
@@ -1813,10 +1726,12 @@ class QuickInspectorPanel(QFrame):
         self.current_mode = "file"
         self.current_path = file_path
         self.current_artist_name = None
+        self._last_icon = icon
+        self._last_folder_args = None
         active_db = db_file or self.db_file
 
         fname = os.path.basename(file_path) if file_path else ""
-        self.lbl_title.setText(fname or "Unknown File")
+        self.lbl_title.setText(fname or tr("insp.unknown_file"))
 
         # Preview: try cached thumbnail from icon first, or load file thumbnail safely
         pix = None
@@ -1838,9 +1753,9 @@ class QuickInspectorPanel(QFrame):
                 m_str = format_timestamp(st.st_mtime)
                 c_str = format_timestamp(get_file_ctime(st))
                 if m_str:
-                    date_parts.append(f"📅 Modified: {m_str}")
+                    date_parts.append(tr("insp.modified", ts=m_str))
                 if c_str:
-                    date_parts.append(f"🕒 Created: {c_str}")
+                    date_parts.append(tr("insp.created", ts=c_str))
             except Exception:
                 pass
             ext = os.path.splitext(file_path)[1].lower()
@@ -1870,17 +1785,17 @@ class QuickInspectorPanel(QFrame):
         if rating:
             r_low = str(rating).lower()
             if r_low == "general":
-                self.lbl_rating.setText("🟢 SFW (General)")
+                self.lbl_rating.setText(tr("insp.rating_general"))
                 self.lbl_rating.setStyleSheet(
                     "background: #064e3b; color: #a7f3d0; border: 1px solid #10b981; border-radius: 6px; padding: 3px 8px; font-size: 11px; font-weight: bold;"
                 )
             elif r_low == "sensitive":
-                self.lbl_rating.setText("⚠️ Sensitive / Ecchi")
+                self.lbl_rating.setText(tr("insp.rating_sensitive"))
                 self.lbl_rating.setStyleSheet(
                     "background: #78350f; color: #fde68a; border: 1px solid #f59e0b; border-radius: 6px; padding: 3px 8px; font-size: 11px; font-weight: bold;"
                 )
             else:
-                self.lbl_rating.setText(f"🔞 NSFW ({r_low.title()})")
+                self.lbl_rating.setText(tr("insp.rating_nsfw", rating=r_low.title()))
                 self.lbl_rating.setStyleSheet(
                     "background: #7f1d1d; color: #fecaca; border: 1px solid #ef4444; border-radius: 6px; padding: 3px 8px; font-size: 11px; font-weight: bold;"
                 )
@@ -1889,11 +1804,11 @@ class QuickInspectorPanel(QFrame):
             self.lbl_rating.setVisible(False)
 
         self.btn_fav.setVisible(True)
-        self.btn_fav.setText("⭐ Favorited" if is_fav else "☆ Fav")
+        self.btn_fav.setText(tr("insp.btn_favorited") if is_fav else tr("insp.btn_fav"))
         self.btn_primary.setVisible(True)
-        self.btn_primary.setText("🔍 Lightbox")
+        self.btn_primary.setText(tr("insp.btn_lightbox"))
         self.btn_explorer.setVisible(True)
-        self.btn_explorer.setText("📂 Folder")
+        self.btn_explorer.setText(tr("insp.btn_folder"))
 
         self._clear_tags_container()
         chars = (tags or {}).get("characters") or []
@@ -1901,13 +1816,13 @@ class QuickInspectorPanel(QFrame):
         custom = (tags or {}).get("custom") or []
         general = (tags or {}).get("general") or []
 
-        self._add_tag_group("👤 Characters (คลิกเพื่อค้นหา)", chars, "char:", "#312e81", "#6366f1", "#e0e7ff", max_items=12)
-        self._add_tag_group("🎬 Series / Copyright", series, "series:", "#064e3b", "#10b981", "#d1fae5", max_items=8)
-        self._add_tag_group("🏷️ Custom Tags", custom, "tag:", "#78350f", "#f59e0b", "#fef3c7", max_items=12)
-        self._add_tag_group("🔖 General Tags", general, "tag:", "#1f2937", "#4b5563", "#e5e7eb", max_items=24)
+        self._add_tag_group(tr("insp.grp_chars"), chars, "char:", "#312e81", "#6366f1", "#e0e7ff", max_items=12)
+        self._add_tag_group(tr("insp.grp_series"), series, "series:", "#064e3b", "#10b981", "#d1fae5", max_items=8)
+        self._add_tag_group(tr("insp.grp_custom"), custom, "tag:", "#78350f", "#f59e0b", "#fef3c7", max_items=12)
+        self._add_tag_group(tr("insp.grp_general"), general, "tag:", "#1f2937", "#4b5563", "#e5e7eb", max_items=24)
 
         if not (chars or series or custom or general):
-            empty = QLabel("ยังไม่มีแท็ก AI สำหรับไฟล์นี้")
+            empty = QLabel(tr("insp.no_tags"))
             empty.setStyleSheet("font-size: 12px; color: #6b7280; padding: 4px 0px;")
             self.tags_outer_layout.addWidget(empty)
 
@@ -1915,6 +1830,7 @@ class QuickInspectorPanel(QFrame):
         self.current_mode = "folder"
         self.current_path = folder_path
         self.current_artist_name = display_name or str(artist_id)
+        self._last_folder_args = (folder_path, artist_id, display_name, file_count, icon, mtime, ctime)
 
         self.lbl_title.setText(self.current_artist_name)
         self.lbl_rating.setVisible(False)
@@ -1927,13 +1843,13 @@ class QuickInspectorPanel(QFrame):
                     ctime = get_file_ctime(st)
             except Exception:
                 pass
-        meta_lines = [f"🆔 Artist ID: {artist_id}   •   🖼️ {file_count:,} files"]
+        meta_lines = [tr("insp.folder_meta", aid=artist_id, count=file_count)]
         m_str = format_timestamp(mtime)
         c_str = format_timestamp(ctime)
         if m_str:
-            meta_lines.append(f"📅 Modified: {m_str}")
+            meta_lines.append(tr("insp.modified", ts=m_str))
         if c_str:
-            meta_lines.append(f"🕒 Created: {c_str}")
+            meta_lines.append(tr("insp.created", ts=c_str))
         self.lbl_meta.setText("\n".join(meta_lines))
 
         pix = icon.pixmap(240, 240) if (icon is not None and not icon.isNull()) else None
@@ -1941,13 +1857,13 @@ class QuickInspectorPanel(QFrame):
 
         self.btn_fav.setVisible(False)
         self.btn_primary.setVisible(True)
-        self.btn_primary.setText("🤖 AI Scan")
+        self.btn_primary.setText(tr("insp.btn_ai_scan"))
         self.btn_explorer.setVisible(True)
-        self.btn_explorer.setText("📂 Explorer")
+        self.btn_explorer.setText(tr("insp.btn_explorer"))
 
         self._clear_tags_container()
         self._add_tag_group(
-            "🔎 Quick Filter",
+            tr("insp.grp_quick_filter"),
             [str(artist_id)],
             "artist:",
             "#1e3a8a",
@@ -1977,20 +1893,14 @@ class RelocateLibraryDialog(MinimizableDialog):
         super().__init__(parent)
         self.db_file = db_file
         self.new_root_selected = None
-        self.setWindowTitle("📂 Relocate Library Path (ย้ายตำแหน่งคลังไฟล์)")
+        self.setWindowTitle(tr("reloc.title"))
         self.resize(580, 300)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(18, 18, 18, 18)
         layout.setSpacing(12)
 
-        banner = QLabel(
-            "<b style='color:#93c5fd; font-size:14px;'>📂 ย้ายตำแหน่งคลังรูปภาพโดยไม่เสียแท็ก AI &amp; Favorites</b><br>"
-            "<span style='color:#9ca3af; font-size:12px;'>"
-            "ใช้เมื่อย้ายโฟลเดอร์ Pixiv ไปไดรฟ์ใหม่หรือเครื่องใหม่ — ระบบจะแก้ Prefix ของ Path ในฐานข้อมูลทันที "
-            "โดยไม่ต้องสแกน AI ใหม่ทั้งคลัง"
-            "</span>"
-        )
+        banner = QLabel(tr("reloc.banner"))
         banner.setWordWrap(True)
         banner.setStyleSheet(
             "background-color: #161822; border: 1px solid #2b344d; border-radius: 8px; padding: 12px;"
@@ -1998,27 +1908,27 @@ class RelocateLibraryDialog(MinimizableDialog):
         layout.addWidget(banner)
 
         row_old = QHBoxLayout()
-        lbl_old = QLabel("Path เดิม (Old):")
+        lbl_old = QLabel(tr("reloc.lbl_old"))
         lbl_old.setFixedWidth(115)
         self.old_path_input = QLineEdit(current_root or "")
-        self.old_path_input.setPlaceholderText("เช่น F:/Resilio Sync/Pixiv")
+        self.old_path_input.setPlaceholderText(tr("reloc.old_placeholder"))
         row_old.addWidget(lbl_old)
         row_old.addWidget(self.old_path_input)
         layout.addLayout(row_old)
 
         row_new = QHBoxLayout()
-        lbl_new = QLabel("Path ใหม่ (New):")
+        lbl_new = QLabel(tr("reloc.lbl_new"))
         lbl_new.setFixedWidth(115)
         self.new_path_input = QLineEdit()
-        self.new_path_input.setPlaceholderText("เช่น G:/ArtArchive/Pixiv")
-        btn_browse = QPushButton("Browse...")
+        self.new_path_input.setPlaceholderText(tr("reloc.new_placeholder"))
+        btn_browse = QPushButton(tr("reloc.btn_browse"))
         btn_browse.clicked.connect(self._browse_new_path)
         row_new.addWidget(lbl_new)
         row_new.addWidget(self.new_path_input)
         row_new.addWidget(btn_browse)
         layout.addLayout(row_new)
 
-        self.lbl_status = QLabel("💡 แนะนำ: สำรองไฟล์ pixiv_artists.db ไว้ก่อนหากไม่แน่ใจเรื่อง Path")
+        self.lbl_status = QLabel(tr("reloc.tip"))
         self.lbl_status.setStyleSheet("color: #9ca3af; font-size: 12px;")
         self.lbl_status.setWordWrap(True)
         layout.addWidget(self.lbl_status)
@@ -2027,9 +1937,9 @@ class RelocateLibraryDialog(MinimizableDialog):
 
         btns = QHBoxLayout()
         btns.addStretch()
-        btn_cancel = QPushButton("ยกเลิก")
+        btn_cancel = QPushButton(tr("reloc.btn_cancel"))
         btn_cancel.clicked.connect(self.reject)
-        self.btn_apply = QPushButton("✅ อัปเดต Path ในฐานข้อมูล")
+        self.btn_apply = QPushButton(tr("reloc.btn_apply"))
         self.btn_apply.setStyleSheet(
             "QPushButton { background-color: #0d9488; border: 1px solid #14b8a6; color: #ffffff; font-weight: bold; padding: 7px 16px; }"
             "QPushButton:hover { background-color: #14b8a6; }"
@@ -2043,7 +1953,7 @@ class RelocateLibraryDialog(MinimizableDialog):
             _b.setDefault(False)
 
     def _browse_new_path(self):
-        folder = QFileDialog.getExistingDirectory(self, "เลือกโฟลเดอร์คลังรูปภาพใหม่")
+        folder = QFileDialog.getExistingDirectory(self, tr("reloc.browse_title"))
         if folder:
             self.new_path_input.setText(folder)
 
@@ -2053,13 +1963,13 @@ class RelocateLibraryDialog(MinimizableDialog):
         old_p = self.old_path_input.text().strip()
         new_p = self.new_path_input.text().strip()
         if not old_p or not new_p:
-            QMessageBox.warning(self, "ข้อมูลไม่ครบ", "กรุณาระบุทั้ง Path เดิมและ Path ใหม่")
+            QMessageBox.warning(self, tr("reloc.warn_missing_title"), tr("reloc.warn_missing_body"))
             return
 
         reply = QMessageBox.question(
             self,
-            "ยืนยันการย้าย Path คลังไฟล์",
-            f"ระบบจะเปลี่ยน Path Prefix ในฐานข้อมูลจาก:\n  {old_p}\nเป็น:\n  {new_p}\n\nต้องการดำเนินการต่อหรือไม่?",
+            tr("reloc.confirm_title"),
+            tr("reloc.confirm_body", old_p=old_p, new_p=new_p),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if reply != QMessageBox.StandardButton.Yes:
@@ -2070,15 +1980,12 @@ class RelocateLibraryDialog(MinimizableDialog):
             self.new_root_selected = new_p
             QMessageBox.information(
                 self,
-                "ย้าย Path สำเร็จ",
-                f"อัปเดตฐานข้อมูลเรียบร้อยแล้ว!\n\n"
-                f"• file_index: {res['file_index']:,} แถว\n"
-                f"• file_tags: {res['file_tags']:,} แถว\n"
-                f"• file_thumbnails: {res['file_thumbnails']:,} แถว",
+                tr("reloc.done_title"),
+                tr("reloc.done_body", file_index=res['file_index'], file_tags=res['file_tags'], file_thumbnails=res['file_thumbnails']),
             )
             self.accept()
         except Exception as e:
-            QMessageBox.critical(self, "ผิดพลาด", f"ไม่สามารถอัปเดต Path ได้:\n{e}")
+            QMessageBox.critical(self, tr("common.error"), tr("reloc.err_body", err=e))
 
 
 class ThumbnailItemDelegate(QStyledItemDelegate):

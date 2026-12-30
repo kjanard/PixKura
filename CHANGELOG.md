@@ -4,17 +4,26 @@ All notable changes to the PixKura project will be documented in this file.
 
 ---
 
-## [Unreleased] - Post v2.7.0-V.35
+## [Version 2.8.0-V.36] - 2026-12-30
 
 ### Added
+* **🌐 Full Bilingual EN / TH Live Language Switching (`i18n.py`, `main.py`, `style_sheet.py`, `config.py`, `config.json.example`)**:
+  * Added a pure-stdlib, lock-free thread-safe i18n engine (`get_language`, `set_language`, `init_language_from_config`, `register_language_listener`, `tr`) with **931 EN / TH translation keys** (100% key and `{placeholder}` parity).
+  * Default language is **`en` (English)** when `"language"` is not yet set in `config.json` (deterministic in `unittest` mode).
+  * Added a 1-click **`🌐 EN` / `🌐 TH`** pill button at the far right of the top toolbar (plus **`🧰 Tools ▾` → `🌐 Language`** submenu) for instant live switching without restart, persisting `"language"` via `update_app_config` delta saves.
+  * Added `name_en` / `name_th` and `get_ai_model_display_name()` for all AI models in `AVAILABLE_AI_MODELS`.
+* **Complete UI & Worker Log Localization**:
+  * Localized Splash Launcher (`splash_launcher.py`), Main Window & context menus (`main.py`), `ThumbnailListModel` tooltips (`models.py`), shared components & utility dialogs (`components.py`), 4-Tab Dashboard (`dashboard_dialog.py`), 3-Tab AI Tagger (`ai_tag_dialog.py`), 2-Tab Download Manager (`download_dialog.py`), Lightbox Viewer (`lightbox_viewer.py`), Tagger downloads/errors (`tagger.py`), and all background worker/scanner logs (`workers.py`) while keeping standard technical terms intact.
+  * Preserved language-invariant rules: DB tags, `.txt` captions, search syntax, `"[Deleted User]"` DB writes, `"SAFETY_ABORT"` prefix, `"SUCCESS"`/`"ERROR:"` optimizer protocol, CSV header `["path", "problem"]`, and all `QComboBox userData` values.
 * **Read-Only Corrupt File Checker (`🧰 Tools ▾` → `🩺 Check Corrupt Files...`)**: Added `CorruptScannerWorker` (`workers.py`) and `CorruptFileDialog` (`components.py`) to inspect 0-byte files, image decode errors (`PIL verify()+load()`), ZIP/Ugoira CRC integrity (`zipfile.testzip()`), and video first-frame readability (OpenCV) without modifying, moving, or deleting source files. Supports Explorer double-click and UTF-8-SIG CSV report export.
 * **Date Modified vs Date Created Clarity & Sort Persistence**: Added `get_file_ctime()` (prefers `st_birthtime`, falls back to `st_ctime`) and `format_timestamp()` (`utils.py`), switched the date filter label to a selectable `Date Modified` / `Date Created` combobox (`main.py`, `StreamScanner.date_field`), displayed both `📅 Modified:` and `🕒 Created:` in tooltips and `QuickInspectorPanel`, preserved non-zero `folder_ctime` in `FolderCacheScanner`, and persisted `sort_mode` in `config.json`.
-* **Dual Progress Bars & Split Status Lines in AI Tagger Dialog**: Added `stage_progress` signal (`workers.py`), separate `Overall` and `Current Stage` progress bars, dedicated Stage status vs Detected Tag labels (`ai_tag_dialog.py`), dynamic unit/speed readouts (`Illust IDs` / `ID/s`, `ชื่อ/Wiki` / `รายการ/s`, `ไฟล์` / `FPS`), and Stage 2 monotonic progress reporting across `DanbooruTagResolverWorker`.
+* **Dual Progress Bars & Split Status Lines in AI Tagger Dialog**: Added `stage_progress` signal (`workers.py`), separate `Overall` and `Current Stage` progress bars, dedicated Stage status vs Detected Tag labels (`ai_tag_dialog.py`), dynamic unit/speed readouts (`Illust IDs` / `ID/s`, `Names/Wiki` / `items/s`, `Files` / `FPS`), and Stage 2 monotonic progress reporting across `DanbooruTagResolverWorker`.
 
 ### Fixed
 * **Offline Download Tagging, Stage 2 `pixiv_meta:` & Scoped Katakana (`cjk_s:`)**: `PixivDownloaderWorker._apply_cached_pixiv_tags_offline()` now reuses cached `cjk:` / `cjk_series:` entries and `series_phrase_to_tag`; `DanbooruTagResolverWorker` Stage 2 reads `pixiv_meta:{illust_id}` (with `(title, iid_fp)` memoization to prevent cross-file leakage) and queries katakana names with `series_hints` via `cjk_s:` at `min_post_count=1` so rare side characters (e.g., illust `152001399`) can resolve.
 * **Rating-Only File Rescue**: Quick Mode (`AiTaggingWorker`) and `MasterCascadeTagWorker._collect_untagged_files()` now treat rows containing only `rating`/`favorite`/`custom` categories (`5, 9, 10, 11, 99`) as still needing tags.
-* Automated test suite expanded to **91 passing tests**.
+* **Test Suite & Cleanups**: Updated 5 Thai-specific assertions in `tests/test_ui_dialogs.py` to match `"en"` default, added `test_v36_i18n_en_th_completeness_and_live_switching` (verifying EN/TH key/placeholder parity, clean EN mode, live switching, dialog instantiation, and config persistence), and removed trailing whitespace in `main.py`.
+* Automated test suite expanded to **92 passing tests**.
 
 ---
 

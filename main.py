@@ -61,6 +61,10 @@ from style_sheet import DARK_STYLESHEET
 from PyQt6.QtGui import QIcon, QPixmap, QImage, QDesktopServices, QColor, QAction, QShortcut, QKeySequence
 
 from config import DB_FILE, CONFIG_FILE, ALL_MEDIA_EXT, AppConfig, load_app_config, update_app_config
+from i18n import (
+    tr, get_language, set_language, init_language_from_config,
+    register_language_listener, unregister_language_listener, TRANSLATIONS
+)
 from database import (
     DatabaseSetup, get_file_tags, get_all_characters, get_all_series,
     get_all_search_suggestions, toggle_file_favorite, is_file_favorite, set_files_favorite
@@ -167,69 +171,89 @@ class PixivManagerApp(QMainWindow):
         # Row 1: Path + Core Workflows + Consolidated Tools Dropdown
         top_bar = QHBoxLayout()
         top_bar.setSpacing(8)
-        self.btn_back = QPushButton("← Back"); self.btn_back.setObjectName("btn_back"); self.btn_back.setFixedWidth(82); self.btn_back.clicked.connect(self.go_back); self.btn_back.setVisible(False); top_bar.addWidget(self.btn_back)
-        self.path_input = QLineEdit(); self.path_input.setReadOnly(True); self.path_input.setPlaceholderText("Select your Pixiv library folder..."); top_bar.addWidget(self.path_input)
-        self.btn_browse = QPushButton("📂 Browse"); self.btn_browse.setToolTip("Select Library Folder"); self.btn_browse.clicked.connect(self.browse_folder); top_bar.addWidget(self.btn_browse)
-        self.btn_download = QPushButton("⬇️ Download"); self.btn_download.setObjectName("btn_download"); self.btn_download.setToolTip("Open Pixiv Download Manager & Batch Queue"); self.btn_download.clicked.connect(self.open_download_tool); top_bar.addWidget(self.btn_download)
-        self.btn_ai_tag = QPushButton("🤖 AI Tagger"); self.btn_ai_tag.setObjectName("btn_ai_tag"); self.btn_ai_tag.setToolTip("Open AI Character & Booru Tag Scanner"); self.btn_ai_tag.clicked.connect(lambda: self.open_ai_tag_dialog()); top_bar.addWidget(self.btn_ai_tag)
-        self.btn_dashboard = QPushButton("📊 Dashboard"); self.btn_dashboard.setObjectName("btn_dashboard"); self.btn_dashboard.setToolTip("Open Library Analytics Dashboard"); self.btn_dashboard.clicked.connect(self.open_dashboard_dialog); top_bar.addWidget(self.btn_dashboard)
+        self.btn_back = QPushButton(tr("main.btn_back")); self.btn_back.setObjectName("btn_back"); self.btn_back.setFixedWidth(82); self.btn_back.clicked.connect(self.go_back); self.btn_back.setVisible(False); top_bar.addWidget(self.btn_back)
+        self.path_input = QLineEdit(); self.path_input.setReadOnly(True); self.path_input.setPlaceholderText(tr("main.path_placeholder")); top_bar.addWidget(self.path_input)
+        self.btn_browse = QPushButton(tr("main.btn_browse")); self.btn_browse.setToolTip(tr("main.btn_browse_tip")); self.btn_browse.clicked.connect(self.browse_folder); top_bar.addWidget(self.btn_browse)
+        self.btn_download = QPushButton(tr("main.btn_download")); self.btn_download.setObjectName("btn_download"); self.btn_download.setToolTip(tr("main.btn_download_tip")); self.btn_download.clicked.connect(self.open_download_tool); top_bar.addWidget(self.btn_download)
+        self.btn_ai_tag = QPushButton(tr("main.btn_ai_tag")); self.btn_ai_tag.setObjectName("btn_ai_tag"); self.btn_ai_tag.setToolTip(tr("main.btn_ai_tag_tip")); self.btn_ai_tag.clicked.connect(lambda: self.open_ai_tag_dialog()); top_bar.addWidget(self.btn_ai_tag)
+        self.btn_dashboard = QPushButton(tr("main.btn_dashboard")); self.btn_dashboard.setObjectName("btn_dashboard"); self.btn_dashboard.setToolTip(tr("main.btn_dashboard_tip")); self.btn_dashboard.clicked.connect(self.open_dashboard_dialog); top_bar.addWidget(self.btn_dashboard)
 
         # Tools Dropdown Menu (Consolidates maintenance & utility tools to keep toolbar uncluttered)
         self.btn_tools = QToolButton()
         self.btn_tools.setObjectName("btn_tools")
-        self.btn_tools.setText("🧰 Tools")
-        self.btn_tools.setToolTip("Maintenance & Library Tools (Rescan, Update Names, Duplicates, Export, Optimize DB, Relocate)")
+        self.btn_tools.setText(tr("main.btn_tools"))
+        self.btn_tools.setToolTip(tr("main.btn_tools_tip"))
         self.btn_tools.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.tools_menu = QMenu(self)
 
-        self.btn_rescan = QAction("🔄 Rescan Folders (F5)", self)
+        self.btn_rescan = QAction(tr("main.act_rescan_folders"), self)
         self.btn_rescan.triggered.connect(self.force_rescan_files)
         self.tools_menu.addAction(self.btn_rescan)
 
-        self.btn_update = QAction("✨ Update Artist Names", self)
+        self.btn_update = QAction(tr("main.act_update_names"), self)
         self.btn_update.triggered.connect(self.start_name_update)
         self.tools_menu.addAction(self.btn_update)
 
-        self.btn_randomize_covers = QAction("🎲 Randomize Folder Covers", self)
+        self.btn_randomize_covers = QAction(tr("main.act_randomize_covers"), self)
         self.btn_randomize_covers.triggered.connect(self.randomize_folder_covers)
         self.tools_menu.addAction(self.btn_randomize_covers)
 
         self.tools_menu.addSeparator()
 
-        self.btn_duplicates = QAction("🔍 Find Duplicates (dHash)", self)
-        self.btn_duplicates.setToolTip("Find Duplicate or Similar Artworks (Perceptual dHash)")
+        self.btn_duplicates = QAction(tr("main.act_duplicates"), self)
+        self.btn_duplicates.setToolTip(tr("main.act_duplicates_tip"))
         self.btn_duplicates.triggered.connect(self.open_duplicate_finder_dialog)
         self.tools_menu.addAction(self.btn_duplicates)
 
-        self.btn_corrupt_check = QAction("🩺 Check Corrupt Files...", self)
-        self.btn_corrupt_check.setToolTip("Read-only integrity scan for 0-byte, corrupt images, bad ZIP/Ugoira, and unreadable videos")
+        self.btn_corrupt_check = QAction(tr("main.act_corrupt_check"), self)
+        self.btn_corrupt_check.setToolTip(tr("main.act_corrupt_check_tip"))
         self.btn_corrupt_check.triggered.connect(self.open_corrupt_checker_dialog)
         self.tools_menu.addAction(self.btn_corrupt_check)
 
-        self.btn_export_dataset = QAction("📦 Export LoRA Dataset", self)
-        self.btn_export_dataset.setToolTip("Export Artworks + .txt Captions for LoRA / Colab")
+        self.btn_export_dataset = QAction(tr("main.act_export_dataset"), self)
+        self.btn_export_dataset.setToolTip(tr("main.act_export_dataset_tip"))
         self.btn_export_dataset.triggered.connect(self.open_dataset_exporter_dialog)
         self.tools_menu.addAction(self.btn_export_dataset)
 
         self.tools_menu.addSeparator()
 
-        self.act_optimize_db = QAction("🧹 Optimize Database (VACUUM)", self)
+        self.act_optimize_db = QAction(tr("main.act_optimize_db"), self)
         self.act_optimize_db.triggered.connect(self.optimize_database)
         self.tools_menu.addAction(self.act_optimize_db)
 
-        self.act_relocate_library = QAction("📂 Relocate Library Path...", self)
+        self.act_relocate_library = QAction(tr("main.act_relocate_library"), self)
         self.act_relocate_library.triggered.connect(self.open_relocate_library_dialog)
         self.tools_menu.addAction(self.act_relocate_library)
 
+        self.tools_menu.addSeparator()
+
+        self.lang_menu = self.tools_menu.addMenu(tr("common.lang_menu"))
+        self.act_lang_en = QAction(tr("common.lang_en"), self)
+        self.act_lang_en.setCheckable(True)
+        self.act_lang_en.triggered.connect(lambda: self.switch_language("en"))
+        self.lang_menu.addAction(self.act_lang_en)
+
+        self.act_lang_th = QAction(tr("common.lang_th"), self)
+        self.act_lang_th.setCheckable(True)
+        self.act_lang_th.triggered.connect(lambda: self.switch_language("th"))
+        self.lang_menu.addAction(self.act_lang_th)
+
         self.btn_tools.setMenu(self.tools_menu)
         top_bar.addWidget(self.btn_tools)
+
+        self.btn_lang = QPushButton(tr("common.lang_btn_th") if get_language() == "th" else tr("common.lang_btn_en"))
+        self.btn_lang.setObjectName("btn_lang")
+        self.btn_lang.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_lang.setToolTip(tr("common.lang_btn_tooltip"))
+        self.btn_lang.clicked.connect(self.toggle_language)
+        top_bar.addWidget(self.btn_lang)
         main_layout.addLayout(top_bar)
 
         # Row 2: View Mode Radios + Quick Toggles (Favorites, SFW Lock, Quick Inspector)
         control_bar = QHBoxLayout()
         control_bar.setSpacing(10)
         view_group = QButtonGroup(self)
-        self.rb_folders = QRadioButton("Folders"); self.rb_all = QRadioButton("All Files"); self.rb_photos = QRadioButton("All Photos"); self.rb_anim = QRadioButton("All Animate")
+        self.rb_folders = QRadioButton(tr("main.rb_folders")); self.rb_all = QRadioButton(tr("main.rb_all")); self.rb_photos = QRadioButton(tr("main.rb_photos")); self.rb_anim = QRadioButton(tr("main.rb_anim"))
         self.rb_folders.setChecked(True)
         for rb in [self.rb_folders, self.rb_all, self.rb_photos, self.rb_anim]:
             view_group.addButton(rb); rb.toggled.connect(self.refresh_view); control_bar.addWidget(rb)
@@ -237,39 +261,39 @@ class PixivManagerApp(QMainWindow):
 
         line = QFrame(); line.setFrameShape(QFrame.Shape.VLine); line.setFrameShadow(QFrame.Shadow.Sunken); control_bar.addWidget(line)
 
-        self.btn_favorites = QPushButton("⭐ Favorites")
-        self.btn_favorites.setToolTip("Show Favorite Artworks (is:fav)")
+        self.btn_favorites = QPushButton(tr("main.btn_favorites"))
+        self.btn_favorites.setToolTip(tr("main.btn_favorites_tip"))
         self.btn_favorites.clicked.connect(lambda: self.apply_search_query_from_help("is:fav"))
         control_bar.addWidget(self.btn_favorites)
 
-        self.btn_sfw_lock = QPushButton("🛡️ SFW")
+        self.btn_sfw_lock = QPushButton(tr("main.btn_sfw"))
         self.btn_sfw_lock.setObjectName("btn_sfw_lock")
         self.btn_sfw_lock.setCheckable(True)
-        self.btn_sfw_lock.setToolTip("1-Click SFW Mode — แสดงเฉพาะภาพปลอดภัย (ซ่อนภาพ 18+ ทั้งหมด)")
+        self.btn_sfw_lock.setToolTip(tr("main.btn_sfw_tip"))
         self.btn_sfw_lock.toggled.connect(self.toggle_sfw_lock)
         control_bar.addWidget(self.btn_sfw_lock)
 
-        self.btn_nsfw_lock = QPushButton("🔞 NSFW")
+        self.btn_nsfw_lock = QPushButton(tr("main.btn_nsfw"))
         self.btn_nsfw_lock.setObjectName("btn_nsfw_lock")
         self.btn_nsfw_lock.setCheckable(True)
-        self.btn_nsfw_lock.setToolTip("1-Click NSFW Mode — แสดงเฉพาะภาพ 18+ (NSFW Only)")
+        self.btn_nsfw_lock.setToolTip(tr("main.btn_nsfw_tip"))
         self.btn_nsfw_lock.toggled.connect(self.toggle_nsfw_lock)
         control_bar.addWidget(self.btn_nsfw_lock)
 
-        self.btn_select_mode = QPushButton("☑️ Select")
+        self.btn_select_mode = QPushButton(tr("main.btn_select"))
         self.btn_select_mode.setObjectName("btn_select_mode")
         self.btn_select_mode.setCheckable(True)
         self.btn_select_mode.setVisible(False)
-        self.btn_select_mode.setToolTip("เปิด/ปิดโหมดเลือกหลายภาพ (คลิกภาพเพื่อเลือก, หรือใช้ Ctrl+คลิก / Shift+คลิก / Ctrl+A / Esc)")
+        self.btn_select_mode.setToolTip(tr("main.btn_select_tip"))
         self.btn_select_mode.toggled.connect(self.toggle_select_mode)
         control_bar.addWidget(self.btn_select_mode)
 
         control_bar.addStretch()
 
-        self.btn_inspector = QPushButton("ℹ️ Info")
+        self.btn_inspector = QPushButton(tr("main.btn_info"))
         self.btn_inspector.setObjectName("btn_inspector")
         self.btn_inspector.setCheckable(True)
-        self.btn_inspector.setToolTip("Toggle Right-Side Quick Inspector Drawer (Ctrl+I)")
+        self.btn_inspector.setToolTip(tr("main.btn_info_tip"))
         self.btn_inspector.toggled.connect(self.toggle_inspector_panel)
         control_bar.addWidget(self.btn_inspector)
         main_layout.addLayout(control_bar)
@@ -296,9 +320,10 @@ class PixivManagerApp(QMainWindow):
 
         # Row 1: Search keyword input and buttons
         row1 = QHBoxLayout()
-        row1.addWidget(QLabel("Search:"))
+        self.lbl_search = QLabel(tr("main.lbl_search"))
+        row1.addWidget(self.lbl_search)
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("Search names, tag:..., char:..., artist:..., or is:fav")
+        self.search_input.setPlaceholderText(tr("main.search_placeholder"))
         self.search_input.returnPressed.connect(self.perform_search)
 
         # Dynamic Auto-complete & Suggestions
@@ -330,19 +355,19 @@ class PixivManagerApp(QMainWindow):
         self.search_input.setCompleter(self.search_completer)
         row1.addWidget(self.search_input)
 
-        btn_go = QPushButton("Go")
-        btn_go.clicked.connect(self.perform_search)
-        row1.addWidget(btn_go)
+        self.btn_search_go = QPushButton(tr("main.btn_go"))
+        self.btn_search_go.clicked.connect(self.perform_search)
+        row1.addWidget(self.btn_search_go)
 
-        btn_clear = QPushButton("Clear")
-        btn_clear.clicked.connect(self.clear_search)
-        row1.addWidget(btn_clear)
+        self.btn_search_clear = QPushButton(tr("main.btn_clear"))
+        self.btn_search_clear.clicked.connect(self.clear_search)
+        row1.addWidget(self.btn_search_clear)
 
-        btn_help = QPushButton("❓ Help")
-        btn_help.setToolTip("Search Syntax Guide & Safety Help (คู่มือการค้นหาและความปลอดภัย)")
-        btn_help.setStyleSheet("QPushButton { color: #60a5fa; font-weight: bold; }")
-        btn_help.clicked.connect(self.show_search_help_dialog)
-        row1.addWidget(btn_help)
+        self.btn_search_help = QPushButton(tr("main.btn_help"))
+        self.btn_search_help.setToolTip(tr("main.btn_help_tip"))
+        self.btn_search_help.setStyleSheet("QPushButton { color: #60a5fa; font-weight: bold; }")
+        self.btn_search_help.clicked.connect(self.show_search_help_dialog)
+        row1.addWidget(self.btn_search_help)
         panel_layout.addLayout(row1)
 
         # Row 2: Sort, Size, and Date Modified dropdowns
@@ -350,15 +375,10 @@ class PixivManagerApp(QMainWindow):
         row2.setContentsMargins(0, 0, 0, 0)
         row2.setSpacing(12)
 
-        row2.addWidget(QLabel("Sort:"))
+        self.lbl_sort = QLabel(tr("main.lbl_sort"))
+        row2.addWidget(self.lbl_sort)
         self.sort_combo = QComboBox()
-        self.sort_combo.addItems([
-            "Name (A-Z)", "Name (Z-A)",
-            "File Count (High->Low)", "File Count (Low->High)",
-            "Date Modified (New->Old)", "Date Modified (Old->New)",
-            "Date Created (New->Old)", "Date Created (Old->New)",
-            "Random"
-        ])
+        self.sort_combo.addItems(self._sort_combo_labels(folders=True))
         self.sort_combo.currentIndexChanged.connect(self._on_sort_combo_changed)
         row2.addWidget(self.sort_combo)
 
@@ -368,40 +388,49 @@ class PixivManagerApp(QMainWindow):
         adv_layout.setContentsMargins(0, 0, 0, 0)
         adv_layout.setSpacing(12)
 
-        adv_layout.addWidget(QLabel("Safety:"))
+        self.lbl_safety = QLabel(tr("main.lbl_safety"))
+        adv_layout.addWidget(self.lbl_safety)
         self.rating_filter = QComboBox()
-        self.rating_filter.addItem("All (ทั้งหมด)", "ALL")
-        self.rating_filter.addItem("🟢 SFW Only (ปลอดภัย / ไม่โป๊)", "SFW")
-        self.rating_filter.addItem("🔞 NSFW Only (18+ / ผู้ใหญ่)", "NSFW")
-        self.rating_filter.addItem("⚠️ Sensitive / Ecchi", "SENSITIVE")
-        self.rating_filter.addItem("🔞 Questionable", "QUESTIONABLE")
-        self.rating_filter.addItem("🔞 Explicit", "EXPLICIT")
+        self.rating_filter.addItem(tr("main.rating_all"), "ALL")
+        self.rating_filter.addItem(tr("main.rating_sfw"), "SFW")
+        self.rating_filter.addItem(tr("main.rating_nsfw"), "NSFW")
+        self.rating_filter.addItem(tr("main.rating_sensitive"), "SENSITIVE")
+        self.rating_filter.addItem(tr("main.rating_questionable"), "QUESTIONABLE")
+        self.rating_filter.addItem(tr("main.rating_explicit"), "EXPLICIT")
         self.rating_filter.setMinimumWidth(180)
         self.rating_filter.currentIndexChanged.connect(self.perform_search)
         adv_layout.addWidget(self.rating_filter)
 
-        adv_layout.addWidget(QLabel("Size:"))
+        self.lbl_size = QLabel(tr("main.lbl_size"))
+        adv_layout.addWidget(self.lbl_size)
         self.size_filter = QComboBox()
-        self.size_filter.addItems(["All Sizes", "Small (< 2 MB)", "Medium (2 - 10 MB)", "Large (10 - 50 MB)", "Huge (> 50 MB)"])
+        self.size_filter.addItems([
+            tr("main.size_all"), tr("main.size_small"), tr("main.size_medium"),
+            tr("main.size_large"), tr("main.size_huge")
+        ])
         self.size_filter.currentIndexChanged.connect(self.perform_search)
         adv_layout.addWidget(self.size_filter)
 
         self.date_field_combo = QComboBox()
-        self.date_field_combo.addItem("Date Modified:", "mtime")
-        self.date_field_combo.addItem("Date Created:", "ctime")
-        self.date_field_combo.setToolTip("เลือกกรองวันที่ตาม Date Modified (แก้ไข) หรือ Date Created (สร้างไฟล์)")
+        self.date_field_combo.addItem(tr("main.date_field_mtime"), "mtime")
+        self.date_field_combo.addItem(tr("main.date_field_ctime"), "ctime")
+        self.date_field_combo.setToolTip(tr("main.date_field_tip"))
         self.date_field_combo.currentIndexChanged.connect(self.perform_search)
         adv_layout.addWidget(self.date_field_combo)
         self.date_filter = QComboBox()
-        self.date_filter.addItems(["All Dates", "Today", "Last 7 Days", "Last 30 Days", "Last Year"])
+        self.date_filter.addItems([
+            tr("main.date_all"), tr("main.date_today"), tr("main.date_7d"),
+            tr("main.date_30d"), tr("main.date_year")
+        ])
         self.date_filter.currentIndexChanged.connect(self.perform_search)
         adv_layout.addWidget(self.date_filter)
 
-        adv_layout.addWidget(QLabel("Character:"))
+        self.lbl_character = QLabel(tr("main.lbl_character"))
+        adv_layout.addWidget(self.lbl_character)
         self.char_filter = QComboBox()
         self.char_filter.setEditable(True)
         self.char_filter.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        self.char_filter.addItem("All Characters", None)
+        self.char_filter.addItem(tr("main.all_characters"), "__ALL__")
         self.char_filter.setMinimumWidth(190)
         self.char_filter.setMaximumWidth(270)
 
@@ -425,7 +454,7 @@ class PixivManagerApp(QMainWindow):
                 char_comp.popup().setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
 
         if self.char_filter.lineEdit():
-            self.char_filter.lineEdit().setPlaceholderText("Search character...")
+            self.char_filter.lineEdit().setPlaceholderText(tr("main.char_placeholder"))
             self.char_filter.lineEdit().returnPressed.connect(self.perform_search)
         self.char_filter.currentIndexChanged.connect(self.perform_search)
         adv_layout.addWidget(self.char_filter)
@@ -451,37 +480,37 @@ class PixivManagerApp(QMainWindow):
         sel_layout.setContentsMargins(12, 6, 12, 6)
         sel_layout.setSpacing(8)
 
-        self.lbl_selection_count = QLabel("☑️ เลือกแล้ว 0 ไฟล์")
+        self.lbl_selection_count = QLabel(tr("main.sel_count", count=0))
         sel_layout.addWidget(self.lbl_selection_count)
 
-        self.btn_sel_all = QPushButton("เลือกทั้งหมด (Ctrl+A)")
+        self.btn_sel_all = QPushButton(tr("main.sel_all"))
         self.btn_sel_all.clicked.connect(self.select_all_current_view)
         sel_layout.addWidget(self.btn_sel_all)
 
-        self.btn_sel_invert = QPushButton("กลับด้าน")
+        self.btn_sel_invert = QPushButton(tr("main.sel_invert"))
         self.btn_sel_invert.clicked.connect(self.invert_selection_current_view)
         sel_layout.addWidget(self.btn_sel_invert)
 
-        self.btn_sel_clear = QPushButton("ล้างที่เลือก (Esc)")
+        self.btn_sel_clear = QPushButton(tr("main.sel_clear"))
         self.btn_sel_clear.clicked.connect(self.clear_selection_current_view)
         sel_layout.addWidget(self.btn_sel_clear)
 
         sel_layout.addStretch()
 
-        self.btn_sel_fav = QPushButton("⭐ Favorite")
-        self.btn_sel_fav.setToolTip("เพิ่มภาพที่เลือกทั้งหมดลงรายการโปรด (is:fav)")
+        self.btn_sel_fav = QPushButton(tr("main.sel_fav"))
+        self.btn_sel_fav.setToolTip(tr("main.sel_fav_tip"))
         self.btn_sel_fav.clicked.connect(lambda: self.batch_favorite_selected())
         sel_layout.addWidget(self.btn_sel_fav)
 
-        self.btn_sel_copy = QPushButton("📁 Copy to Folder...")
+        self.btn_sel_copy = QPushButton(tr("main.sel_copy"))
         self.btn_sel_copy.setObjectName("btn_sel_copy")
-        self.btn_sel_copy.setToolTip("คัดลอกไฟล์ต้นฉบับที่เลือกไปยังโฟลเดอร์ปลายทาง (ไม่สร้าง .txt และไม่แก้ไฟล์เดิม)")
+        self.btn_sel_copy.setToolTip(tr("main.sel_copy_tip"))
         self.btn_sel_copy.clicked.connect(lambda: self.copy_selected_files_to_folder())
         sel_layout.addWidget(self.btn_sel_copy)
 
-        self.btn_sel_export = QPushButton("📦 Export Dataset (+ .txt)")
+        self.btn_sel_export = QPushButton(tr("main.sel_export"))
         self.btn_sel_export.setObjectName("btn_sel_export")
-        self.btn_sel_export.setToolTip("ส่งออกภาพที่เลือกพร้อมไฟล์แคปชัน .txt สำหรับเทรน LoRA / AI Model")
+        self.btn_sel_export.setToolTip(tr("main.sel_export_tip"))
         self.btn_sel_export.clicked.connect(lambda: self.export_selected_dataset())
         sel_layout.addWidget(self.btn_sel_export)
 
@@ -556,10 +585,10 @@ class PixivManagerApp(QMainWindow):
         zl = QHBoxLayout(zoom_box)
         zl.setContentsMargins(4, 0, 4, 0)
         zl.setSpacing(6)
-        lbl_z_icon = QLabel("🔍")
-        lbl_z_icon.setFixedWidth(18)
-        lbl_z_icon.setToolTip("Adjust Thumbnail Size (or Ctrl + Mouse Wheel)")
-        lbl_z_icon.setStyleSheet("background: transparent; color: #9ca3af;")
+        self.lbl_zoom_icon = QLabel("🔍")
+        self.lbl_zoom_icon.setFixedWidth(18)
+        self.lbl_zoom_icon.setToolTip(tr("main.zoom_tip"))
+        self.lbl_zoom_icon.setStyleSheet("background: transparent; color: #9ca3af;")
         self.thumb_zoom_slider = QSlider(Qt.Orientation.Horizontal)
         self.thumb_zoom_slider.setObjectName("thumb_zoom_slider")
         self.thumb_zoom_slider.setRange(120, 320)
@@ -567,16 +596,16 @@ class PixivManagerApp(QMainWindow):
         self.thumb_zoom_slider.setPageStep(20)
         self.thumb_zoom_slider.setValue(self.thumb_size)
         self.thumb_zoom_slider.setFixedWidth(105)
-        self.thumb_zoom_slider.setToolTip("Thumbnail Size: 120px – 320px (Ctrl + Scroll)")
+        self.thumb_zoom_slider.setToolTip(tr("main.zoom_slider_tip"))
         self.thumb_zoom_slider.valueChanged.connect(self.apply_thumbnail_zoom)
         self.lbl_zoom_size = QLabel(f"{self.thumb_size}px")
         self.lbl_zoom_size.setFixedWidth(40)
         self.lbl_zoom_size.setStyleSheet("background: transparent; color: #9ca3af; font-size: 11px;")
-        zl.addWidget(lbl_z_icon)
+        zl.addWidget(self.lbl_zoom_icon)
         zl.addWidget(self.thumb_zoom_slider)
         zl.addWidget(self.lbl_zoom_size)
         self.status_bar.addPermanentWidget(zoom_box)
-        self.status_bar.showMessage("Ready")
+        self.status_bar.showMessage(tr("common.ready"))
         self.default_folder_icon = QIcon(); pix = QPixmap(180, 180); pix.fill(QColor(80, 80, 80)); self.default_folder_icon.addPixmap(pix)
         
         self.setAcceptDrops(True)
@@ -589,6 +618,8 @@ class PixivManagerApp(QMainWindow):
         QShortcut(QKeySequence("Escape"), self, self.handle_escape_shortcut)
 
         self.load_config()
+        register_language_listener(self._on_language_changed)
+        self._sync_lang_controls()
         saved_sort = 0
         try:
             saved_sort = int(self.config.get("sort_mode", 0) or 0)
@@ -606,6 +637,168 @@ class PixivManagerApp(QMainWindow):
         self.thumb_zoom_slider.blockSignals(False)
         self.apply_thumbnail_zoom(saved_thumb, persist=False)
         self.refresh_character_filters()
+
+    @staticmethod
+    def _sort_combo_labels(folders=True):
+        return [
+            tr("main.sort_name_az"), tr("main.sort_name_za"),
+            tr("main.sort_count_desc") if folders else tr("main.sort_size_desc"),
+            tr("main.sort_count_asc") if folders else tr("main.sort_size_asc"),
+            tr("main.sort_mtime_desc"), tr("main.sort_mtime_asc"),
+            tr("main.sort_ctime_desc"), tr("main.sort_ctime_asc"),
+            tr("main.sort_random"),
+        ]
+
+    def _sync_lang_controls(self):
+        cur = get_language()
+        if hasattr(self, "btn_lang"):
+            self.btn_lang.setText(tr("common.lang_btn_th") if cur == "th" else tr("common.lang_btn_en"))
+            self.btn_lang.setToolTip(tr("common.lang_btn_tooltip"))
+        if hasattr(self, "act_lang_en"):
+            self.act_lang_en.setChecked(cur == "en")
+        if hasattr(self, "act_lang_th"):
+            self.act_lang_th.setChecked(cur == "th")
+
+    def toggle_language(self):
+        nxt = "th" if get_language() == "en" else "en"
+        self.switch_language(nxt)
+
+    def switch_language(self, lang: str, persist: bool = True):
+        norm = set_language(lang, notify=True)
+        self.config["language"] = norm
+        if persist and "unittest" not in sys.modules:
+            self.save_config()
+
+    def _on_language_changed(self, _lang: str):
+        if getattr(self, "_is_closing", False):
+            return
+        self.retranslate_ui()
+
+    def retranslate_ui(self):
+        """Updates all persistent Main Window labels, combos, chips, tooltips, and child panels live."""
+        self.btn_back.setText(tr("main.btn_back"))
+        self.path_input.setPlaceholderText(tr("main.path_placeholder"))
+        self.btn_browse.setText(tr("main.btn_browse"))
+        self.btn_browse.setToolTip(tr("main.btn_browse_tip"))
+        self.btn_download.setText(tr("main.btn_download"))
+        self.btn_download.setToolTip(tr("main.btn_download_tip"))
+        self.btn_ai_tag.setText(tr("main.btn_ai_tag"))
+        self.btn_ai_tag.setToolTip(tr("main.btn_ai_tag_tip"))
+        self.btn_dashboard.setText(tr("main.btn_dashboard"))
+        self.btn_dashboard.setToolTip(tr("main.btn_dashboard_tip"))
+        self.btn_tools.setText(tr("main.btn_tools"))
+        self.btn_tools.setToolTip(tr("main.btn_tools_tip"))
+
+        is_folders = self.rb_folders.isChecked()
+        self.btn_rescan.setText(tr("main.act_rescan_folders") if is_folders else tr("main.act_rescan_files"))
+        self.btn_update.setText(tr("main.act_update_names"))
+        self.btn_randomize_covers.setText(tr("main.act_randomize_covers"))
+        self.btn_duplicates.setText(tr("main.act_duplicates"))
+        self.btn_duplicates.setToolTip(tr("main.act_duplicates_tip"))
+        self.btn_corrupt_check.setText(tr("main.act_corrupt_check"))
+        self.btn_corrupt_check.setToolTip(tr("main.act_corrupt_check_tip"))
+        self.btn_export_dataset.setText(tr("main.act_export_dataset"))
+        self.btn_export_dataset.setToolTip(tr("main.act_export_dataset_tip"))
+        self.act_optimize_db.setText(tr("main.act_optimize_db"))
+        self.act_relocate_library.setText(tr("main.act_relocate_library"))
+        self.lang_menu.setTitle(tr("common.lang_menu"))
+        self.act_lang_en.setText(tr("common.lang_en"))
+        self.act_lang_th.setText(tr("common.lang_th"))
+        self._sync_lang_controls()
+
+        self.rb_folders.setText(tr("main.rb_folders"))
+        self.rb_all.setText(tr("main.rb_all"))
+        self.rb_photos.setText(tr("main.rb_photos"))
+        self.rb_anim.setText(tr("main.rb_anim"))
+        self.btn_favorites.setText(tr("main.btn_favorites"))
+        self.btn_favorites.setToolTip(tr("main.btn_favorites_tip"))
+        self.btn_sfw_lock.setText(tr("main.btn_sfw_only") if self.btn_sfw_lock.isChecked() else tr("main.btn_sfw"))
+        self.btn_sfw_lock.setToolTip(tr("main.btn_sfw_tip"))
+        self.btn_nsfw_lock.setText(tr("main.btn_nsfw_only") if self.btn_nsfw_lock.isChecked() else tr("main.btn_nsfw"))
+        self.btn_nsfw_lock.setToolTip(tr("main.btn_nsfw_tip"))
+        self.btn_select_mode.setText(tr("main.btn_selecting") if self.btn_select_mode.isChecked() else tr("main.btn_select"))
+        self.btn_select_mode.setToolTip(tr("main.btn_select_tip"))
+        self.btn_inspector.setText(tr("main.btn_info"))
+        self.btn_inspector.setToolTip(tr("main.btn_info_tip"))
+
+        self.lbl_search.setText(tr("main.lbl_search"))
+        self.search_input.setPlaceholderText(tr("main.search_placeholder"))
+        self.btn_search_go.setText(tr("main.btn_go"))
+        self.btn_search_clear.setText(tr("main.btn_clear"))
+        self.btn_search_help.setText(tr("main.btn_help"))
+        self.btn_search_help.setToolTip(tr("main.btn_help_tip"))
+        self.lbl_sort.setText(tr("main.lbl_sort"))
+        self.lbl_safety.setText(tr("main.lbl_safety"))
+        self.lbl_size.setText(tr("main.lbl_size"))
+        self.lbl_character.setText(tr("main.lbl_character"))
+
+        # Signal-blocked combo text updates preserving selected index & userData
+        self.sort_combo.blockSignals(True)
+        for i, lbl in enumerate(self._sort_combo_labels(folders=is_folders)):
+            if i < self.sort_combo.count():
+                self.sort_combo.setItemText(i, lbl)
+        self.sort_combo.blockSignals(False)
+
+        rating_keys = ("main.rating_all", "main.rating_sfw", "main.rating_nsfw", "main.rating_sensitive", "main.rating_questionable", "main.rating_explicit")
+        self.rating_filter.blockSignals(True)
+        for i, rk in enumerate(rating_keys):
+            if i < self.rating_filter.count():
+                self.rating_filter.setItemText(i, tr(rk))
+        self.rating_filter.blockSignals(False)
+
+        size_keys = ("main.size_all", "main.size_small", "main.size_medium", "main.size_large", "main.size_huge")
+        self.size_filter.blockSignals(True)
+        for i, sk in enumerate(size_keys):
+            if i < self.size_filter.count():
+                self.size_filter.setItemText(i, tr(sk))
+        self.size_filter.blockSignals(False)
+
+        self.date_field_combo.blockSignals(True)
+        if self.date_field_combo.count() >= 2:
+            self.date_field_combo.setItemText(0, tr("main.date_field_mtime"))
+            self.date_field_combo.setItemText(1, tr("main.date_field_ctime"))
+        self.date_field_combo.setToolTip(tr("main.date_field_tip"))
+        self.date_field_combo.blockSignals(False)
+
+        date_keys = ("main.date_all", "main.date_today", "main.date_7d", "main.date_30d", "main.date_year")
+        self.date_filter.blockSignals(True)
+        for i, dk in enumerate(date_keys):
+            if i < self.date_filter.count():
+                self.date_filter.setItemText(i, tr(dk))
+        self.date_filter.blockSignals(False)
+
+        self.char_filter.blockSignals(True)
+        if self.char_filter.count() > 0:
+            was_all = self.char_filter.currentIndex() == 0
+            self.char_filter.setItemText(0, tr("main.all_characters"))
+            if was_all and self.char_filter.isEditable():
+                self.char_filter.setEditText(tr("main.all_characters"))
+        if self.char_filter.lineEdit():
+            self.char_filter.lineEdit().setPlaceholderText(tr("main.char_placeholder"))
+        self.char_filter.blockSignals(False)
+
+        self.btn_sel_all.setText(tr("main.sel_all"))
+        self.btn_sel_invert.setText(tr("main.sel_invert"))
+        self.btn_sel_clear.setText(tr("main.sel_clear"))
+        self.btn_sel_fav.setText(tr("main.sel_fav"))
+        self.btn_sel_fav.setToolTip(tr("main.sel_fav_tip"))
+        self.btn_sel_copy.setText(tr("main.sel_copy"))
+        self.btn_sel_copy.setToolTip(tr("main.sel_copy_tip"))
+        self.btn_sel_export.setText(tr("main.sel_export"))
+        self.btn_sel_export.setToolTip(tr("main.sel_export_tip"))
+        self._update_selection_bar()
+
+        self.lbl_zoom_icon.setToolTip(tr("main.zoom_tip"))
+        self.thumb_zoom_slider.setToolTip(tr("main.zoom_slider_tip"))
+
+        self.update_active_filter_chips()
+        for mdl in (self.folders_model, self.files_model, self.detail_model):
+            mdl.clear_tooltip_cache()
+        if hasattr(self, "loading_overlay") and hasattr(self.loading_overlay, "retranslate_ui"):
+            self.loading_overlay.retranslate_ui()
+        if hasattr(self, "inspector_panel") and hasattr(self.inspector_panel, "retranslate_ui"):
+            self.inspector_panel.retranslate_ui()
+        self.status_bar.showMessage(tr("common.ready"), 2500)
 
     def dragEnterEvent(self, event):
         if getattr(self, "_is_optimizing_db", False):
@@ -710,24 +903,24 @@ class PixivManagerApp(QMainWindow):
             if hasattr(self, 'btn_nsfw_lock') and self.btn_nsfw_lock.isChecked():
                 self.btn_nsfw_lock.blockSignals(True)
                 self.btn_nsfw_lock.setChecked(False)
-                self.btn_nsfw_lock.setText("🔞 NSFW")
+                self.btn_nsfw_lock.setText(tr("main.btn_nsfw"))
                 self.btn_nsfw_lock.blockSignals(False)
-            self.btn_sfw_lock.setText("🛡️ SFW Only")
+            self.btn_sfw_lock.setText(tr("main.btn_sfw_only"))
             idx = self.rating_filter.findData("SFW")
             self.rating_filter.blockSignals(True)
             if idx >= 0:
                 self.rating_filter.setCurrentIndex(idx)
             self.rating_filter.setEnabled(False)
             self.rating_filter.blockSignals(False)
-            self.status_bar.showMessage("🛡️ SFW Mode ON — ซ่อนภาพ 18+ ทั้งหมดแล้ว", 3500)
+            self.status_bar.showMessage(tr("main.status_sfw_on"), 3500)
         else:
-            self.btn_sfw_lock.setText("🛡️ SFW")
+            self.btn_sfw_lock.setText(tr("main.btn_sfw"))
             self.rating_filter.blockSignals(True)
             self.rating_filter.setEnabled(True)
             if self.rating_filter.currentData() == "SFW":
                 self.rating_filter.setCurrentIndex(0)
             self.rating_filter.blockSignals(False)
-            self.status_bar.showMessage("🔓 SFW Mode OFF", 2500)
+            self.status_bar.showMessage(tr("main.status_sfw_off"), 2500)
 
         self.update_active_filter_chips()
         if checked and self.rb_folders.isChecked() and self.current_folder:
@@ -740,24 +933,24 @@ class PixivManagerApp(QMainWindow):
             if hasattr(self, 'btn_sfw_lock') and self.btn_sfw_lock.isChecked():
                 self.btn_sfw_lock.blockSignals(True)
                 self.btn_sfw_lock.setChecked(False)
-                self.btn_sfw_lock.setText("🛡️ SFW")
+                self.btn_sfw_lock.setText(tr("main.btn_sfw"))
                 self.btn_sfw_lock.blockSignals(False)
-            self.btn_nsfw_lock.setText("🔞 NSFW Only")
+            self.btn_nsfw_lock.setText(tr("main.btn_nsfw_only"))
             idx = self.rating_filter.findData("NSFW")
             self.rating_filter.blockSignals(True)
             if idx >= 0:
                 self.rating_filter.setCurrentIndex(idx)
             self.rating_filter.setEnabled(False)
             self.rating_filter.blockSignals(False)
-            self.status_bar.showMessage("🔞 NSFW Mode ON — แสดงเฉพาะภาพ 18+", 3500)
+            self.status_bar.showMessage(tr("main.status_nsfw_on"), 3500)
         else:
-            self.btn_nsfw_lock.setText("🔞 NSFW")
+            self.btn_nsfw_lock.setText(tr("main.btn_nsfw"))
             self.rating_filter.blockSignals(True)
             self.rating_filter.setEnabled(True)
             if self.rating_filter.currentData() == "NSFW":
                 self.rating_filter.setCurrentIndex(0)
             self.rating_filter.blockSignals(False)
-            self.status_bar.showMessage("🔓 NSFW Mode OFF", 2500)
+            self.status_bar.showMessage(tr("main.status_nsfw_off"), 2500)
 
         self.update_active_filter_chips()
         if checked and self.rb_folders.isChecked() and self.current_folder:
@@ -924,7 +1117,7 @@ class PixivManagerApp(QMainWindow):
         for idx, tok in enumerate(tokens):
             low = tok.lower()
             if low == "is:fav":
-                disp = "⭐ Favorites"
+                disp = tr("main.chip_favorites")
             elif low.startswith("char:"):
                 disp = f"👤 {tok}"
             elif low.startswith("series:"):
@@ -943,9 +1136,9 @@ class PixivManagerApp(QMainWindow):
             is_sfw = active_rating == 'SFW'
             is_nsfw = active_rating in ('NSFW', 'QUESTIONABLE', 'EXPLICIT')
             if is_sfw and self.btn_sfw_lock.isChecked():
-                r_label = "🛡️ SFW Only"
+                r_label = tr("main.chip_sfw")
             elif active_rating == 'NSFW' and hasattr(self, 'btn_nsfw_lock') and self.btn_nsfw_lock.isChecked():
-                r_label = "🔞 NSFW Only"
+                r_label = tr("main.chip_nsfw")
             else:
                 r_label = self.rating_filter.currentText()
             style_key = "sfw" if is_sfw else ("nsfw" if is_nsfw else "true")
@@ -961,11 +1154,11 @@ class PixivManagerApp(QMainWindow):
 
         # 5. Date dropdown
         if hasattr(self, 'date_filter') and self.date_filter.currentIndex() > 0:
-            df_label = "Created" if (hasattr(self, 'date_field_combo') and self.date_field_combo.currentData() == 'ctime') else "Modified"
+            df_label = tr("main.chip_created") if (hasattr(self, 'date_field_combo') and self.date_field_combo.currentData() == 'ctime') else tr("main.chip_modified")
             _make_chip(f"📅 {df_label}: {self.date_filter.currentText()}", lambda _c=False: self.date_filter.setCurrentIndex(0))
 
         if chips_added >= 2:
-            btn_all = QPushButton("Clear All", self.filter_chips_bar)
+            btn_all = QPushButton(tr("main.chip_clear_all"), self.filter_chips_bar)
             btn_all.setProperty("filterChip", "clear")
             btn_all.setStyleSheet(
                 "QPushButton { background-color: transparent; border: 1px solid #4b5563; border-radius: 11px; "
@@ -1100,19 +1293,13 @@ class PixivManagerApp(QMainWindow):
         if current_sort_idx < 0: current_sort_idx = 0
 
         if self.rb_folders.isChecked():
-            self.stacked_widget.setCurrentWidget(self.page_folders); self.btn_rescan.setText("🔄 Rescan Folders (F5)")
+            self.stacked_widget.setCurrentWidget(self.page_folders); self.btn_rescan.setText(tr("main.act_rescan_folders"))
             self._sync_list_zoom(self.list_folders, self.thumb_size)
             self.btn_randomize_covers.setVisible(True)
             self.advanced_filter_widget.setVisible(False)
             
             self.sort_combo.clear()
-            self.sort_combo.addItems([
-                "Name (A-Z)", "Name (Z-A)",
-                "File Count (High->Low)", "File Count (Low->High)",
-                "Date Modified (New->Old)", "Date Modified (Old->New)",
-                "Date Created (New->Old)", "Date Created (Old->New)",
-                "Random"
-            ])
+            self.sort_combo.addItems(self._sort_combo_labels(folders=True))
             self.sort_combo.setCurrentIndex(min(current_sort_idx, self.sort_combo.count() - 1))
             self.sort_combo.blockSignals(False)
             
@@ -1146,24 +1333,18 @@ class PixivManagerApp(QMainWindow):
                         filtered = all_items
                     self.folders_model.update_data(filtered)
                     self.folders_model.sort(self.sort_combo.currentIndex())
-                    self.status_bar.showMessage(f"Found {len(filtered)} folders.")
+                    self.status_bar.showMessage(tr("main.status_found_folders", count=len(filtered)))
                     self.folder_scroll_timer.start(50)
                 else:
                     self.folder_scroll_timer.start(50)
         else:
-            self.stacked_widget.setCurrentWidget(self.page_files); self.btn_rescan.setText("🔄 Rescan Files (F5)")
+            self.stacked_widget.setCurrentWidget(self.page_files); self.btn_rescan.setText(tr("main.act_rescan_files"))
             self._sync_list_zoom(self.list_files, self.thumb_size)
             self.btn_randomize_covers.setVisible(False)
             self.advanced_filter_widget.setVisible(True)
             
             self.sort_combo.clear()
-            self.sort_combo.addItems([
-                "Name (A-Z)", "Name (Z-A)",
-                "File Size (High->Low)", "File Size (Low->High)",
-                "Date Modified (New->Old)", "Date Modified (Old->New)",
-                "Date Created (New->Old)", "Date Created (Old->New)",
-                "Random"
-            ])
+            self.sort_combo.addItems(self._sort_combo_labels(folders=False))
             self.sort_combo.setCurrentIndex(min(current_sort_idx, self.sort_combo.count() - 1))
             self.sort_combo.blockSignals(False)
             
@@ -1175,8 +1356,8 @@ class PixivManagerApp(QMainWindow):
         self._folder_scan_completed = False
         self.folders_model.update_data([])
         self.folder_item_map.clear()
-        self.status_bar.showMessage("Loading folders..."); self.progress_bar.setVisible(True)
-        self.loading_overlay.start("🔍 กำลังตรวจสอบข้อมูลโฟลเดอร์...")
+        self.status_bar.showMessage(tr("main.status_loading_folders")); self.progress_bar.setVisible(True)
+        self.loading_overlay.start(tr("main.overlay_folders"))
         
         self.scan_worker = FolderCacheScanner(folder, DB_FILE, self.scan_gen_id, force_full=force_full, deep_check=deep_check)
         self.scan_worker.signals.scan_batch.connect(self.handle_folder_cache_batch)
@@ -1218,7 +1399,7 @@ class PixivManagerApp(QMainWindow):
         if self.folder_queue:
             self.total_to_generate = len(self.folder_queue)
             self.generated_count = 0
-            self.status_bar.showMessage(f"Loaded list. Generating {self.total_to_generate} thumbnails...")
+            self.status_bar.showMessage(tr("main.status_gen_thumbs", count=self.total_to_generate))
             if self.rb_folders.isChecked(): self.scan_timer.start()
         self.folder_scroll_timer.start(50)
 
@@ -1300,7 +1481,7 @@ class PixivManagerApp(QMainWindow):
     def handle_new_folder_found(self, gen_id, count):
         if gen_id != self.scan_gen_id: return
         self._folder_scan_completed = True
-        self.progress_bar.setVisible(False); self.status_bar.showMessage("Folder list loaded.")
+        self.progress_bar.setVisible(False); self.status_bar.showMessage(tr("main.status_folders_loaded"))
         idx = self.sort_combo.currentIndex()
         if idx >= 0:
             self.folders_model.sort(idx)
@@ -1325,8 +1506,8 @@ class PixivManagerApp(QMainWindow):
         elif search_keyword:
             info_parts.append(f"Keyword: {search_keyword}")
 
-        self.status_bar.showMessage(f"Indexing {' | '.join(info_parts)} files..."); self.progress_bar.setVisible(True)
-        self.loading_overlay.start("📂 กำลังสแกนหาไฟล์...")
+        self.status_bar.showMessage(tr("main.status_indexing", info=' | '.join(info_parts))); self.progress_bar.setVisible(True)
+        self.loading_overlay.start(tr("main.overlay_files"))
         
         self.scan_worker = StreamScanner(folder, DB_FILE, self.scan_gen_id, use_cache, filter_mode,
                                          min_size, max_size, min_mtime, search_keyword, tag_filter,
@@ -1339,16 +1520,13 @@ class PixivManagerApp(QMainWindow):
         if getattr(self, "_is_optimizing_db", False):
             return
         msgBox = QMessageBox(self)
-        msgBox.setWindowTitle("Rescan Options")
-        msgBox.setText("Select Action:\n\n"
-                       "• Quick Sync: Checks for added, deleted, or modified items on the fly. Fast and efficient.\n"
-                       "• Full Rebuild: Deletes database caches and fully rebuilds the index from scratch. Slow.\n"
-                       "• Optimize DB: Defragments and compacts the database (VACUUM) to reclaim disk space.")
+        msgBox.setWindowTitle(tr("main.rescan_title"))
+        msgBox.setText(tr("main.rescan_body"))
         
-        btn_quick = msgBox.addButton("Quick Sync (Recommended)", QMessageBox.ButtonRole.AcceptRole)
-        btn_full = msgBox.addButton("Full Rebuild", QMessageBox.ButtonRole.RejectRole)
-        btn_optimize = msgBox.addButton("Optimize DB (VACUUM)", QMessageBox.ButtonRole.ActionRole)
-        btn_cancel = msgBox.addButton("Cancel", QMessageBox.ButtonRole.DestructiveRole)
+        btn_quick = msgBox.addButton(tr("main.rescan_quick"), QMessageBox.ButtonRole.AcceptRole)
+        btn_full = msgBox.addButton(tr("main.rescan_full"), QMessageBox.ButtonRole.RejectRole)
+        btn_optimize = msgBox.addButton(tr("main.rescan_opt"), QMessageBox.ButtonRole.ActionRole)
+        btn_cancel = msgBox.addButton(tr("common.cancel"), QMessageBox.ButtonRole.DestructiveRole)
         msgBox.setEscapeButton(btn_cancel)
         msgBox.setDefaultButton(btn_cancel)
         
@@ -1363,7 +1541,7 @@ class PixivManagerApp(QMainWindow):
             return
 
         if not self.current_folder or not os.path.isdir(self.current_folder):
-            QMessageBox.warning(self, "Invalid Folder", "กรุณาเลือกโฟลเดอร์คลังรูปภาพที่มีอยู่จริงก่อนทำการ Rescan")
+            QMessageBox.warning(self, tr("main.invalid_folder_title"), tr("main.invalid_folder_body"))
             return
 
         self.reset_and_kill_all()
@@ -1447,13 +1625,13 @@ class PixivManagerApp(QMainWindow):
     def handle_stream_batch(self, gen_id, batch_files):
         if gen_id != self.scan_gen_id: return
         self.all_scanned_files.extend(batch_files)
-        self.status_bar.showMessage(f"Found {len(self.all_scanned_files)} files...")
+        self.status_bar.showMessage(tr("main.status_found_files", count=len(self.all_scanned_files)))
 
     @pyqtSlot(int, int)
     def handle_stream_finished(self, gen_id, total_count):
         if gen_id != self.scan_gen_id: return
         self.progress_bar.setVisible(False)
-        self.status_bar.showMessage(f"Building UI for {total_count} files. Please wait...")
+        self.status_bar.showMessage(tr("main.status_building_ui", count=total_count))
         QApplication.processEvents()
         if gen_id != self.scan_gen_id:
             return
@@ -1487,7 +1665,7 @@ class PixivManagerApp(QMainWindow):
         idx = self.sort_combo.currentIndex()
         if idx >= 0:
             self.files_model.sort(idx)
-        self.status_bar.showMessage(f"Ready. Showing {len(new_items)} files. (Background caching started...)")
+        self.status_bar.showMessage(tr("main.status_ready_files", count=len(new_items)))
 
         self.scroll_timer.start(25)
 
@@ -1598,7 +1776,7 @@ class PixivManagerApp(QMainWindow):
 
         self.detail_model.update_data(new_items)
         self.apply_sort(self.sort_combo.currentIndex())
-        self.status_bar.showMessage(f"Showing {len(new_items)} files in {os.path.basename(path)}")
+        self.status_bar.showMessage(tr("main.status_detail_files", count=len(new_items), name=os.path.basename(path)))
         self.detail_scroll_timer.start(15)
 
         if files:
@@ -1772,16 +1950,16 @@ class PixivManagerApp(QMainWindow):
         if not aid: return
         
         menu = QMenu(self)
-        action_ai_scan = QAction("🤖 Scan AI Tags for this Folder", self)
+        action_ai_scan = QAction(tr("main.ctx_folder_scan_ai"), self)
         artist_name = item_data.get('name') or aid
         action_ai_scan.triggered.connect(lambda: self.open_ai_tag_dialog(os.path.join(self.current_folder, aid), artist_name))
         menu.addAction(action_ai_scan)
 
-        action_update_name = QAction("🔄 Update Artist Name (ค้นหาชื่อศิลปิน)", self)
+        action_update_name = QAction(tr("main.ctx_folder_update_name"), self)
         action_update_name.triggered.connect(lambda: self.update_single_artist_name(aid))
         menu.addAction(action_update_name)
 
-        action_randomize = QAction("Randomize Cover Collage", self)
+        action_randomize = QAction(tr("main.ctx_folder_rand_cover"), self)
         action_randomize.triggered.connect(lambda: self.randomize_single_folder_cover(aid))
         menu.addAction(action_randomize)
         menu.exec(self.list_folders.mapToGlobal(pos))
@@ -1792,7 +1970,7 @@ class PixivManagerApp(QMainWindow):
             except Exception: pass
         if hasattr(self, "_name_update_workers"):
             self._name_update_workers.clear()
-        self.status_bar.showMessage(f"กำลังค้นหาชื่อศิลปิน ID {aid} (Pixiv / Danbooru)...")
+        self.status_bar.showMessage(tr("main.status_lookup_artist", aid=aid))
         w = BooruNameUpdateWorker([aid])
         w.signals.api_updated.connect(self.handle_api_update)
         w.signals.api_log.connect(self.status_bar.showMessage)
@@ -1815,55 +1993,55 @@ class PixivManagerApp(QMainWindow):
         sel_paths = sender_list.selected_paths() if hasattr(sender_list, "selected_paths") else []
         if sel_paths:
             cnt = len(sel_paths)
-            act_batch_copy = QAction(f"📁 Copy {cnt:,} Selected Files to Folder...", self)
+            act_batch_copy = QAction(tr("main.ctx_sel_copy", count=cnt), self)
             act_batch_copy.triggered.connect(lambda: self.copy_selected_files_to_folder(sel_paths))
             menu.addAction(act_batch_copy)
 
-            act_batch_export = QAction(f"📦 Export {cnt:,} Selected as LoRA Dataset (+ .txt)...", self)
+            act_batch_export = QAction(tr("main.ctx_sel_export", count=cnt), self)
             act_batch_export.triggered.connect(lambda: self.export_selected_dataset(sel_paths))
             menu.addAction(act_batch_export)
 
-            act_batch_fav = QAction(f"⭐ Add {cnt:,} Selected to Favorites", self)
+            act_batch_fav = QAction(tr("main.ctx_sel_fav", count=cnt), self)
             act_batch_fav.triggered.connect(lambda: self.batch_favorite_selected(sel_paths))
             menu.addAction(act_batch_fav)
 
-            act_clear_sel = QAction("✕ Clear Selection", self)
+            act_clear_sel = QAction(tr("main.ctx_sel_clear"), self)
             act_clear_sel.triggered.connect(sender_list.clear_selection)
             menu.addAction(act_clear_sel)
             menu.addSeparator()
         
-        action_lightbox = QAction("🔍 Open in Lightbox (ดูรูปทันใจ)", self)
+        action_lightbox = QAction(tr("main.ctx_file_lightbox"), self)
         action_lightbox.triggered.connect(lambda: self.open_lightbox_viewer(index.row(), sender_list.model()))
         menu.addAction(action_lightbox)
 
         is_fav = is_file_favorite(DB_FILE, file_path)
-        fav_label = "⭐ Remove from Favorites" if is_fav else "☆ Add to Favorites (is:fav)"
+        fav_label = tr("main.ctx_file_unfav") if is_fav else tr("main.ctx_file_fav")
         action_fav = QAction(fav_label, self)
         action_fav.triggered.connect(lambda: self.toggle_favorite_for_file(file_path))
         menu.addAction(action_fav)
 
-        action_open = QAction("🖼️ Open in Windows Photos (ภายนอก)", self)
+        action_open = QAction(tr("main.ctx_file_external"), self)
         action_open.triggered.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(file_path)))
         menu.addAction(action_open)
 
-        action_show_tags = QAction("🏷️ View AI Tags (ดูแท็กทั้งหมด)", self)
+        action_show_tags = QAction(tr("main.ctx_file_view_tags"), self)
         action_show_tags.triggered.connect(lambda: self.show_ai_tags_dialog(file_path))
         menu.addAction(action_show_tags)
 
         if not sel_paths:
-            action_copy_single = QAction("📁 Copy File to Folder...", self)
+            action_copy_single = QAction(tr("main.ctx_file_copy"), self)
             action_copy_single.triggered.connect(lambda: self.copy_selected_files_to_folder([file_path]))
             menu.addAction(action_copy_single)
 
-            action_export_single = QAction("📦 Export as LoRA Dataset (+ .txt)...", self)
+            action_export_single = QAction(tr("main.ctx_file_export"), self)
             action_export_single.triggered.connect(lambda: self.export_selected_dataset([file_path]))
             menu.addAction(action_export_single)
 
-        action_explorer = QAction("📂 Show in Explorer", self)
+        action_explorer = QAction(tr("main.ctx_file_explorer"), self)
         action_explorer.triggered.connect(lambda: self.open_in_explorer(file_path))
         menu.addAction(action_explorer)
 
-        action_reload_thumb = QAction("🔄 Regenerate Thumbnail (สร้างภาพตัวอย่างใหม่)", self)
+        action_reload_thumb = QAction(tr("main.ctx_file_regen_thumb"), self)
         action_reload_thumb.triggered.connect(lambda: self.regenerate_file_thumbnail(file_path, index.row(), sender_list.model()))
         menu.addAction(action_reload_thumb)
 
@@ -1872,7 +2050,7 @@ class PixivManagerApp(QMainWindow):
     def toggle_favorite_for_file(self, file_path):
         now_fav = toggle_file_favorite(DB_FILE, file_path)
         fname = os.path.basename(file_path)
-        self.status_bar.showMessage(f"{'⭐ Added to Favorites' if now_fav else '☆ Removed from Favorites'}: {fname}", 3000)
+        self.status_bar.showMessage(tr("main.status_fav_added" if now_fav else "main.status_fav_removed", name=fname), 3000)
 
     def regenerate_file_thumbnail(self, file_path, row_idx, model):
         pil_img = None
@@ -1902,9 +2080,9 @@ class PixivManagerApp(QMainWindow):
                     self.detail_item_map[file_path]['loaded'] = True
 
                 model.update_icon(row_idx, new_icon)
-                self.status_bar.showMessage(f"Thumbnail regenerated for: {os.path.basename(file_path)}", 3000)
+                self.status_bar.showMessage(tr("main.status_thumb_regen", name=os.path.basename(file_path)), 3000)
             elif ftype == 'ERROR':
-                self.status_bar.showMessage(f"Cannot read media file (corrupt or busy): {os.path.basename(file_path)}", 4000)
+                self.status_bar.showMessage(tr("main.status_thumb_err", name=os.path.basename(file_path)), 4000)
         except Exception as e:
             logging.error(f"Error regenerating thumbnail for {file_path}: {e}")
         finally:
@@ -1918,14 +2096,14 @@ class PixivManagerApp(QMainWindow):
     def show_ai_tags_dialog(self, file_path):
         tags = get_file_tags(DB_FILE, file_path)
         dlg = QDialog(self)
-        dlg.setWindowTitle("🏷️ AI Tags Information")
+        dlg.setWindowTitle(tr("main.tags_dlg_title"))
         dlg.resize(500, 420)
         
         dlg_layout = QVBoxLayout(dlg)
         dlg_layout.setContentsMargins(16, 16, 16, 16)
         dlg_layout.setSpacing(12)
 
-        lbl_fn = QLabel(f"<b>File:</b> {html.escape(os.path.basename(file_path))}")
+        lbl_fn = QLabel(f"<b>{tr('main.tags_dlg_file')}</b> {html.escape(os.path.basename(file_path))}")
         lbl_fn.setWordWrap(True)
         dlg_layout.addWidget(lbl_fn)
 
@@ -1945,15 +2123,15 @@ class PixivManagerApp(QMainWindow):
         html_content = []
         if tags and (tags.get('all') or tags.get('custom') or tags.get('is_favorite')):
             if tags.get('is_favorite'):
-                html_content.append("<b style='color: #fbbf24;'>⭐ Status:</b> Favorited (is:fav)<br><br>")
+                html_content.append(f"<b style='color: #fbbf24;'>{tr('main.tags_dlg_fav')}</b><br><br>")
 
             if tags.get('custom'):
-                html_content.append("<b style='color: #fcd34d;'>⭐ Custom Tags:</b><br>")
+                html_content.append(f"<b style='color: #fcd34d;'>{tr('main.tags_dlg_custom')}</b><br>")
                 custom_str = ", ".join([f"<b>#{html.escape(str(c[0]))}</b>" for c in tags['custom']])
                 html_content.append(f"&nbsp;&nbsp;{custom_str}<br><br>")
 
             if tags.get('characters'):
-                html_content.append("<b style='color: #60a5fa;'>👤 Characters:</b><br>")
+                html_content.append(f"<b style='color: #60a5fa;'>{tr('main.tags_dlg_chars')}</b><br>")
                 for c, conf in tags['characters']:
                     c_esc = html.escape(str(c))
                     c_title = html.escape(c.replace('_', ' ').title())
@@ -1961,7 +2139,7 @@ class PixivManagerApp(QMainWindow):
                 html_content.append("<br>")
             
             if tags.get('series'):
-                html_content.append("<b style='color: #a78bfa;'>📚 Series:</b><br>")
+                html_content.append(f"<b style='color: #a78bfa;'>{tr('main.tags_dlg_series')}</b><br>")
                 for s, conf in tags['series']:
                     s_esc = html.escape(str(s))
                     s_title = html.escape(s.replace('_', ' ').title())
@@ -1972,30 +2150,30 @@ class PixivManagerApp(QMainWindow):
             if has_rating and tags.get('rating'):
                 r = str(tags['rating'])
                 r_color = "#34d399" if r == "general" else "#f59e0b" if r in ("sensitive", "questionable") else "#ef4444"
-                html_content.append(f"<b style='color: #fbbf24;'>🔞 Content Rating:</b> <span style='color: {r_color}; font-weight: bold;'>{html.escape(r.upper())}</span><br><br>")
+                html_content.append(f"<b style='color: #fbbf24;'>{tr('main.tags_dlg_rating')}</b> <span style='color: {r_color}; font-weight: bold;'>{html.escape(r.upper())}</span><br><br>")
 
             if tags.get('general'):
-                html_content.append("<b style='color: #9ca3af;'>🏷️ General Tags:</b><br>")
+                html_content.append(f"<b style='color: #9ca3af;'>{tr('main.tags_dlg_general')}</b><br>")
                 gen_tags = ", ".join([f"<span style='color:#d1d5db;'>{html.escape(str(g[0]))}</span> ({int(g[1]*100)}%)" for g in tags['general']])
                 html_content.append(f"&nbsp;&nbsp;{gen_tags}<br>")
         else:
-            html_content.append("<p style='color: #9ca3af;'>ℹ️ This image has not been scanned with AI Tagger yet.<br>Click <b>'🤖 AI Tagger'</b> on the top toolbar to scan your library.</p>")
+            html_content.append(f"<p style='color: #9ca3af;'>{tr('main.tags_dlg_none')}</p>")
 
         text_edit.setHtml("".join(html_content))
         dlg_layout.addWidget(text_edit)
 
         btn_row = QHBoxLayout()
-        btn_copy = QPushButton("📋 Copy All Tags")
+        btn_copy = QPushButton(tr("main.tags_dlg_copy"))
         def copy_tags():
             all_tag_names = [t[0] for t in (tags.get('all', []) if tags else []) if t[0] not in ('__none__', 'favorite')]
             if all_tag_names:
                 QApplication.clipboard().setText(", ".join(all_tag_names))
-                btn_copy.setText("✅ Copied!")
-                safe_single_shot(1500, btn_copy, lambda: btn_copy.setText("📋 Copy All Tags"))
+                btn_copy.setText(tr("main.tags_dlg_copied"))
+                safe_single_shot(1500, btn_copy, lambda: btn_copy.setText(tr("main.tags_dlg_copy")))
         btn_copy.clicked.connect(copy_tags)
         btn_row.addWidget(btn_copy)
 
-        btn_close = QPushButton("Close")
+        btn_close = QPushButton(tr("common.close"))
         btn_close.clicked.connect(dlg.accept)
         btn_row.addWidget(btn_close)
         dlg_layout.addLayout(btn_row)
@@ -2003,7 +2181,7 @@ class PixivManagerApp(QMainWindow):
         dlg.exec()
 
     def randomize_single_folder_cover(self, aid):
-        self.status_bar.showMessage(f"Randomizing cover for {aid}...")
+        self.status_bar.showMessage(tr("main.status_rand_cover", aid=aid))
         w = ThumbnailGeneratorWorker(aid, os.path.join(self.current_folder, aid), DB_FILE, self.scan_gen_id, force_update=True)
         w.signals.folder_updated.connect(self.handle_cover_generated)
         self.bg_pool.start(w)
@@ -2012,14 +2190,12 @@ class PixivManagerApp(QMainWindow):
         if not self.current_folder:
             return
         msgBox = QMessageBox(self)
-        msgBox.setWindowTitle("Randomize / Upgrade Folder Covers")
-        msgBox.setText("Select Cover Mode:\n\n"
-                       "• Quick Upgrade (Recommended): ตรวจจับและอัปเกรดเฉพาะปกเก่าที่มีช่องดำว่าง (โฟลเดอร์ 1–3 รูป หรือปกไม่เต็ม) ให้เป็นปก Adaptive เต็มกรอบอย่างรวดเร็ว\n"
-                       "• Full Rebuild: สุ่มและสร้างปกใหม่ให้ทุกโฟลเดอร์ทั้งหมด (ใช้เวลานานกว่า)")
+        msgBox.setWindowTitle(tr("main.rand_cover_title"))
+        msgBox.setText(tr("main.rand_cover_body"))
         
-        btn_quick = msgBox.addButton("Quick Upgrade (Recommended)", QMessageBox.ButtonRole.AcceptRole)
-        btn_full = msgBox.addButton("Full Rebuild", QMessageBox.ButtonRole.RejectRole)
-        btn_cancel = msgBox.addButton("Cancel", QMessageBox.ButtonRole.DestructiveRole)
+        btn_quick = msgBox.addButton(tr("main.rand_cover_quick"), QMessageBox.ButtonRole.AcceptRole)
+        btn_full = msgBox.addButton(tr("main.rand_cover_full"), QMessageBox.ButtonRole.RejectRole)
+        btn_cancel = msgBox.addButton(tr("common.cancel"), QMessageBox.ButtonRole.DestructiveRole)
         msgBox.setEscapeButton(btn_cancel)
         msgBox.setDefaultButton(btn_cancel)
         
@@ -2195,10 +2371,14 @@ class PixivManagerApp(QMainWindow):
         if not hasattr(self, 'char_filter'):
             return None
         char_filter_val = self.char_filter.currentData()
-        if char_filter_val:
+        if char_filter_val and char_filter_val != "__ALL__":
             return char_filter_val
         raw_txt = self.char_filter.currentText().strip()
-        if not raw_txt or raw_txt == "All Characters":
+        if not raw_txt or raw_txt in (
+            tr("main.all_characters"),
+            TRANSLATIONS["en"]["main.all_characters"],
+            TRANSLATIONS["th"]["main.all_characters"],
+        ):
             return None
         match_idx = self.char_filter.findText(raw_txt, Qt.MatchFlag.MatchFixedString)
         if match_idx >= 0 and self.char_filter.itemData(match_idx):
@@ -2240,7 +2420,7 @@ class PixivManagerApp(QMainWindow):
             if hasattr(self, 'char_filter'):
                 self.char_filter.setCurrentIndex(0)
                 if self.char_filter.isEditable():
-                    self.char_filter.setEditText("All Characters")
+                    self.char_filter.setEditText(tr("main.all_characters"))
             if hasattr(self, 'rating_filter'):
                 if hasattr(self, 'btn_sfw_lock') and self.btn_sfw_lock.isChecked():
                     idx_sfw = self.rating_filter.findData("SFW")
@@ -2309,7 +2489,7 @@ class PixivManagerApp(QMainWindow):
     def toggle_select_mode(self, checked: bool):
         self.list_files.set_select_mode(bool(checked))
         self.list_detail.set_select_mode(bool(checked))
-        self.btn_select_mode.setText("☑️ Selecting" if checked else "☑️ Select")
+        self.btn_select_mode.setText(tr("main.btn_selecting") if checked else tr("main.btn_select"))
         self._update_selection_bar()
 
     def _sync_selection_ui_for_current_page(self):
@@ -2333,9 +2513,9 @@ class PixivManagerApp(QMainWindow):
         in_mode = hasattr(self, "btn_select_mode") and self.btn_select_mode.isChecked()
         self.selection_bar.setVisible(cnt > 0 or in_mode)
         if cnt > 0:
-            self.lbl_selection_count.setText(f"☑️ เลือกแล้ว {cnt:,} ไฟล์")
+            self.lbl_selection_count.setText(tr("main.sel_count", count=cnt))
         else:
-            self.lbl_selection_count.setText("☑️ โหมดเลือกหลายภาพ — คลิกที่ภาพ หรือใช้ Ctrl/Shift+คลิก")
+            self.lbl_selection_count.setText(tr("main.sel_hint"))
         has_sel = cnt > 0
         self.btn_sel_copy.setEnabled(has_sel)
         self.btn_sel_export.setEnabled(has_sel)
@@ -2403,7 +2583,7 @@ class PixivManagerApp(QMainWindow):
             return
         added = set_files_favorite(DB_FILE, sel_paths, fav_state=True)
         self._refresh_tooltips_and_inspector()
-        self.status_bar.showMessage(f"⭐ เพิ่ม {added:,} ไฟล์ลง Favorites เรียบร้อยแล้ว", 4000)
+        self.status_bar.showMessage(tr("main.status_batch_fav", count=added), 4000)
 
     def open_dataset_exporter_dialog(self):
         current_paths = self._get_current_view_paths()
@@ -2437,7 +2617,7 @@ class PixivManagerApp(QMainWindow):
             current_data = self.char_filter.currentData()
             self.char_filter.blockSignals(True)
             self.char_filter.clear()
-            self.char_filter.addItem("All Characters", None)
+            self.char_filter.addItem(tr("main.all_characters"), "__ALL__")
             chars = get_all_characters(DB_FILE, min_count=1)
             for c in chars:
                 display_name = c.replace('_', ' ').title()
@@ -2510,6 +2690,8 @@ class PixivManagerApp(QMainWindow):
     def load_config(self):
         try:
             self.config = load_app_config()
+            if "unittest" not in sys.modules:
+                init_language_from_config(self.config)
         except Exception as e:
             logging.error(f"Config load error: {e}")
             self.config = {}
@@ -2518,13 +2700,13 @@ class PixivManagerApp(QMainWindow):
         # Persist ONLY app-owned keys as a delta so a stale startup snapshot never reverts
         # credentials / settings saved meanwhile by Download / AI Tagger / Lightbox dialogs.
         try:
-            delta = {k: self.config[k] for k in ("last_folder", "thumb_size", "sort_mode") if k in self.config}
+            delta = {k: self.config[k] for k in ("last_folder", "thumb_size", "sort_mode", "language") if k in self.config}
             self.config = update_app_config(delta)
         except Exception as e:
             logging.error(f"Config save error: {e}")
 
     def browse_folder(self):
-        f = QFileDialog.getExistingDirectory(self, "Select Folder")
+        f = QFileDialog.getExistingDirectory(self, tr("main.select_folder_dialog"))
         if f:
             self.current_folder = f
             self.path_input.setText(f)
@@ -2554,11 +2736,11 @@ class PixivManagerApp(QMainWindow):
                 targets.append(aid)
                 
         if not targets: 
-            return QMessageBox.information(self, "Info", "ไม่มีโฟลเดอร์ไหนต้องอัปเดตชื่อแล้วครับ สมบูรณ์ 100%!")
+            return QMessageBox.information(self, tr("common.info"), tr("main.update_names_none"))
             
         if len(targets) > 1000:
-            reply = QMessageBox.question(self, "จัดชุดใหญ่!", 
-                                         f"พบ {len(targets)} โฟลเดอร์ที่ต้องอัปเดต!\nการรันทั้งหมดรวดเดียวอาจใช้เวลาสักพัก\nยืนยันที่จะลุยเลยไหม?", 
+            reply = QMessageBox.question(self, tr("main.update_names_big_title"),
+                                         tr("main.update_names_big_body", count=len(targets)),
                                          QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
             if reply != QMessageBox.StandardButton.Yes:
                 return
@@ -2568,7 +2750,7 @@ class PixivManagerApp(QMainWindow):
             except Exception: pass
         if hasattr(self, "_name_update_workers"):
             self._name_update_workers.clear()
-        self.status_bar.showMessage(f"กำลังลุยอัปเดตชื่อรวดเดียว {len(targets)} คน... (จิบกาแฟรอได้เลย ☕)")
+        self.status_bar.showMessage(tr("main.status_updating_names", count=len(targets)))
         
         w = BooruNameUpdateWorker(targets)
         w.signals.api_updated.connect(self.handle_api_update)
@@ -2855,9 +3037,8 @@ class PixivManagerApp(QMainWindow):
     def optimize_database(self):
         if getattr(self, "_is_optimizing_db", False):
             return
-        msg = QMessageBox.question(self, "Optimize Database",
-                                   "This will clean up orphaned records, compact, and defragment the SQLite database (VACUUM & WAL Truncate) to reclaim disk space.\n\n"
-                                   "This may take a few moments. Do you want to proceed?",
+        msg = QMessageBox.question(self, tr("main.opt_db_title"),
+                                   tr("main.opt_db_body"),
                                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         if msg == QMessageBox.StandardButton.Yes:
             self._is_optimizing_db = True
@@ -2866,8 +3047,8 @@ class PixivManagerApp(QMainWindow):
                 _pool.waitForDone(3000)
             if self.centralWidget():
                 self.centralWidget().setEnabled(False)
-            self.status_bar.showMessage("Optimizing & Compacting Database...")
-            self.loading_overlay.start("🧹 กำลังบีบอัดและจัดระเบียบฐานข้อมูล (VACUUM)...")
+            self.status_bar.showMessage(tr("main.status_opt_running"))
+            self.loading_overlay.start(tr("main.overlay_optimize"))
             
             close_all_thread_local_conns()
             try:
@@ -2896,11 +3077,11 @@ class PixivManagerApp(QMainWindow):
             elif cur == self.page_detail:
                 self.detail_scroll_timer.start(25)
         if status == "SUCCESS":
-            self.status_bar.showMessage("Database Optimization Complete!")
-            QMessageBox.information(self, "Success", "Database compacted and optimized successfully!")
+            self.status_bar.showMessage(tr("main.status_opt_ok"))
+            QMessageBox.information(self, tr("common.success"), tr("main.opt_db_ok"))
         else:
-            self.status_bar.showMessage("Database Optimization Failed.")
-            QMessageBox.warning(self, "Error", f"Failed to optimize database: {status}")
+            self.status_bar.showMessage(tr("main.status_opt_fail"))
+            QMessageBox.warning(self, tr("common.error"), tr("main.opt_db_fail", status=status))
 
     def open_download_tool(self):
         dlg = PixivDownloadDialog(self, self.current_folder)
@@ -3027,7 +3208,7 @@ class PixivManagerApp(QMainWindow):
                     self.apply_sort(self.sort_combo.currentIndex())
                     self.folder_scroll_timer.start(15)
                 self.status_bar.showMessage(
-                    f"✅ อัปเดตคลังภาพเรียบร้อยแล้ว ({len(affected):,} โฟลเดอร์ที่เปลี่ยนแปลง)",
+                    tr("main.status_library_synced", count=len(affected)),
                     5000,
                 )
 
@@ -3065,13 +3246,14 @@ class PixivManagerApp(QMainWindow):
     def closeEvent(self, e): 
         if getattr(self, "_is_optimizing_db", False):
             QMessageBox.warning(
-                self, "Database Optimization Running",
-                "กำลังจัดระเบียบและบีบอัดฐานข้อมูล (VACUUM) อยู่ กรุณารอให้เสร็จสิ้นก่อนปิดโปรแกรมเพื่อป้องกันฐานข้อมูลเสียหายครับ"
+                self, tr("main.close_opt_title"),
+                tr("main.close_opt_body")
             )
             e.ignore()
             return
 
         self._is_closing = True
+        unregister_language_listener(self._on_language_changed)
         if hasattr(self, '_session_load_timer') and self._session_load_timer.isActive():
             self._session_load_timer.stop()
 

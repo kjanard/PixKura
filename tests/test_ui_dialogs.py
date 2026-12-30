@@ -770,7 +770,7 @@ class TestUIDialogs(unittest.TestCase):
 
             dlg.tabs.setCurrentIndex(1)
             dlg.queue_input.setPlainText(raw)
-            self.assertIn("5 รายการ", dlg.lbl_queue_count.text())
+            self.assertIn("5 item(s)", dlg.lbl_queue_count.text())
         finally:
             dlg.close()
 
@@ -1040,8 +1040,8 @@ class TestUIDialogs(unittest.TestCase):
                 big_list = "\n".join(f"https://www.pixiv.net/artworks/{10000 + i}" for i in range(25))
                 dlg.tabs.setCurrentIndex(1)
                 dlg.queue_input.setPlainText(big_list)
-                self.assertIn("25 รายการ", dlg.lbl_queue_count.text())
-                self.assertIn("พักอัตโนมัติ", dlg.lbl_queue_count.text())
+                self.assertIn("25 item(s)", dlg.lbl_queue_count.text())
+                self.assertIn("Auto-break", dlg.lbl_queue_count.text())
 
                 # Batch Queue SAFETY_ABORT on item #1 halts immediately
                 dlg.batch_queue = [("ILLUST", "1"), ("ILLUST", "2"), ("ILLUST", "3")]
@@ -2726,19 +2726,19 @@ class TestUIDialogs(unittest.TestCase):
                     self.assertEqual(dlg.progress_bar.value(), 28)
                     self.assertEqual(dlg.stage_progress_bar.value(), 50)
 
-                    # Stage 2 unit label = ชื่อ/Wiki & overall between 55..90
-                    dlg.on_stage_progress("Stage 2: ค้นหาชื่อญี่ปุ่น/CJK (Wiki)", "ชื่อ/Wiki", 20, 40, 73, "20/40", 5.0, 4.0)
+                    # Stage 2 unit label = Names/Wiki & overall between 55..90
+                    dlg.on_stage_progress("Stage 2: Looking up CJK names (Wiki)", "Names/Wiki", 20, 40, 73, "20/40", 5.0, 4.0)
                     self.assertEqual(dlg.progress_bar.value(), 73)
                     self.assertEqual(dlg.stage_progress_bar.value(), 50)
-                    self.assertIn("ชื่อ/Wiki", dlg.lbl_processed_count.text())
-                    self.assertIn("รายการ/s", dlg.lbl_speed.text())
+                    self.assertIn("Names/Wiki", dlg.lbl_processed_count.text())
+                    self.assertIn("items/s", dlg.lbl_speed.text())
 
                     # Legacy fallback (MasterCascadeTagWorker) mirrors progress onto both bars when _has_stage_progress is False
                     dlg._has_stage_progress = False
                     dlg.on_scan_progress(30, 60, "a.png", 10.0, 3.0)
                     self.assertEqual(dlg.progress_bar.value(), 50)
                     self.assertEqual(dlg.stage_progress_bar.value(), 50)
-                    self.assertIn("ไฟล์ที่ประมวลผล", dlg.lbl_processed_count.text())
+                    self.assertIn("Files processed", dlg.lbl_processed_count.text())
                 finally:
                     dlg.close()
 
@@ -2765,7 +2765,7 @@ class TestUIDialogs(unittest.TestCase):
             s1_events = [ev for ev in events if ev[1] == "Illust IDs"]
             self.assertTrue(s1_events)
             self.assertTrue(all(ev[4] < 100 for ev in s1_events))
-            self.assertTrue(any(ev[1] == "ชื่อ/Wiki" for ev in events))
+            self.assertTrue(any(ev[1] in ("Names/Wiki", "ชื่อ/Wiki") for ev in events))
             self.assertTrue(any(ev[0].startswith("Save DB") for ev in events))
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
@@ -3000,6 +3000,115 @@ class TestUIDialogs(unittest.TestCase):
                 win.close()
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def test_v36_i18n_en_th_completeness_and_live_switching(self):
+        """Verify 100% EN/TH key & placeholder parity, clean EN mode, live btn_lang switching, and config persistence."""
+        import re
+        import string
+        from unittest.mock import patch
+        from i18n import TRANSLATIONS, DEFAULT_LANGUAGE, get_language, set_language, tr
+        from main import PixivManagerApp
+        from components import (
+            SearchHelpDialog, DatasetExporterDialog, DuplicateFinderDialog,
+            CorruptFileDialog, RelocateLibraryDialog,
+        )
+        from ai_tag_dialog import AiTagDialog
+        from download_dialog import PixivDownloadDialog
+        from dashboard_dialog import DashboardDialog
+        from lightbox_viewer import LightboxViewerDialog
+
+        def _ph(s):
+            return {fn for _, fn, _, _ in string.Formatter().parse(s) if fn is not None}
+
+        # 1. Parity & default language
+        self.assertEqual(DEFAULT_LANGUAGE, "en")
+        en_map = TRANSLATIONS["en"]
+        th_map = TRANSLATIONS["th"]
+        self.assertEqual(set(en_map.keys()), set(th_map.keys()))
+        for k in en_map:
+            self.assertEqual(_ph(en_map[k]), _ph(th_map[k]), f"Placeholder mismatch on {k}")
+
+        thai_re = re.compile(r"[\u0e00-\u0e7f]")
+        allowed_thai_en = {"common.lang_th", "common.lang_btn_tooltip"}
+        for k, v in en_map.items():
+            if k not in allowed_thai_en:
+                self.assertIsNone(thai_re.search(v), f"Unexpected Thai in EN key {k}: {v[:80]}")
+
+        # 2. Live switching on main window preserves sort/filter userData and persists language
+        set_language("en", notify=False)
+        try:
+            saved_updates = []
+            with patch.object(PixivManagerApp, "load_config", lambda self: None), \
+                 patch("main.update_app_config", side_effect=lambda d: (saved_updates.append(dict(d)), dict(d))[1]):
+                win = PixivManagerApp()
+                try:
+                    self.assertEqual(win.btn_lang.text(), "🌐 EN")
+                    self.assertEqual(win.rb_folders.text(), "Folders")
+                    self.assertEqual(win.char_filter.itemData(0), "__ALL__")
+                    self.assertIsNone(win._get_selected_character_filter())
+                    self.assertIsNone(thai_re.search(win.btn_ai_tag.text()))
+
+                    # Select non-default sort & switch EN -> TH -> EN
+                    win.sort_combo.setCurrentIndex(2)
+                    before_sort_data = win.sort_combo.currentData()
+                    win.switch_language("th", persist=True)
+                    self.assertEqual(get_language(), "th")
+                    self.assertEqual(win.btn_lang.text(), "🌐 TH")
+                    self.assertEqual(win.rb_folders.text(), "โฟลเดอร์")
+                    self.assertEqual(win.sort_combo.currentData(), before_sort_data)
+                    self.assertIsNone(win._get_selected_character_filter())
+                    self.assertEqual(win.config.get("language"), "th")
+                    win.save_config()
+                    self.assertEqual(saved_updates[-1].get("language"), "th")
+
+                    win.toggle_language()
+                    self.assertEqual(get_language(), "en")
+                    self.assertEqual(win.btn_lang.text(), "🌐 EN")
+                    self.assertEqual(win.rb_folders.text(), "Folders")
+                    self.assertEqual(win.sort_combo.currentData(), before_sort_data)
+                    self.assertEqual(win.config.get("language"), "en")
+                    win.save_config()
+                    self.assertEqual(saved_updates[-1].get("language"), "en")
+                finally:
+                    win.close()
+
+            # 3. Sanity-check dialogs instantiate cleanly in both EN and TH (against empty temp DB)
+            import tempfile
+            import shutil
+            from database import DatabaseSetup
+            tmp_i18n_dir = tempfile.mkdtemp()
+            tmp_i18n_db = os.path.join(tmp_i18n_dir, "i18n_test.db")
+            try:
+                DatabaseSetup(tmp_i18n_db)
+                for lang in ("en", "th"):
+                    set_language(lang, notify=False)
+                    for dlg in (
+                        SearchHelpDialog(),
+                        DatasetExporterDialog(file_paths=[], default_dir="", db_file=tmp_i18n_db),
+                        DuplicateFinderDialog(root_path="", db_file=tmp_i18n_db),
+                        CorruptFileDialog(root_path=""),
+                        RelocateLibraryDialog(current_root="", db_file=tmp_i18n_db),
+                        AiTagDialog(),
+                        PixivDownloadDialog(default_dir=""),
+                        DashboardDialog(db_file=tmp_i18n_db),
+                        LightboxViewerDialog([], db_file=tmp_i18n_db),
+                    ):
+                        try:
+                            self.assertTrue(bool(dlg.windowTitle()))
+                            if lang == "en" and not isinstance(dlg, PixivDownloadDialog):
+                                self.assertIsNone(thai_re.search(dlg.windowTitle()), f"Thai in title for {type(dlg).__name__}")
+                        finally:
+                            dlg.close()
+            finally:
+                shutil.rmtree(tmp_i18n_dir, ignore_errors=True)
+
+            # 4. Invariant protocol strings stay intact in TH mode
+            set_language("th", notify=False)
+            self.assertTrue(tr("wk.dl_abort_429", context="test").startswith("SAFETY_ABORT"))
+            self.assertEqual(tr("corrupt.prob_empty"), "ไฟล์ว่าง (0 bytes)")
+        finally:
+            set_language("en", notify=False)
+
 
 if __name__ == "__main__":
     unittest.main()

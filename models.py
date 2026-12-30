@@ -3,6 +3,7 @@ import random
 from PyQt6.QtCore import Qt, QAbstractListModel, QModelIndex
 from PyQt6.QtGui import QIcon
 from utils import format_timestamp
+from i18n import tr
 
 class ThumbnailListModel(QAbstractListModel):
     def __init__(self, data=None, parent=None):
@@ -46,12 +47,12 @@ class ThumbnailListModel(QAbstractListModel):
             c_str = format_timestamp(item.get('ctime'))
             date_lines = []
             if m_str:
-                date_lines.append(f"📅 Modified: {m_str}")
+                date_lines.append(tr("model.modified", ts=m_str))
             if c_str:
-                date_lines.append(f"🕒 Created: {c_str}")
+                date_lines.append(tr("model.created", ts=c_str))
 
             if item.get('type') == 'FOLDER':
-                lines = [f"📁 {name}", f"({item.get('count', 0)} files)"] + date_lines
+                lines = [f"📁 {name}", tr("model.folder_files", count=item.get('count', 0))] + date_lines
                 return "\n".join(lines)
             
             # Check cached tooltip or fetch dynamically from DB
@@ -65,19 +66,19 @@ class ThumbnailListModel(QAbstractListModel):
                         lines = [f"📄 {name}"] + date_lines
                         if tags.get('characters'):
                             chars_str = ", ".join([f"{c[0].replace('_', ' ').title()} ({int(c[1]*100)}%)" for c in tags['characters']])
-                            lines.append(f"👤 Character: {chars_str}")
+                            lines.append(tr("model.character", chars=chars_str))
                         if tags.get('series'):
                             series_str = ", ".join([f"{s[0].replace('_', ' ').title()}" for s in tags['series']])
-                            lines.append(f"📚 Series: {series_str}")
+                            lines.append(tr("model.series", series=series_str))
                         if tags.get('general'):
                             gen_tags = ", ".join([g[0] for g in tags['general'][:10]])
-                            lines.append(f"🏷️ Tags: {gen_tags}")
+                            lines.append(tr("model.tags", tags=gen_tags))
                         has_rating = any(cat in (5, 9) for _, cat, _ in tags.get('all', []))
                         if has_rating and tags.get('rating'):
-                            lines.append(f"🔞 Rating: {tags['rating'].title()}")
+                            lines.append(tr("model.rating", rating=tags['rating'].title()))
                         item['tags_info'] = "\n".join(lines)
                     else:
-                        lines = [f"📄 {name}"] + date_lines + ["(ℹ️ No AI tags scanned yet)"]
+                        lines = [f"📄 {name}"] + date_lines + [tr("model.no_ai_tags")]
                         item['tags_info'] = "\n".join(lines)
                 except Exception:
                     item['tags_info'] = "\n".join([name] + date_lines) if date_lines else name

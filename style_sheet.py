@@ -125,6 +125,22 @@ QToolButton#btn_tools::menu-indicator {
     right: 6px;
 }
 
+QPushButton#btn_lang {
+    background-color: #1e1e24;
+    border: 1px solid #2d2d34;
+    border-radius: 6px;
+    padding: 6px 10px;
+    color: #93c5fd;
+    font-weight: 600;
+    min-width: 58px;
+}
+
+QPushButton#btn_lang:hover {
+    background-color: #25252e;
+    border: 1px solid #3b82f6;
+    color: #dbeafe;
+}
+
 QPushButton#btn_sfw_lock {
     background-color: #1e1e24;
     border: 1px solid #2d2d34;

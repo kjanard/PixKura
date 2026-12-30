@@ -1,6 +1,6 @@
 # Future Architecture Plan: NPU & Dedicated Edge AI Acceleration (GPU + NPU + Hailo-10H)
 
-* **Target Version**: V.36+ (Next Hardware Expansion Milestone)
+* **Target Version**: V.37+ (Next Hardware Expansion Milestone)
 * **Document Status**: Phase 1 Completed in V.32 (v2.4.0) • Software 3-Lane Parallel Cascade, Heterogeneous Ensembles & Offline 63k Vocab Completed in V.33 (v2.5.0) • Comprehensive Gallery UI/UX Overhaul & Batch Download Queue Completed in V.34 (v2.6.0) • Phases 2–4 Pending Physical Hailo-10H / Multi-NPU Hardware
 * **Recent Completed Milestones**:
   * **V.30 (v2.3.1)**: Danbooru Boolean Logic Engine (`AND`, `OR`, `NOT`, `NOR`), Strict Safety Filtering, and Lightbox Sizing Modes.
@@ -18,6 +18,7 @@
   * **V.34 (v2.6.0)**:
     * 🎨 **`O(1)` 201 FPS `VirtualGridView` + Smart Adaptive Folder Covers (`1/2/3/4+`)**, **Smooth Thumbnail Zoom (`120px–320px`) + `Ctrl+Scroll`**, **Decluttered `🧰 Tools ▾` Dropdown**, **1-Click `🛡️ SFW` & `🔞 NSFW` Toggles**, **Removable Active Filter Chips**, **Collapsible Right-Side `ℹ️ Quick Inspector` Drawer (`Ctrl+I`)**, **Overhauled Lightbox Viewer (Real-Pixel Zoom, Filmstrip Media Badges, Tag Chips)**, **4-Tab Visual Dashboard + Multi-Tag Query Builder + Animated Loading Overlay**, **Atomic `📂 Relocate Library Path...` Tool**, **Account-Safe 2-Tab Download Manager (429/403/401 Circuit Breaker + Batch Queue)**, and **74 passing automated unit tests**.
   * **V.35 (v2.7.0)**: Multi-Select + Copy to Folder + 5-level Rating Dataset Exporter, library live-sync after download, and a 3-round full-project hardening audit (scanner data-safety guards, SFW/NSFW lock enforcement, shutdown race fixes) — **87 passing automated unit tests**.
+  * **V.36 (v2.8.0)**: 🌐 Full live **EN ↔ TH** bilingual localization across UI, dialogs, Lightbox, Tagger & all worker logs (`i18n.py`, 931 keys, default `en`, `config.json` persistence), read-only Corrupt File Checker, Date Modified/Created filter & sort persistence, dual AI progress bars, offline `pixiv_meta:` / `cjk_s:` fixes, and rating-only rescue — **92 passing automated unit tests**.
 * **Target Hardware**: 
   * **Built-in NPUs**: Intel Core Ultra (Meteor Lake / Arrow Lake / Lunar Lake), AMD Ryzen AI (Phoenix / Hawk Point / Strix Point), Qualcomm Snapdragon X Elite, Windows 11 Copilot+ PCs.
   * **Dedicated M.2 Edge AI Coprocessors**: **Hailo-10H** M.2 PCIe Module (40 TOPS INT4 / 20 TOPS INT8, 4GB–8GB on-module LPDDR4X).

@@ -209,6 +209,8 @@ AVAILABLE_AI_MODELS = {
     "wd-v1-4-convnext-v2": {
         "id": "wd-v1-4-convnext-v2",
         "name": "🔹 WD14 ConvNeXt V2 (Waifu Diffusion 1.4 - สแตนดาร์ด ConvNeXt V2)",
+        "name_en": "🔹 WD14 ConvNeXt V2 (Waifu Diffusion 1.4 - Standard ConvNeXt V2)",
+        "name_th": "🔹 WD14 ConvNeXt V2 (Waifu Diffusion 1.4 - สแตนดาร์ด ConvNeXt V2)",
         "short_name": "WD14 ConvNeXt V2",
         "repo": "SmilingWolf/wd-v1-4-convnextv2-tagger-v2",
         "model_url": "https://huggingface.co/SmilingWolf/wd-v1-4-convnextv2-tagger-v2/resolve/main/model.onnx",
@@ -226,6 +228,8 @@ AVAILABLE_AI_MODELS = {
     "wd-v3-convnext": {
         "id": "wd-v3-convnext",
         "name": "⭐ WD Tagger v3 - ConvNeXt (~10,800+ แท็ก / แนะนำ 🔥)",
+        "name_en": "⭐ WD Tagger v3 - ConvNeXt (~10,800+ tags / Recommended 🔥)",
+        "name_th": "⭐ WD Tagger v3 - ConvNeXt (~10,800+ แท็ก / แนะนำ 🔥)",
         "short_name": "WD v3 ConvNeXt",
         "repo": "SmilingWolf/wd-convnext-tagger-v3",
         "model_url": "https://huggingface.co/SmilingWolf/wd-convnext-tagger-v3/resolve/main/model.onnx",
@@ -243,6 +247,8 @@ AVAILABLE_AI_MODELS = {
     "wd-v3-vit": {
         "id": "wd-v3-vit",
         "name": "🎯 WD Tagger v3 - ViT (Vision Transformer / แม่นยำสูง)",
+        "name_en": "🎯 WD Tagger v3 - ViT (Vision Transformer / High Accuracy)",
+        "name_th": "🎯 WD Tagger v3 - ViT (Vision Transformer / แม่นยำสูง)",
         "short_name": "WD v3 ViT",
         "repo": "SmilingWolf/wd-vit-tagger-v3",
         "model_url": "https://huggingface.co/SmilingWolf/wd-vit-tagger-v3/resolve/main/model.onnx",
@@ -260,6 +266,8 @@ AVAILABLE_AI_MODELS = {
     "wd-v3-swinv2": {
         "id": "wd-v3-swinv2",
         "name": "👑 WD Tagger v3 - SwinV2 (Ultra Accuracy / รายละเอียดสูง)",
+        "name_en": "👑 WD Tagger v3 - SwinV2 (Ultra Accuracy / High Detail)",
+        "name_th": "👑 WD Tagger v3 - SwinV2 (Ultra Accuracy / รายละเอียดสูง)",
         "short_name": "WD v3 SwinV2",
         "repo": "SmilingWolf/wd-swinv2-tagger-v3",
         "model_url": "https://huggingface.co/SmilingWolf/wd-swinv2-tagger-v3/resolve/main/model.onnx",
@@ -277,6 +285,8 @@ AVAILABLE_AI_MODELS = {
     "wd-v3-eva02-large": {
         "id": "wd-v3-eva02-large",
         "name": "🏆 WD Tagger v3 - EVA02-Large (King of Taggers / แม่นยำที่สุด 🔥)",
+        "name_en": "🏆 WD Tagger v3 - EVA02-Large (King of Taggers / Most Accurate 🔥)",
+        "name_th": "🏆 WD Tagger v3 - EVA02-Large (King of Taggers / แม่นยำที่สุด 🔥)",
         "short_name": "WD v3 EVA02-Large",
         "repo": "SmilingWolf/wd-eva02-large-tagger-v3",
         "model_url": "https://huggingface.co/SmilingWolf/wd-eva02-large-tagger-v3/resolve/main/model.onnx",
@@ -294,6 +304,8 @@ AVAILABLE_AI_MODELS = {
     "wd-v3-vit-large": {
         "id": "wd-v3-vit-large",
         "name": "🎯 WD Tagger v3 - ViT-Large (Vision Transformer Large / วิเคราะห์ภาพซับซ้อน)",
+        "name_en": "🎯 WD Tagger v3 - ViT-Large (Vision Transformer Large / Complex Scenes)",
+        "name_th": "🎯 WD Tagger v3 - ViT-Large (Vision Transformer Large / วิเคราะห์ภาพซับซ้อน)",
         "short_name": "WD v3 ViT-Large",
         "repo": "SmilingWolf/wd-vit-large-tagger-v3",
         "model_url": "https://huggingface.co/SmilingWolf/wd-vit-large-tagger-v3/resolve/main/model.onnx",
@@ -311,6 +323,8 @@ AVAILABLE_AI_MODELS = {
     "pixai-tagger-v0.9": {
         "id": "pixai-tagger-v0.9",
         "name": "🔥 PixAI Tagger v0.9 (13,461 แท็ก + ผูก Series อัตโนมัติ / ตัวละครใหม่แม่นมาก)",
+        "name_en": "🔥 PixAI Tagger v0.9 (13,461 tags + auto Series / Great on new characters)",
+        "name_th": "🔥 PixAI Tagger v0.9 (13,461 แท็ก + ผูก Series อัตโนมัติ / ตัวละครใหม่แม่นมาก)",
         "short_name": "PixAI Tagger v0.9",
         "repo": "deepghs/pixai-tagger-v0.9-onnx",
         "model_url": "https://huggingface.co/deepghs/pixai-tagger-v0.9-onnx/resolve/main/model.onnx",
@@ -334,6 +348,8 @@ AVAILABLE_AI_MODELS = {
     "camie-tagger-v2": {
         "id": "camie-tagger-v2",
         "name": "🌟 Camie Tagger v2 (70,527 แท็ก / ละเอียดสุดขีด สาย LoRA & Illustrious)",
+        "name_en": "🌟 Camie Tagger v2 (70,527 tags / Ultra-detailed for LoRA & Illustrious)",
+        "name_th": "🌟 Camie Tagger v2 (70,527 แท็ก / ละเอียดสุดขีด สาย LoRA & Illustrious)",
         "short_name": "Camie Tagger v2",
         "repo": "Camais03/camie-tagger-v2",
         "model_url": "https://huggingface.co/Camais03/camie-tagger-v2/resolve/main/camie-tagger-v2.onnx",
@@ -357,6 +373,8 @@ AVAILABLE_AI_MODELS = {
     "wd-v3-ensemble": {
         "id": "wd-v3-ensemble",
         "name": "👑 WD Tagger v3 - Standard Ensemble (3-in-1: ConvNeXt + ViT + SwinV2)",
+        "name_en": "👑 WD Tagger v3 - Standard Ensemble (3-in-1: ConvNeXt + ViT + SwinV2)",
+        "name_th": "👑 WD Tagger v3 - Standard Ensemble (3-in-1: ConvNeXt + ViT + SwinV2)",
         "short_name": "WD v3 Ensemble (3-in-1)",
         "repo": "SmilingWolf/wd-v3-ensemble",
         "model_url": "",
@@ -374,6 +392,8 @@ AVAILABLE_AI_MODELS = {
     "wd-v3-ultra-ensemble": {
         "id": "wd-v3-ultra-ensemble",
         "name": "👑 WD Tagger v3 - Ultra Ensemble (รวมพลัง 3 ตัวท็อป: EVA02-Large + SwinV2 + ConvNeXt 🔥)",
+        "name_en": "👑 WD Tagger v3 - Ultra Ensemble (3-in-1: EVA02-Large + SwinV2 + ConvNeXt 🔥)",
+        "name_th": "👑 WD Tagger v3 - Ultra Ensemble (รวมพลัง 3 ตัวท็อป: EVA02-Large + SwinV2 + ConvNeXt 🔥)",
         "short_name": "WD v3 Ultra Ensemble",
         "repo": "SmilingWolf/wd-v3-ultra-ensemble",
         "model_url": "",
@@ -391,6 +411,8 @@ AVAILABLE_AI_MODELS = {
     "speed-duo-ensemble": {
         "id": "speed-duo-ensemble",
         "name": "⚡ Speed Duo 2-in-1 (Camie v2 + WD v3 ConvNeXt — เร็ว+ครบ 70k แท็ก แนะนำ 🔥)",
+        "name_en": "⚡ Speed Duo 2-in-1 (Camie v2 + WD v3 ConvNeXt — Fast + 70k tags, Recommended 🔥)",
+        "name_th": "⚡ Speed Duo 2-in-1 (Camie v2 + WD v3 ConvNeXt — เร็ว+ครบ 70k แท็ก แนะนำ 🔥)",
         "short_name": "Speed Duo 2-in-1 (Camie + ConvNeXt)",
         "repo": "PixKura/speed-duo-ensemble",
         "model_url": "",
@@ -409,6 +431,8 @@ AVAILABLE_AI_MODELS = {
     "all-best-ensemble": {
         "id": "all-best-ensemble",
         "name": "🌌 All Best Model in One (รวม 3 ค่าย: EVA02 + PixAI + Camie — สำหรับเก็บตกงานยาก)",
+        "name_en": "🌌 All Best Model in One (3-in-1: EVA02 + PixAI + Camie — Hard cases)",
+        "name_th": "🌌 All Best Model in One (รวม 3 ค่าย: EVA02 + PixAI + Camie — สำหรับเก็บตกงานยาก)",
         "short_name": "All Best 3-in-1 (EVA02 + PixAI + Camie)",
         "repo": "PixKura/all-best-ensemble",
         "model_url": "",
@@ -436,8 +460,24 @@ class AppConfig:
     APP_NAME = "PixKura"
     APP_TITLE_JP = "PixKura (蔵)"
     AUTHOR = "Kurito"
-    VERSION = "2.7.0"
-    MILESTONE = "V.35"
+    VERSION = "2.8.0"
+    MILESTONE = "V.36"
     DISPLAY_VERSION = f"v{VERSION} ({MILESTONE})"
     WINDOW_TITLE = f"{APP_NAME} {DISPLAY_VERSION} - by {AUTHOR}"
     APP_USER_MODEL_ID = f"krit.pixivmanager.app.{MILESTONE.lower().replace('.', '')}"
+    DEFAULT_LANGUAGE = "en"
+
+
+def get_ai_model_display_name(model_key: str, lang: str = None) -> str:
+    """Returns the localized display name for an AI model entry."""
+    meta = AVAILABLE_AI_MODELS.get(model_key)
+    if not meta:
+        return str(model_key or "")
+    if lang is None:
+        try:
+            from i18n import get_language
+            lang = get_language()
+        except Exception:
+            lang = AppConfig.DEFAULT_LANGUAGE
+    lang_key = f"name_{'th' if str(lang).lower().startswith('th') else 'en'}"
+    return meta.get(lang_key) or meta.get("name_en") or meta.get("name") or meta.get("short_name") or model_key

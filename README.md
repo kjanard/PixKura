@@ -2,7 +2,7 @@
 
 <img src="icon.jpg" alt="PixKura Logo" width="130" style="border-radius: 24px;">
 
-# PixKura (蔵) — Version 2.7.0-V.35
+# PixKura (蔵) — Version 2.8.0-V.36
 ### *by Kurito*
 
 **A high-performance, memory-efficient desktop illustration vault, account-safe downloader & AI tag classifier for Pixiv artworks.**
@@ -76,7 +76,12 @@
 * **Dataset Exporter** supports 5 rating levels (SFW / General / Sensitive / NSFW / All) plus `char:` / `series:` / `tag:` filters; the selected rating can never be bypassed by query text.
 * **Safer scanning**: if the library drive is offline or the folder is missing, PixKura keeps your index, tags and favorites untouched.
 * **Post-V.35 polish**: selectable `Date Modified` / `Date Created` filter (with `st_birthtime` & `sort_mode` persistence), dual `Overall` / `Current Stage` AI Tagger progress bars with split Stage vs Tag lines, `pixiv_meta:` / `cjk:` / `cjk_series:` offline tagging & Stage 2 scoped katakana (`cjk_s:`), rating-only rescue, and a read-only `🩺 Check Corrupt Files...` tool with CSV export in `🧰 Tools ▾`.
-* Verified by **91 automated unit tests** (`python -m unittest discover -s tests -p "test_*.py" -v`).
+* Verified by **92 automated unit tests** (`python -m unittest discover -s tests -p "test_*.py" -v`).
+
+### 0.6 Bilingual EN / TH Live Language Switching (V.36)
+* **🌐 Full Live EN ↔ TH Switcher**: Toggle between **English (EN)** (default on fresh installs) and **ภาษาไทย (TH)** instantly with zero restart using the **`🌐 EN` / `🌐 TH`** pill button on the top toolbar or **`🧰 Tools ▾` → `🌐 Language`**, persisted automatically in `config.json`.
+* **Complete UI & Worker Log Localization (`i18n.py`)**: Pure-stdlib, lock-free thread-safe catalog (**931 keys**, 100% EN/TH key & placeholder parity) covering the Splash Launcher, Main Window, Quick Inspector, Tooltips, Search Help, Dataset Exporter, Duplicate Finder, Corrupt File Checker, Relocate Library, 4-Tab Dashboard, Lightbox Viewer, 3-Tab AI Tagger, 2-Tab Download Manager, Tagger model downloader, and all Worker console logs.
+* **Language-Invariant Data Safety**: Real SQLite tags, `.txt` LoRA captions, search syntax (`char:`, `series:`, `artist:`, `tag:`, `rating:sfw`, `is:fav`), `"[Deleted User]"` DB records, `"SAFETY_ABORT"` prefixes, optimizer protocol signals (`"SUCCESS"` / `"ERROR:"`), CSV headers (`["path", "problem"]`), `QComboBox userData`, and standard technical terms remain untouched in both languages.
 
 ### 1. 3-Tier Parallel Master Tagging Cascade & Local GPU/NPU AI Engine (V.33)
 * **True 3-Lane Parallel 3-Tier Cascade (`Danbooru || Pixiv || Local AI + Smart Filename`)**:
@@ -235,6 +240,7 @@ PixKura is designed specifically to solve the performance bottlenecks of managin
 ```
 pixkura/
 ├── main.py                 # Application entry point, main window layout, and UI event orchestration
+├── i18n.py                 # Lock-free thread-safe bilingual i18n engine (931 EN/TH keys, live switching)
 ├── splash_launcher.py      # Ultra-fast frameless PixKura logo splash launcher (~0.4s startup, auto-fades when ready)
 ├── query_parser.py         # Advanced Danbooru boolean parser, artist/favorite resolvers, and hybrid SFW/NSFW engine
 ├── dashboard_dialog.py     # 4-Tab Visual Dashboard (Characters/Series, Top Artists, Tag Cloud, Storage & Health, Multi-Tag Query Builder)

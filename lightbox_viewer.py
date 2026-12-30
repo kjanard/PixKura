@@ -35,6 +35,7 @@ from utils import (
     load_media_thumbnail, make_thumbnail_rgb, format_size,
     show_in_file_manager, safe_single_shot
 )
+from i18n import tr, register_language_listener, unregister_language_listener
 
 
 def extract_pixiv_illust_id(file_path: str):
@@ -503,13 +504,13 @@ class ZoomableImageLabel(QWidget):
         # Real-pixel zoom badge (bottom-left)
         actual_pct = self.get_actual_zoom_percent()
         if self.view_mode == 'ACTUAL':
-            badge_text = "🎯 1:1 (100%)"
+            badge_text = tr("lb.badge_1to1")
         elif self.view_mode == 'FILL':
-            badge_text = f"🖼️ Fill ({actual_pct}%)"
+            badge_text = tr("lb.badge_fill", pct=actual_pct)
         elif self.view_mode == 'FIT':
-            badge_text = f"📐 Fit ({actual_pct}%)"
+            badge_text = tr("lb.badge_fit", pct=actual_pct)
         else:
-            badge_text = f"🔍 {actual_pct}%"
+            badge_text = tr("lb.badge_zoom", pct=actual_pct)
         if self.rotation_deg:
             badge_text += f" • {self.rotation_deg}°"
 
@@ -812,34 +813,34 @@ class LightboxViewerDialog(MinimizableDialog):
         self.lbl_resolution.setStyleSheet("font-size: 11px; color: #9ca3af; padding: 0px 6px;")
         top_layout.addWidget(self.lbl_resolution)
 
-        self.btn_favorite = QPushButton("☆ Fav")
+        self.btn_favorite = QPushButton(tr("lb.btn_fav_off"))
         self.btn_favorite.setProperty("class", "action-btn")
-        self.btn_favorite.setToolTip("Toggle Favorite / Bookmark (S)")
+        self.btn_favorite.setToolTip(tr("lb.btn_fav_tip"))
         self.btn_favorite.clicked.connect(self.toggle_current_favorite)
         top_layout.addWidget(self.btn_favorite)
 
-        self.btn_open_pixiv = QPushButton("🌐 Pixiv")
+        self.btn_open_pixiv = QPushButton(tr("lb.btn_pixiv"))
         self.btn_open_pixiv.setProperty("class", "action-btn")
-        self.btn_open_pixiv.setToolTip("Open Original Artwork on Pixiv")
+        self.btn_open_pixiv.setToolTip(tr("lb.btn_pixiv_tip"))
         self.btn_open_pixiv.clicked.connect(self.open_on_pixiv)
         top_layout.addWidget(self.btn_open_pixiv)
 
-        self.btn_copy_image = QPushButton("📋 Copy")
+        self.btn_copy_image = QPushButton(tr("lb.btn_copy"))
         self.btn_copy_image.setProperty("class", "action-btn")
-        self.btn_copy_image.setToolTip("Copy Image to Clipboard (Ctrl+C)")
+        self.btn_copy_image.setToolTip(tr("lb.btn_copy_tip"))
         self.btn_copy_image.clicked.connect(self.copy_image_to_clipboard)
         top_layout.addWidget(self.btn_copy_image)
 
-        self.btn_rotate = QPushButton("🔄 90°")
+        self.btn_rotate = QPushButton(tr("lb.btn_rotate"))
         self.btn_rotate.setProperty("class", "action-btn")
-        self.btn_rotate.setToolTip("Rotate 90° Clockwise (Ctrl+R)")
+        self.btn_rotate.setToolTip(tr("lb.btn_rotate_tip"))
         self.btn_rotate.clicked.connect(self.rotate_image_cw)
         top_layout.addWidget(self.btn_rotate)
 
-        self.btn_slideshow = QPushButton("▶ Slide")
+        self.btn_slideshow = QPushButton(tr("lb.btn_slide_off"))
         self.btn_slideshow.setProperty("class", "action-btn")
         self.btn_slideshow.setCheckable(True)
-        self.btn_slideshow.setToolTip("Toggle Slideshow (4s interval) — Right-click to change speed")
+        self.btn_slideshow.setToolTip(tr("lb.btn_slide_tip"))
         self.btn_slideshow.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.btn_slideshow.customContextMenuRequested.connect(self._show_slideshow_menu)
         self.btn_slideshow.toggled.connect(self.toggle_slideshow)
@@ -847,7 +848,7 @@ class LightboxViewerDialog(MinimizableDialog):
 
         self.btn_fullscreen = QPushButton("⛶")
         self.btn_fullscreen.setProperty("class", "action-btn")
-        self.btn_fullscreen.setToolTip("Toggle Fullscreen (F)")
+        self.btn_fullscreen.setToolTip(tr("lb.btn_full_tip"))
         self.btn_fullscreen.clicked.connect(self.toggle_fullscreen)
         top_layout.addWidget(self.btn_fullscreen)
 
@@ -855,13 +856,13 @@ class LightboxViewerDialog(MinimizableDialog):
         self.btn_toggle_filmstrip.setProperty("class", "action-btn")
         self.btn_toggle_filmstrip.setCheckable(True)
         self.btn_toggle_filmstrip.setChecked(len(self.file_paths) > 1)
-        self.btn_toggle_filmstrip.setToolTip("Toggle Bottom Filmstrip (T)")
+        self.btn_toggle_filmstrip.setToolTip(tr("lb.btn_film_tip"))
         self.btn_toggle_filmstrip.toggled.connect(self.toggle_filmstrip)
         top_layout.addWidget(self.btn_toggle_filmstrip)
 
-        self.btn_toggle_sidebar = QPushButton("🏷️ Tags")
+        self.btn_toggle_sidebar = QPushButton(tr("lb.btn_tags"))
         self.btn_toggle_sidebar.setProperty("class", "action-btn")
-        self.btn_toggle_sidebar.setToolTip("Toggle Metadata & Tags Sidebar (I)")
+        self.btn_toggle_sidebar.setToolTip(tr("lb.btn_tags_tip"))
         self.btn_toggle_sidebar.clicked.connect(self.toggle_sidebar)
         top_layout.addWidget(self.btn_toggle_sidebar)
 
@@ -901,7 +902,7 @@ class LightboxViewerDialog(MinimizableDialog):
         self.btn_prev.setProperty("class", "nav-btn")
         self.btn_prev.setFixedSize(44, 44)
         self.btn_prev.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_prev.setToolTip("Previous Image (Left / A)")
+        self.btn_prev.setToolTip(tr("lb.btn_prev_tip"))
         self.btn_prev.clicked.connect(self.show_prev_image)
         self.btn_prev.raise_()
 
@@ -909,7 +910,7 @@ class LightboxViewerDialog(MinimizableDialog):
         self.btn_next.setProperty("class", "nav-btn")
         self.btn_next.setFixedSize(44, 44)
         self.btn_next.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_next.setToolTip("Next Image (Right / D)")
+        self.btn_next.setToolTip(tr("lb.btn_next_tip"))
         self.btn_next.clicked.connect(self.show_next_image)
         self.btn_next.raise_()
 
@@ -1043,7 +1044,7 @@ class LightboxViewerDialog(MinimizableDialog):
         self.btn_zoom_out = QPushButton("−")
         self.btn_zoom_out.setProperty("class", "action-btn")
         self.btn_zoom_out.setFixedSize(28, 26)
-        self.btn_zoom_out.setToolTip("Zoom Out (-)")
+        self.btn_zoom_out.setToolTip(tr("lb.zoom_out_tip"))
         self.btn_zoom_out.clicked.connect(lambda: self.zoom_step(0.8))
         zl.addWidget(self.btn_zoom_out)
 
@@ -1051,7 +1052,7 @@ class LightboxViewerDialog(MinimizableDialog):
         self.zoom_slider.setRange(10, 400)
         self.zoom_slider.setValue(100)
         self.zoom_slider.setFixedWidth(120)
-        self.zoom_slider.setToolTip("Real Pixel Zoom (10% – 400% • Scroll up to 1600%)")
+        self.zoom_slider.setToolTip(tr("lb.zoom_slider_tip"))
         self.zoom_slider.setStyleSheet("""
             QSlider::groove:horizontal { height: 4px; background: #272738; border-radius: 2px; }
             QSlider::sub-page:horizontal { background: #3b82f6; border-radius: 2px; }
@@ -1063,14 +1064,14 @@ class LightboxViewerDialog(MinimizableDialog):
         self.btn_zoom_in = QPushButton("+")
         self.btn_zoom_in.setProperty("class", "action-btn")
         self.btn_zoom_in.setFixedSize(28, 26)
-        self.btn_zoom_in.setToolTip("Zoom In (+)")
+        self.btn_zoom_in.setToolTip(tr("lb.zoom_in_tip"))
         self.btn_zoom_in.clicked.connect(lambda: self.zoom_step(1.25))
         zl.addWidget(self.btn_zoom_in)
 
         self.btn_zoom_pct = QPushButton("100%")
         self.btn_zoom_pct.setProperty("class", "action-btn")
         self.btn_zoom_pct.setFixedWidth(58)
-        self.btn_zoom_pct.setToolTip("Click to jump to Actual Size 1:1 (100%)")
+        self.btn_zoom_pct.setToolTip(tr("lb.zoom_pct_tip"))
         self.btn_zoom_pct.clicked.connect(lambda: self.set_scale_mode("ACTUAL"))
         zl.addWidget(self.btn_zoom_pct)
 
@@ -1080,34 +1081,34 @@ class LightboxViewerDialog(MinimizableDialog):
         zl.addWidget(sep)
 
         # 1-Click Segmented Mode Buttons: Fit | Fill | 1:1 Actual
-        self.btn_mode_fit = QPushButton("📐 Fit")
+        self.btn_mode_fit = QPushButton(tr("lb.mode_fit"))
         self.btn_mode_fit.setProperty("class", "mode-pill")
         self.btn_mode_fit.setCheckable(True)
         self.btn_mode_fit.setChecked(True)
-        self.btn_mode_fit.setToolTip("Fit Entire Image to Window (1 or 0)")
+        self.btn_mode_fit.setToolTip(tr("lb.mode_fit_tip"))
         self.btn_mode_fit.clicked.connect(lambda: self.set_scale_mode("FIT"))
         zl.addWidget(self.btn_mode_fit)
 
-        self.btn_mode_fill = QPushButton("🖼️ Fill")
+        self.btn_mode_fill = QPushButton(tr("lb.mode_fill"))
         self.btn_mode_fill.setProperty("class", "mode-pill")
         self.btn_mode_fill.setCheckable(True)
-        self.btn_mode_fill.setToolTip("Fill / Cover Window (2)")
+        self.btn_mode_fill.setToolTip(tr("lb.mode_fill_tip"))
         self.btn_mode_fill.clicked.connect(lambda: self.set_scale_mode("FILL"))
         zl.addWidget(self.btn_mode_fill)
 
-        self.btn_mode_actual = QPushButton("🎯 1:1")
+        self.btn_mode_actual = QPushButton(tr("lb.mode_1to1"))
         self.btn_mode_actual.setProperty("class", "mode-pill")
         self.btn_mode_actual.setCheckable(True)
-        self.btn_mode_actual.setToolTip("Actual Pixel Size 100% (3 or Double-Click)")
+        self.btn_mode_actual.setToolTip(tr("lb.mode_1to1_tip"))
         self.btn_mode_actual.clicked.connect(lambda: self.set_scale_mode("ACTUAL"))
         zl.addWidget(self.btn_mode_actual)
 
         # Hidden backward-compatible combo_scale kept 2-way synced for scripts/tests
         self.combo_scale = QComboBox(self.zoom_bar)
         self.combo_scale.setProperty("class", "view-mode-combo")
-        self.combo_scale.addItem("🔍 Fit to Window", "FIT")
-        self.combo_scale.addItem("📐 Fill / Cover", "FILL")
-        self.combo_scale.addItem("🎯 Actual Size (1:1)", "ACTUAL")
+        self.combo_scale.addItem(tr("lb.combo_fit"), "FIT")
+        self.combo_scale.addItem(tr("lb.combo_fill"), "FILL")
+        self.combo_scale.addItem(tr("lb.combo_actual"), "ACTUAL")
         self.combo_scale.currentIndexChanged.connect(self.on_scale_mode_selected)
         self.combo_scale.setVisible(False)
         self.btn_fit = self.combo_scale
@@ -1117,10 +1118,10 @@ class LightboxViewerDialog(MinimizableDialog):
         # Background Canvas Mode ComboBox (Auto, White, Dark)
         self.combo_bg = QComboBox()
         self.combo_bg.setProperty("class", "view-mode-combo")
-        self.combo_bg.setToolTip("Background Canvas for transparent images (B)")
-        self.combo_bg.addItem("✨ BG: Auto", "AUTO")
-        self.combo_bg.addItem("⚪ BG: White", "WHITE")
-        self.combo_bg.addItem("⬛ BG: Dark", "DARK")
+        self.combo_bg.setToolTip(tr("lb.bg_tip"))
+        self.combo_bg.addItem(tr("lb.bg_auto"), "AUTO")
+        self.combo_bg.addItem(tr("lb.bg_white"), "WHITE")
+        self.combo_bg.addItem(tr("lb.bg_dark"), "DARK")
         self.combo_bg.currentIndexChanged.connect(self.on_bg_mode_selected)
         zl.addWidget(self.combo_bg)
 
@@ -1333,16 +1334,16 @@ class LightboxViewerDialog(MinimizableDialog):
 
     def rotate_image_cw(self):
         deg = self.img_view.rotate_cw()
-        self.img_view.show_hud(f"🔄 Rotated {deg}°")
+        self.img_view.show_hud(tr("lb.hud_rotated", deg=deg))
 
     def rotate_image_ccw(self):
         deg = self.img_view.rotate_ccw()
-        self.img_view.show_hud(f"🔄 Rotated {deg}°")
+        self.img_view.show_hud(tr("lb.hud_rotated", deg=deg))
 
     def copy_image_to_clipboard(self):
         if self.img_view.orig_pixmap and not self.img_view.orig_pixmap.isNull():
             QApplication.clipboard().setPixmap(self.img_view.orig_pixmap)
-            self.img_view.show_hud("📋 Copied Image to Clipboard")
+            self.img_view.show_hud(tr("lb.hud_copied"))
 
     def open_on_pixiv(self):
         if not self.file_paths or self.current_idx >= len(self.file_paths):
@@ -1351,12 +1352,13 @@ class LightboxViewerDialog(MinimizableDialog):
         if illust_id:
             url = f"https://www.pixiv.net/artworks/{illust_id}"
             QDesktopServices.openUrl(QUrl(url))
-            self.img_view.show_hud(f"🌐 Opening Pixiv #{illust_id}")
+            self.img_view.show_hud(tr("lb.hud_pixiv", id=illust_id))
 
     def _show_slideshow_menu(self, pos):
         menu = QMenu(self)
         for sec in (2, 3, 4, 6, 10):
-            act = menu.addAction(f"{'✓ ' if self.slideshow_interval_ms == sec * 1000 else '   '}Interval: {sec}s")
+            mark = '✓ ' if self.slideshow_interval_ms == sec * 1000 else '   '
+            act = menu.addAction(tr("lb.slide_interval", mark=mark, sec=sec))
             act.triggered.connect(lambda _c=False, s=sec: self._set_slideshow_interval(s * 1000))
         menu.exec(self.btn_slideshow.mapToGlobal(pos))
 
@@ -1364,7 +1366,7 @@ class LightboxViewerDialog(MinimizableDialog):
         self.slideshow_interval_ms = ms
         if self.slideshow_timer.isActive():
             self.slideshow_timer.start(ms)
-        self.img_view.show_hud(f"⏱️ Slideshow interval: {ms // 1000}s")
+        self.img_view.show_hud(tr("lb.hud_slide_int", sec=ms // 1000))
 
     def toggle_slideshow(self, checked: bool):
         if checked:
@@ -1373,13 +1375,13 @@ class LightboxViewerDialog(MinimizableDialog):
                 self.btn_slideshow.setChecked(False)
                 self.btn_slideshow.blockSignals(False)
                 return
-            self.btn_slideshow.setText("⏸ Slide")
+            self.btn_slideshow.setText(tr("lb.btn_slide_on"))
             self.slideshow_timer.start(self.slideshow_interval_ms)
-            self.img_view.show_hud(f"▶️ Slideshow ON ({self.slideshow_interval_ms // 1000}s)")
+            self.img_view.show_hud(tr("lb.hud_slide_on", sec=self.slideshow_interval_ms // 1000))
         else:
-            self.btn_slideshow.setText("▶ Slide")
+            self.btn_slideshow.setText(tr("lb.btn_slide_off"))
             self.slideshow_timer.stop()
-            self.img_view.show_hud("⏸ Slideshow Stopped")
+            self.img_view.show_hud(tr("lb.hud_slide_off"))
 
     def _on_slideshow_tick(self):
         if not self.file_paths or len(self.file_paths) <= 1:
@@ -1407,7 +1409,7 @@ class LightboxViewerDialog(MinimizableDialog):
 
         self.btn_play_pause = QPushButton("⏸")
         self.btn_play_pause.setProperty("class", "action-btn")
-        self.btn_play_pause.setToolTip("Play / Pause (Space or K)")
+        self.btn_play_pause.setToolTip(tr("lb.btn_play_tip"))
         self.btn_play_pause.setStyleSheet("font-size: 14px; min-width: 36px; padding: 4px 8px;")
         self.btn_play_pause.clicked.connect(self.toggle_play_pause)
         media_layout.addWidget(self.btn_play_pause)
@@ -1445,9 +1447,9 @@ class LightboxViewerDialog(MinimizableDialog):
         self.slider_timeline.sliderReleased.connect(self.on_timeline_slider_released)
         media_layout.addWidget(self.slider_timeline, 1)
 
-        self.btn_loop = QPushButton("🔁 Loop")
+        self.btn_loop = QPushButton(tr("lb.btn_loop"))
         self.btn_loop.setProperty("class", "action-btn")
-        self.btn_loop.setToolTip("Toggle Repeat (L)")
+        self.btn_loop.setToolTip(tr("lb.btn_loop_tip"))
         self.btn_loop.setCheckable(True)
         self.btn_loop.setChecked(True)
         self.btn_loop.setStyleSheet("background-color: #2563eb; color: #ffffff; border-color: #3b82f6; font-size: 11px; padding: 4px 8px;")
@@ -1456,7 +1458,7 @@ class LightboxViewerDialog(MinimizableDialog):
 
         self.btn_speed = QPushButton("1.0x")
         self.btn_speed.setProperty("class", "action-btn")
-        self.btn_speed.setToolTip("Playback Speed (0.5x, 1x, 1.5x, 2x)")
+        self.btn_speed.setToolTip(tr("lb.btn_speed_tip"))
         self.btn_speed.setStyleSheet("font-size: 11px; padding: 4px 8px; min-width: 44px;")
         self.btn_speed.clicked.connect(self.cycle_speed)
         media_layout.addWidget(self.btn_speed)
@@ -1468,7 +1470,7 @@ class LightboxViewerDialog(MinimizableDialog):
 
         self.btn_mute = QPushButton("🔊")
         self.btn_mute.setProperty("class", "action-btn")
-        self.btn_mute.setToolTip("Mute / Unmute (M)")
+        self.btn_mute.setToolTip(tr("lb.btn_mute_tip"))
         self.btn_mute.setStyleSheet("font-size: 13px; min-width: 32px; padding: 4px 6px;")
         self.btn_mute.clicked.connect(self.toggle_mute)
         vol_layout.addWidget(self.btn_mute)
@@ -1477,7 +1479,7 @@ class LightboxViewerDialog(MinimizableDialog):
         self.slider_volume.setRange(0, 100)
         self.slider_volume.setValue(80)
         self.slider_volume.setFixedWidth(70)
-        self.slider_volume.setToolTip("Volume (Up/Down arrow)")
+        self.slider_volume.setToolTip(tr("lb.vol_tip"))
         self.slider_volume.setStyleSheet("""
             QSlider::groove:horizontal {
                 height: 4px;
@@ -1510,11 +1512,11 @@ class LightboxViewerDialog(MinimizableDialog):
         sidebar_layout.setContentsMargins(16, 16, 16, 16)
         sidebar_layout.setSpacing(10)
 
-        lbl_info = QLabel("🏷️ Image & AI Metadata")
-        lbl_info.setStyleSheet("font-size: 15px; font-weight: bold; color: #60a5fa;")
-        sidebar_layout.addWidget(lbl_info)
+        self.lbl_sidebar_title = QLabel(tr("lb.sidebar_title"))
+        self.lbl_sidebar_title.setStyleSheet("font-size: 15px; font-weight: bold; color: #60a5fa;")
+        sidebar_layout.addWidget(self.lbl_sidebar_title)
 
-        self.lbl_rating_badge = QLabel("RATING: UNKNOWN")
+        self.lbl_rating_badge = QLabel(tr("lb.rating_unknown"))
         self.lbl_rating_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_rating_badge.setStyleSheet("""
             background-color: #1f2937;
@@ -1533,50 +1535,50 @@ class LightboxViewerDialog(MinimizableDialog):
         self.content_layout.setContentsMargins(0, 0, 0, 0)
         self.content_layout.setSpacing(6)
 
-        self.lbl_filesize = QLabel("Size: -")
+        self.lbl_filesize = QLabel(tr("lb.filesize_init"))
         self.lbl_filesize.setStyleSheet("color: #d1d5db; font-size: 12px;")
         self.content_layout.addWidget(self.lbl_filesize)
 
-        self.hdr_chars = QLabel("👤 Characters (คลิกเพื่อค้นหา):")
+        self.hdr_chars = QLabel(tr("lb.hdr_chars"))
         self.hdr_chars.setProperty("class", "section-hdr")
         self.content_layout.addWidget(self.hdr_chars)
         self.chars_chips_widget = QWidget()
         self.chars_chips_layout = FlowLayout(self.chars_chips_widget, margin=0, h_spacing=5, v_spacing=5)
         self.content_layout.addWidget(self.chars_chips_widget)
-        self.lbl_chars = QLabel("None")
+        self.lbl_chars = QLabel(tr("common.none"))
         self.lbl_chars.setWordWrap(True)
         self.lbl_chars.setStyleSheet("color: #6b7280; font-size: 12px;")
         self.content_layout.addWidget(self.lbl_chars)
 
-        self.hdr_series = QLabel("📚 Series / Copyright:")
+        self.hdr_series = QLabel(tr("lb.hdr_series"))
         self.hdr_series.setProperty("class", "section-hdr")
         self.content_layout.addWidget(self.hdr_series)
         self.series_chips_widget = QWidget()
         self.series_chips_layout = FlowLayout(self.series_chips_widget, margin=0, h_spacing=5, v_spacing=5)
         self.content_layout.addWidget(self.series_chips_widget)
-        self.lbl_series = QLabel("None")
+        self.lbl_series = QLabel(tr("common.none"))
         self.lbl_series.setWordWrap(True)
         self.lbl_series.setStyleSheet("color: #6b7280; font-size: 12px;")
         self.content_layout.addWidget(self.lbl_series)
 
-        self.hdr_custom = QLabel("⭐ Custom Tags (คลิก × เพื่อลบ):")
+        self.hdr_custom = QLabel(tr("lb.hdr_custom"))
         self.hdr_custom.setProperty("class", "section-hdr")
         self.content_layout.addWidget(self.hdr_custom)
         self.custom_chips_widget = QWidget()
         self.custom_chips_layout = FlowLayout(self.custom_chips_widget, margin=0, h_spacing=5, v_spacing=5)
         self.content_layout.addWidget(self.custom_chips_widget)
-        self.lbl_custom_tags = QLabel("<i>None</i>")
+        self.lbl_custom_tags = QLabel(tr("lb.none_ital"))
         self.lbl_custom_tags.setWordWrap(True)
         self.lbl_custom_tags.setStyleSheet("color: #6b7280; font-size: 12px;")
         self.content_layout.addWidget(self.lbl_custom_tags)
 
-        self.hdr_tags = QLabel("🏷️ General Tags:")
+        self.hdr_tags = QLabel(tr("lb.hdr_tags"))
         self.hdr_tags.setProperty("class", "section-hdr")
         self.content_layout.addWidget(self.hdr_tags)
         self.general_chips_widget = QWidget()
         self.general_chips_layout = FlowLayout(self.general_chips_widget, margin=0, h_spacing=4, v_spacing=4)
         self.content_layout.addWidget(self.general_chips_widget)
-        self.lbl_tags = QLabel("None")
+        self.lbl_tags = QLabel(tr("common.none"))
         self.lbl_tags.setWordWrap(True)
         self.lbl_tags.setStyleSheet("color: #6b7280; font-size: 11px;")
         self.content_layout.addWidget(self.lbl_tags)
@@ -1589,7 +1591,7 @@ class LightboxViewerDialog(MinimizableDialog):
         custom_tag_row = QHBoxLayout()
         custom_tag_row.setSpacing(6)
         self.input_custom_tag = QLineEdit()
-        self.input_custom_tag.setPlaceholderText("➕ Add custom tag (e.g. wallpaper)...")
+        self.input_custom_tag.setPlaceholderText(tr("lb.custom_tag_ph"))
         self.input_custom_tag.setStyleSheet("""
             QLineEdit {
                 background-color: #1e1e2a;
@@ -1602,7 +1604,7 @@ class LightboxViewerDialog(MinimizableDialog):
             QLineEdit:focus { border-color: #3b82f6; }
         """)
         self.input_custom_tag.returnPressed.connect(self.on_add_custom_tag)
-        self.btn_add_tag = QPushButton("Add")
+        self.btn_add_tag = QPushButton(tr("lb.btn_add"))
         self.btn_add_tag.setProperty("class", "action-btn")
         self.btn_add_tag.clicked.connect(self.on_add_custom_tag)
         custom_tag_row.addWidget(self.input_custom_tag, 1)
@@ -1610,12 +1612,12 @@ class LightboxViewerDialog(MinimizableDialog):
         sidebar_layout.addLayout(custom_tag_row)
 
         # Action Buttons
-        self.btn_copy_tags = QPushButton("📋 Copy All Tags")
+        self.btn_copy_tags = QPushButton(tr("lb.btn_copy_tags"))
         self.btn_copy_tags.setProperty("class", "action-btn")
         self.btn_copy_tags.clicked.connect(self.copy_tags)
         sidebar_layout.addWidget(self.btn_copy_tags)
 
-        self.btn_explorer = QPushButton("📂 Open in Explorer")
+        self.btn_explorer = QPushButton(tr("lb.btn_explorer"))
         self.btn_explorer.setProperty("class", "action-btn")
         self.btn_explorer.clicked.connect(self.open_explorer)
         sidebar_layout.addWidget(self.btn_explorer)
@@ -1627,13 +1629,13 @@ class LightboxViewerDialog(MinimizableDialog):
         path = self.file_paths[self.current_idx]
         is_fav = toggle_file_favorite(self.db_file, path)
         self._update_favorite_button_ui(is_fav)
-        self.img_view.show_hud("⭐ Added to Favorites (is:fav)" if is_fav else "☆ Removed from Favorites")
+        self.img_view.show_hud(tr("lb.hud_fav_on") if is_fav else tr("lb.hud_fav_off"))
 
     def _update_favorite_button_ui(self, is_fav: bool):
         if not hasattr(self, 'btn_favorite') or not self.btn_favorite:
             return
         if is_fav:
-            self.btn_favorite.setText("⭐ Fav")
+            self.btn_favorite.setText(tr("lb.btn_fav_on"))
             self.btn_favorite.setStyleSheet("""
                 background-color: #b45309;
                 color: #fef3c7;
@@ -1644,7 +1646,7 @@ class LightboxViewerDialog(MinimizableDialog):
                 font-size: 12px;
             """)
         else:
-            self.btn_favorite.setText("☆ Fav")
+            self.btn_favorite.setText(tr("lb.btn_fav_off"))
             self.btn_favorite.setStyleSheet("")
 
     def on_add_custom_tag(self):
@@ -1658,7 +1660,7 @@ class LightboxViewerDialog(MinimizableDialog):
         if add_custom_file_tag(self.db_file, path, raw_tag):
             self.input_custom_tag.clear()
             self.load_metadata(path)
-            self.img_view.show_hud(f"🏷️ Added tag: {raw_tag}")
+            self.img_view.show_hud(tr("lb.hud_tag_add", tag=raw_tag))
 
     def on_remove_custom_tag(self, tag_name: str):
         """Removes a custom tag from the current file and refreshes metadata."""
@@ -1667,7 +1669,7 @@ class LightboxViewerDialog(MinimizableDialog):
         path = self.file_paths[self.current_idx]
         if remove_file_tag(self.db_file, path, tag_name):
             self.load_metadata(path)
-            self.img_view.show_hud(f"🗑️ Removed tag: {tag_name}")
+            self.img_view.show_hud(tr("lb.hud_tag_del", tag=tag_name))
 
     def _emit_tag_search(self, query: str):
         """Emits tag search query back to main window and closes Lightbox smoothly."""
@@ -1716,9 +1718,9 @@ class LightboxViewerDialog(MinimizableDialog):
 
         if not self.file_paths or self.current_idx >= len(self.file_paths):
             self.lbl_counter.setText("0 / 0")
-            self.lbl_filename.setText("No file")
+            self.lbl_filename.setText(tr("lb.no_file"))
             self.lbl_resolution.setText("")
-            self.img_view.setText("No Image")
+            self.img_view.setText(tr("lb.no_image"))
             self.media_bar.setVisible(False)
             return
 
@@ -1731,7 +1733,7 @@ class LightboxViewerDialog(MinimizableDialog):
             illust_id = extract_pixiv_illust_id(path)
             self.btn_open_pixiv.setEnabled(bool(illust_id))
             self.btn_open_pixiv.setToolTip(
-                f"Open Pixiv Artwork #{illust_id}" if illust_id else "No Pixiv Illust ID detected in filename"
+                tr("lb.btn_pixiv_id_tip", id=illust_id) if illust_id else tr("lb.btn_pixiv_none_tip")
             )
 
         self.slider_timeline.blockSignals(True)
@@ -1765,7 +1767,7 @@ class LightboxViewerDialog(MinimizableDialog):
                             cap.release()
                         except Exception:
                             pass
-            self.current_video_res = f"{vw} × {vh}" if vw > 0 and vh > 0 else "Video"
+            self.current_video_res = f"{vw} × {vh}" if vw > 0 and vh > 0 else tr("lb.video")
             self.lbl_resolution.setText(self.current_video_res)
 
             try:
@@ -1793,17 +1795,17 @@ class LightboxViewerDialog(MinimizableDialog):
                 if not first_pix.isNull():
                     self.img_view.set_image(first_pix)
                     fc = movie.frameCount()
-                    fc_str = f" • {fc} frames" if fc > 0 else ""
+                    fc_str = tr("lb.frames_suffix", count=fc) if fc > 0 else ""
                     self.lbl_resolution.setText(f"{first_pix.width()} × {first_pix.height()}{fc_str}")
                 movie.frameChanged.connect(self.on_movie_frame_changed)
                 total = movie.frameCount()
                 if total > 0:
                     self.slider_timeline.setRange(0, total - 1)
                     self.slider_timeline.setValue(0)
-                    self.lbl_time.setText(f"Frame 1 / {total}")
+                    self.lbl_time.setText(tr("lb.frame_fmt", cur=1, total=total))
                 else:
                     self.slider_timeline.setRange(0, 100)
-                    self.lbl_time.setText("Frame 1")
+                    self.lbl_time.setText(tr("lb.frame_only", cur=1))
                 self.current_movie.setSpeed(int(self.SPEEDS[self.speed_idx] * 100))
             else:
                 pix = QPixmap(path)
@@ -1811,7 +1813,7 @@ class LightboxViewerDialog(MinimizableDialog):
                     self.lbl_resolution.setText(f"{pix.width()} × {pix.height()}")
                     self.img_view.set_image(pix)
                 else:
-                    self.img_view.setText("Cannot preview GIF")
+                    self.img_view.setText(tr("lb.cant_gif"))
                 self.media_bar.setVisible(False)
 
         elif ext in EXT_ZIP:
@@ -1826,10 +1828,10 @@ class LightboxViewerDialog(MinimizableDialog):
                 self.ugoira_idx = 0
                 first_pix, delay = frames[0]
                 self.img_view.set_image(first_pix)
-                self.lbl_resolution.setText(f"{first_pix.width()} × {first_pix.height()} • {len(frames)} frames")
+                self.lbl_resolution.setText(f"{first_pix.width()} × {first_pix.height()}{tr('lb.frames_suffix', count=len(frames))}")
                 self.slider_timeline.setRange(0, len(frames) - 1)
                 self.slider_timeline.setValue(0)
-                self.lbl_time.setText(f"Frame 1 / {len(frames)}")
+                self.lbl_time.setText(tr("lb.frame_fmt", cur=1, total=len(frames)))
                 self.start_ugoira_timer(delay)
             elif frames and len(frames) == 1:
                 self.current_media_type = 'IMAGE'
@@ -1856,8 +1858,8 @@ class LightboxViewerDialog(MinimizableDialog):
                     if pil_img is not None:
                         try: pil_img.close()
                         except Exception: pass
-                    self.lbl_resolution.setText("Unknown")
-                    self.img_view.setText("Cannot preview archive")
+                    self.lbl_resolution.setText(tr("common.unknown"))
+                    self.img_view.setText(tr("lb.cant_archive"))
 
         elif ext == '.webp':
             is_animated = False
@@ -1883,17 +1885,17 @@ class LightboxViewerDialog(MinimizableDialog):
                     if not first_pix.isNull():
                         self.img_view.set_image(first_pix)
                         fc = movie.frameCount()
-                        fc_str = f" • {fc} frames" if fc > 0 else ""
+                        fc_str = tr("lb.frames_suffix", count=fc) if fc > 0 else ""
                         self.lbl_resolution.setText(f"{first_pix.width()} × {first_pix.height()}{fc_str}")
                     movie.frameChanged.connect(self.on_movie_frame_changed)
                     total = movie.frameCount()
                     if total > 0:
                         self.slider_timeline.setRange(0, total - 1)
                         self.slider_timeline.setValue(0)
-                        self.lbl_time.setText(f"Frame 1 / {total}")
+                        self.lbl_time.setText(tr("lb.frame_fmt", cur=1, total=total))
                     else:
                         self.slider_timeline.setRange(0, 100)
-                        self.lbl_time.setText("Frame 1")
+                        self.lbl_time.setText(tr("lb.frame_only", cur=1))
                     self.current_movie.setSpeed(int(self.SPEEDS[self.speed_idx] * 100))
                 else:
                     pix = QPixmap(path)
@@ -1909,7 +1911,7 @@ class LightboxViewerDialog(MinimizableDialog):
                     self.lbl_resolution.setText(f"{pix.width()} × {pix.height()}")
                     self.img_view.set_image(pix)
                 else:
-                    self.img_view.setText("Cannot preview file")
+                    self.img_view.setText(tr("lb.cant_preview"))
 
         else:
             self.current_media_type = 'IMAGE'
@@ -1940,14 +1942,14 @@ class LightboxViewerDialog(MinimizableDialog):
                     if pil_img is not None:
                         try: pil_img.close()
                         except Exception: pass
-                    self.lbl_resolution.setText("Unknown Resolution")
-                    self.img_view.setText("Cannot preview file")
+                    self.lbl_resolution.setText(tr("lb.unknown_res"))
+                    self.img_view.setText(tr("lb.cant_preview"))
 
         try:
             sz = os.path.getsize(path)
-            self.lbl_filesize.setText(f"File Size: <b>{format_size(sz)}</b>")
+            self.lbl_filesize.setText(tr("lb.filesize", size=format_size(sz)))
         except Exception:
-            self.lbl_filesize.setText("File Size: Unknown")
+            self.lbl_filesize.setText(tr("lb.filesize_unknown"))
 
         self.load_metadata(path)
         self._reposition_floating_nav()
@@ -2038,7 +2040,7 @@ class LightboxViewerDialog(MinimizableDialog):
             self.slider_timeline.blockSignals(True)
             self.slider_timeline.setValue(self.ugoira_idx)
             self.slider_timeline.blockSignals(False)
-        self.lbl_time.setText(f"Frame {self.ugoira_idx + 1} / {len(self.ugoira_frames)}")
+        self.lbl_time.setText(tr("lb.frame_fmt", cur=self.ugoira_idx + 1, total=len(self.ugoira_frames)))
         self.start_ugoira_timer(delay)
 
     def on_movie_frame_changed(self, frame_num):
@@ -2053,12 +2055,12 @@ class LightboxViewerDialog(MinimizableDialog):
                 self.slider_timeline.blockSignals(True)
                 self.slider_timeline.setValue(frame_num)
                 self.slider_timeline.blockSignals(False)
-            self.lbl_time.setText(f"Frame {frame_num + 1} / {total}")
+            self.lbl_time.setText(tr("lb.frame_fmt", cur=frame_num + 1, total=total))
             if not self.is_looping and frame_num >= total - 1:
                 self.current_movie.setPaused(True)
                 self.btn_play_pause.setText("▶")
         else:
-            self.lbl_time.setText(f"Frame {frame_num + 1}")
+            self.lbl_time.setText(tr("lb.frame_only", cur=frame_num + 1))
 
     def on_player_position_changed(self, pos_ms):
         if self.current_media_type != 'VIDEO':
@@ -2122,7 +2124,7 @@ class LightboxViewerDialog(MinimizableDialog):
                     pass
                 self.cv2_cap = None
                 self.display_stack.setCurrentIndex(0)
-                self.img_view.setText("Cannot play video")
+                self.img_view.setText(tr("lb.cant_video"))
                 return
             fps = self.cv2_cap.get(cv2.CAP_PROP_FPS) or 30.0
             if fps <= 0 or fps > 240:
@@ -2199,9 +2201,9 @@ class LightboxViewerDialog(MinimizableDialog):
         elif self.current_media_type == 'ANIMATION':
             if self.current_movie:
                 total = self.current_movie.frameCount()
-                self.lbl_time.setText(f"Frame {val + 1} / {total}" if total > 0 else f"Frame {val + 1}")
+                self.lbl_time.setText(tr("lb.frame_fmt", cur=val + 1, total=total) if total > 0 else tr("lb.frame_only", cur=val + 1))
             elif self.ugoira_frames:
-                self.lbl_time.setText(f"Frame {val + 1} / {len(self.ugoira_frames)}")
+                self.lbl_time.setText(tr("lb.frame_fmt", cur=val + 1, total=len(self.ugoira_frames)))
 
     def on_timeline_slider_released(self):
         val = self.slider_timeline.value()
@@ -2266,7 +2268,7 @@ class LightboxViewerDialog(MinimizableDialog):
                         self.ugoira_idx = 0
                         self.img_view.update_frame_pixmap(self.ugoira_frames[0][0])
                         self.slider_timeline.setValue(0)
-                        self.lbl_time.setText(f"Frame 1 / {len(self.ugoira_frames)}")
+                        self.lbl_time.setText(tr("lb.frame_fmt", cur=1, total=len(self.ugoira_frames)))
                     delay = self.ugoira_frames[self.ugoira_idx][1] if self.ugoira_frames else 100
                     self.start_ugoira_timer(delay)
                     self.btn_play_pause.setText("⏸")
@@ -2336,13 +2338,13 @@ class LightboxViewerDialog(MinimizableDialog):
         vol = int(self.audio_output.volume() * 100)
         if is_muted or vol == 0:
             self.btn_mute.setText("🔇")
-            self.btn_mute.setToolTip("Unmute (M)")
+            self.btn_mute.setToolTip(tr("lb.btn_unmute_tip"))
         elif vol < 50:
             self.btn_mute.setText("🔉")
-            self.btn_mute.setToolTip("Mute (M)")
+            self.btn_mute.setToolTip(tr("lb.btn_only_mute_tip"))
         else:
             self.btn_mute.setText("🔊")
-            self.btn_mute.setToolTip("Mute (M)")
+            self.btn_mute.setToolTip(tr("lb.btn_only_mute_tip"))
 
     def _populate_tag_chips(self, host_widget, flow_layout, fallback_label, items, prefix, bg_hex, border_hex, text_hex, removable=False, max_items=35):
         flow_layout.clear_widgets()
@@ -2372,7 +2374,7 @@ class LightboxViewerDialog(MinimizableDialog):
             disp = tag_name.replace("_", " ")
             if prefix in ("char:", "series:"):
                 disp = disp.title()
-            tip = f"คลิกเพื่อค้นหา: {prefix}{tag_name}"
+            tip = tr("lb.chip_tip", query=f"{prefix}{tag_name}")
             if isinstance(conf, (int, float)) and not removable:
                 tip += f" ({int(conf * 100)}%)"
 
@@ -2393,7 +2395,7 @@ class LightboxViewerDialog(MinimizableDialog):
                 btn_tag.clicked.connect(lambda _c=False, q=f"{prefix}{tag_name}": self._emit_tag_search(q))
                 btn_del = QPushButton("×", pair)
                 btn_del.setCursor(Qt.CursorShape.PointingHandCursor)
-                btn_del.setToolTip(f"Remove custom tag: {tag_name}")
+                btn_del.setToolTip(tr("lb.del_chip_tip", tag=tag_name))
                 btn_del.setStyleSheet(del_css)
                 btn_del.clicked.connect(lambda _c=False, t=tag_name: self.on_remove_custom_tag(t))
                 pl.addWidget(btn_tag)
@@ -2425,7 +2427,7 @@ class LightboxViewerDialog(MinimizableDialog):
             if custom_list:
                 self.lbl_custom_tags.setText(", ".join([f"<b>#{html.escape(str(c[0]))}</b>" for c in custom_list]))
             else:
-                self.lbl_custom_tags.setText("<i>None</i>")
+                self.lbl_custom_tags.setText(tr("lb.none_ital"))
         if hasattr(self, 'custom_chips_layout'):
             self._populate_tag_chips(
                 self.custom_chips_widget, self.custom_chips_layout, self.lbl_custom_tags,
@@ -2433,11 +2435,11 @@ class LightboxViewerDialog(MinimizableDialog):
             )
 
         if not tags_info or not tags_info.get('all'):
-            self.lbl_rating_badge.setText("⚪ NOT SCANNED")
+            self.lbl_rating_badge.setText(tr("lb.rating_not_scanned"))
             self.lbl_rating_badge.setStyleSheet("background-color: #1f2937; color: #9ca3af; border-radius: 6px; padding: 6px; font-weight: bold;")
-            self.lbl_chars.setText("<i>No AI tags found for this file.</i>")
-            self.lbl_series.setText("<i>None</i>")
-            self.lbl_tags.setText("<i>None</i>")
+            self.lbl_chars.setText(tr("lb.none_ai"))
+            self.lbl_series.setText(tr("lb.none_ital"))
+            self.lbl_tags.setText(tr("lb.none_ital"))
             if hasattr(self, 'chars_chips_layout'):
                 self._populate_tag_chips(self.chars_chips_widget, self.chars_chips_layout, self.lbl_chars, [], "char:", "#312e81", "#6366f1", "#e0e7ff")
                 self._populate_tag_chips(self.series_chips_widget, self.series_chips_layout, self.lbl_series, [], "series:", "#064e3b", "#10b981", "#d1fae5")
@@ -2447,21 +2449,21 @@ class LightboxViewerDialog(MinimizableDialog):
 
         has_rating = bool(tags_info) and any(cat in (5, 9) for _, cat, _ in tags_info.get('all', []))
         if not has_rating:
-            self.lbl_rating_badge.setText("⚪ NOT SCANNED")
+            self.lbl_rating_badge.setText(tr("lb.rating_not_scanned"))
             self.lbl_rating_badge.setStyleSheet("background-color: #1f2937; color: #9ca3af; border-radius: 6px; padding: 6px; font-weight: bold;")
         else:
             rating = tags_info.get('rating', 'unknown')
             if rating == 'general':
-                self.lbl_rating_badge.setText("🟢 SFW / GENERAL (ปลอดภัย)")
+                self.lbl_rating_badge.setText(tr("lb.rating_general"))
                 self.lbl_rating_badge.setStyleSheet("background-color: #064e3b; color: #34d399; border-radius: 6px; padding: 6px; font-weight: bold;")
             elif rating in ('sensitive', 'ecchi'):
-                self.lbl_rating_badge.setText("⚠️ SENSITIVE / ECCHI (ล่อแหลม)")
+                self.lbl_rating_badge.setText(tr("lb.rating_sensitive"))
                 self.lbl_rating_badge.setStyleSheet("background-color: #78350f; color: #fbbf24; border-radius: 6px; padding: 6px; font-weight: bold;")
             elif rating in ('questionable', 'explicit', 'r18'):
-                self.lbl_rating_badge.setText("🔞 NSFW / EXPLICIT (18+)")
+                self.lbl_rating_badge.setText(tr("lb.rating_explicit"))
                 self.lbl_rating_badge.setStyleSheet("background-color: #7f1d1d; color: #f87171; border-radius: 6px; padding: 6px; font-weight: bold;")
             else:
-                self.lbl_rating_badge.setText(f"⚪ RATING: {html.escape(str(rating).upper())}")
+                self.lbl_rating_badge.setText(tr("lb.rating_fmt", rating=html.escape(str(rating).upper())))
                 self.lbl_rating_badge.setStyleSheet("background-color: #1f2937; color: #9ca3af; border-radius: 6px; padding: 6px; font-weight: bold;")
 
         chars = tags_info.get('characters', [])
@@ -2469,7 +2471,7 @@ class LightboxViewerDialog(MinimizableDialog):
             c_lines = [f"• <b>{html.escape(c[0].replace('_', ' ').title())}</b> ({int(c[1]*100)}%)" for c in chars]
             self.lbl_chars.setText("<br>".join(c_lines))
         else:
-            self.lbl_chars.setText("<i>None detected</i>")
+            self.lbl_chars.setText(tr("lb.none_detected"))
         if hasattr(self, 'chars_chips_layout'):
             self._populate_tag_chips(
                 self.chars_chips_widget, self.chars_chips_layout, self.lbl_chars,
@@ -2481,7 +2483,7 @@ class LightboxViewerDialog(MinimizableDialog):
             s_lines = [f"• <b>{html.escape(s[0].replace('_', ' ').title())}</b> ({int(s[1]*100)}%)" for s in series]
             self.lbl_series.setText("<br>".join(s_lines))
         else:
-            self.lbl_series.setText("<i>None detected</i>")
+            self.lbl_series.setText(tr("lb.none_detected"))
         if hasattr(self, 'series_chips_layout'):
             self._populate_tag_chips(
                 self.series_chips_widget, self.series_chips_layout, self.lbl_series,
@@ -2494,7 +2496,7 @@ class LightboxViewerDialog(MinimizableDialog):
             gen_names = [f"{html.escape(str(g[0]))} ({int(g[1]*100)}%)" for g in gen[:40]]
             self.lbl_tags.setText(", ".join(gen_names))
         else:
-            self.lbl_tags.setText("<i>None</i>")
+            self.lbl_tags.setText(tr("lb.none_ital"))
         if hasattr(self, 'general_chips_layout'):
             self._populate_tag_chips(
                 self.general_chips_widget, self.general_chips_layout, self.lbl_tags,
@@ -2537,13 +2539,13 @@ class LightboxViewerDialog(MinimizableDialog):
         mode = self.combo_bg.itemData(index)
         if mode:
             self.img_view.set_bg_mode(mode)
-            auto_name = "White" if getattr(self.img_view, '_auto_bg', 'DARK') == 'WHITE' else "Dark"
+            auto_name = tr("lb.bg_word_white") if getattr(self.img_view, '_auto_bg', 'DARK') == 'WHITE' else tr("lb.bg_word_dark")
             mode_labels = {
-                'AUTO': f"✨ Background: Auto (Smart {auto_name})",
-                'WHITE': "⚪ Background: White Canvas",
-                'DARK': "⬛ Background: Dark Canvas"
+                'AUTO': tr("lb.hud_bg_auto", mode=auto_name),
+                'WHITE': tr("lb.hud_bg_white"),
+                'DARK': tr("lb.hud_bg_dark"),
             }
-            self.img_view.show_hud(mode_labels.get(mode, f"Background: {mode}"))
+            self.img_view.show_hud(mode_labels.get(mode, tr("lb.hud_bg_mode", mode=mode)))
             self.save_bg_mode(mode)
 
     def cycle_background_mode(self):
@@ -2553,13 +2555,13 @@ class LightboxViewerDialog(MinimizableDialog):
             self.combo_bg.blockSignals(True)
             self.combo_bg.setCurrentIndex(idx)
             self.combo_bg.blockSignals(False)
-        auto_name = "White" if getattr(self.img_view, '_auto_bg', 'DARK') == 'WHITE' else "Dark"
+        auto_name = tr("lb.bg_word_white") if getattr(self.img_view, '_auto_bg', 'DARK') == 'WHITE' else tr("lb.bg_word_dark")
         mode_labels = {
-            'AUTO': f"✨ Background: Auto (Smart {auto_name})",
-            'WHITE': "⚪ Background: White Canvas",
-            'DARK': "⬛ Background: Dark Canvas"
+            'AUTO': tr("lb.hud_bg_auto", mode=auto_name),
+            'WHITE': tr("lb.hud_bg_white"),
+            'DARK': tr("lb.hud_bg_dark"),
         }
-        self.img_view.show_hud(mode_labels.get(next_mode, f"Background: {next_mode}"))
+        self.img_view.show_hud(mode_labels.get(next_mode, tr("lb.hud_bg_mode", mode=next_mode)))
         self.save_bg_mode(next_mode)
 
     def toggle_sidebar(self):
@@ -2615,7 +2617,7 @@ class LightboxViewerDialog(MinimizableDialog):
                 self.combo_scale.removeItem(3)
             self.combo_scale.setCurrentIndex(2)
         else:
-            custom_label = f"🔍 Zoom: {actual_pct}%"
+            custom_label = tr("lb.combo_zoom", pct=actual_pct)
             if self.combo_scale.count() > 3:
                 self.combo_scale.setItemText(3, custom_label)
             else:
@@ -2643,8 +2645,8 @@ class LightboxViewerDialog(MinimizableDialog):
         if hasattr(self, 'current_tags') and self.current_tags:
             tag_str = ", ".join(self.current_tags)
             QApplication.clipboard().setText(tag_str)
-            self.btn_copy_tags.setText("✅ Copied!")
-            safe_single_shot(1500, self.btn_copy_tags, lambda: self.btn_copy_tags.setText("📋 Copy All Tags"))
+            self.btn_copy_tags.setText(tr("lb.btn_copied"))
+            safe_single_shot(1500, self.btn_copy_tags, lambda: self.btn_copy_tags.setText(tr("lb.btn_copy_tags")))
 
     def open_explorer(self):
         """Selects current file in Windows File Explorer or native file manager."""
@@ -2652,8 +2654,8 @@ class LightboxViewerDialog(MinimizableDialog):
             p = self.file_paths[self.current_idx]
             if show_in_file_manager(p):
                 if hasattr(self, 'btn_explorer') and self.btn_explorer:
-                    self.btn_explorer.setText("📂 Opening...")
-                    safe_single_shot(1200, self.btn_explorer, lambda: self.btn_explorer.setText("📂 Open in Explorer"))
+                    self.btn_explorer.setText(tr("lb.btn_opening"))
+                    safe_single_shot(1200, self.btn_explorer, lambda: self.btn_explorer.setText(tr("lb.btn_explorer")))
 
     def _cleanup_resources(self):
         if hasattr(self, 'slideshow_timer') and self.slideshow_timer:

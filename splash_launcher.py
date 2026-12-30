@@ -26,6 +26,7 @@ from PyQt6.QtWidgets import QApplication, QWidget, QVBoxLayout, QLabel, QProgres
 from PyQt6.QtCore import Qt, QTimer, QPropertyAnimation, QEasingCurve, QRectF
 from PyQt6.QtGui import QIcon, QPixmap, QPainter, QPainterPath, QColor, QLinearGradient, QPen
 from config import AppConfig
+from i18n import init_language_from_config, tr
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -128,7 +129,8 @@ class PixKuraSplash(QWidget):
         )
         card_layout.addWidget(self.lbl_title)
 
-        self.lbl_subtitle = QLabel(f"Illustration Vault & Local AI Tagger  •  {AppConfig.DISPLAY_VERSION}")
+        init_language_from_config()
+        self.lbl_subtitle = QLabel(tr("splash.subtitle", version=AppConfig.DISPLAY_VERSION))
         self.lbl_subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_subtitle.setStyleSheet(
             "font-family: 'Segoe UI', sans-serif; font-size: 11px; font-weight: 500; "
@@ -157,7 +159,7 @@ class PixKuraSplash(QWidget):
         """)
         card_layout.addWidget(self.progress)
 
-        self.lbl_status = QLabel("กำลังเริ่มต้น PixKura...")
+        self.lbl_status = QLabel(tr("splash.init"))
         self.lbl_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_status.setStyleSheet(
             "font-family: 'Segoe UI', sans-serif; font-size: 11px; "
@@ -210,23 +212,24 @@ def launch_with_splash():
         app.setWindowIcon(QIcon(ico_path))
 
     no_splash = "--no-splash" in sys.argv
+    init_language_from_config()
     splash = None
     if not no_splash:
         splash = PixKuraSplash()
         splash.show()
-        splash.set_progress(20, "กำลังโหลดโมดูลระบบ...")
+        splash.set_progress(20, tr("splash.loading_modules"))
 
     try:
         if splash:
-            splash.set_progress(45, "กำลังเตรียมระบบคลังภาพและฐานข้อมูล...")
+            splash.set_progress(45, tr("splash.preparing_db"))
         from main import PixivManagerApp
 
         if splash:
-            splash.set_progress(75, "กำลังสร้างหน้าต่างหลัก...")
+            splash.set_progress(75, tr("splash.building_ui"))
         window = PixivManagerApp()
 
         if splash:
-            splash.set_progress(100, "พร้อมใช้งานแล้ว!")
+            splash.set_progress(100, tr("splash.ready"))
         window.show()
         window.raise_()
         window.activateWindow()
@@ -250,7 +253,7 @@ def launch_with_splash():
             )
             logging.critical("Startup crash:\n" + traceback.format_exc())
             from PyQt6.QtWidgets import QMessageBox
-            QMessageBox.critical(None, "PixKura Startup Error", f"ไม่สามารถเปิดโปรแกรม PixKura ได้:\n{exc}")
+            QMessageBox.critical(None, tr("splash.error_title"), tr("splash.error_body", exc=exc))
         except Exception:
             pass
         raise

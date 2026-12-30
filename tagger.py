@@ -22,6 +22,7 @@ from config import (
     HF_TAGS_URL
 )
 from utils import load_media_thumbnail
+from i18n import tr
 
 def get_model_paths(model_key=DEFAULT_MODEL_KEY):
     """
@@ -398,7 +399,7 @@ class WD14Tagger:
                             f.write(chunk)
                             downloaded += len(chunk)
                             if progress_callback:
-                                progress_callback(downloaded, total_size, f"กำลังดาวน์โหลด {meta['short_name']} ({filename})...")
+                                progress_callback(downloaded, total_size, tr("tagger.downloading", name=meta['short_name'], file=filename))
             except Exception:
                 if os.path.exists(temp_path):
                     try:
@@ -418,7 +419,7 @@ class WD14Tagger:
                         os.remove(temp_path)
                     except OSError:
                         pass
-                raise IOError(f"ดาวน์โหลดไฟล์ {filename} ไม่สมบูรณ์ ({downloaded}/{total_size} bytes)")
+                raise IOError(tr("tagger.err_incomplete", file=filename, got=downloaded, total=total_size))
 
             os.replace(temp_path, dest_path)
 
@@ -427,7 +428,7 @@ class WD14Tagger:
             if os.path.exists(paths["model_fp32"]):
                 if meta.get("allow_fp16", True):
                     if progress_callback:
-                        progress_callback(100, 100, f"กำลังแปลง {meta['short_name']} เป็น FP16 DirectML...")
+                        progress_callback(100, 100, tr("tagger.converting_fp16", name=meta['short_name']))
                     cls.convert_to_fp16(
                         paths["model_fp32"],
                         paths["model_fp16"],
@@ -442,7 +443,7 @@ class WD14Tagger:
                             pass
                     if meta.get("prune_dml_output") and meta.get("output_name"):
                         if progress_callback:
-                            progress_callback(100, 100, f"กำลังปรับแต่งกราฟ {meta['short_name']} สำหรับ DirectML FP32...")
+                            progress_callback(100, 100, tr("tagger.optimizing_fp32", name=meta['short_name']))
                         cls.create_pruned_fp32(
                             paths["model_fp32"],
                             paths["model_dml"],
@@ -461,7 +462,7 @@ class WD14Tagger:
         - Camie Tagger v2 JSON metadata (idx_to_tag, tag_to_category)
         """
         if not os.path.exists(self.tags_path):
-            raise FileNotFoundError(f"ไม่พบไฟล์แท็ก: {self.tags_path}")
+            raise FileNotFoundError(tr("tagger.err_no_tags", path=self.tags_path))
 
         self.tags_data = []
         self.char_indices = []
@@ -696,7 +697,7 @@ class WD14Tagger:
             target_fp32_path = paths["model_fp16"]
 
         if not os.path.exists(target_fp32_path):
-            raise FileNotFoundError(f"ไม่พบไฟล์โมเดล AI: {target_fp32_path}")
+            raise FileNotFoundError(tr("tagger.err_no_model", path=target_fp32_path))
 
         self.session = _create_session(target_fp32_path)
         self.active_provider = self.session.get_providers()[0]
