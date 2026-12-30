@@ -4,6 +4,20 @@ All notable changes to the PixKura project will be documented in this file.
 
 ---
 
+## [Unreleased] - Post v2.7.0-V.35
+
+### Added
+* **Read-Only Corrupt File Checker (`🧰 Tools ▾` → `🩺 Check Corrupt Files...`)**: Added `CorruptScannerWorker` (`workers.py`) and `CorruptFileDialog` (`components.py`) to inspect 0-byte files, image decode errors (`PIL verify()+load()`), ZIP/Ugoira CRC integrity (`zipfile.testzip()`), and video first-frame readability (OpenCV) without modifying, moving, or deleting source files. Supports Explorer double-click and UTF-8-SIG CSV report export.
+* **Date Modified vs Date Created Clarity & Sort Persistence**: Added `get_file_ctime()` (prefers `st_birthtime`, falls back to `st_ctime`) and `format_timestamp()` (`utils.py`), switched the date filter label to a selectable `Date Modified` / `Date Created` combobox (`main.py`, `StreamScanner.date_field`), displayed both `📅 Modified:` and `🕒 Created:` in tooltips and `QuickInspectorPanel`, preserved non-zero `folder_ctime` in `FolderCacheScanner`, and persisted `sort_mode` in `config.json`.
+* **Dual Progress Bars & Split Status Lines in AI Tagger Dialog**: Added `stage_progress` signal (`workers.py`), separate `Overall` and `Current Stage` progress bars, dedicated Stage status vs Detected Tag labels (`ai_tag_dialog.py`), dynamic unit/speed readouts (`Illust IDs` / `ID/s`, `ชื่อ/Wiki` / `รายการ/s`, `ไฟล์` / `FPS`), and Stage 2 monotonic progress reporting across `DanbooruTagResolverWorker`.
+
+### Fixed
+* **Offline Download Tagging, Stage 2 `pixiv_meta:` & Scoped Katakana (`cjk_s:`)**: `PixivDownloaderWorker._apply_cached_pixiv_tags_offline()` now reuses cached `cjk:` / `cjk_series:` entries and `series_phrase_to_tag`; `DanbooruTagResolverWorker` Stage 2 reads `pixiv_meta:{illust_id}` (with `(title, iid_fp)` memoization to prevent cross-file leakage) and queries katakana names with `series_hints` via `cjk_s:` at `min_post_count=1` so rare side characters (e.g., illust `152001399`) can resolve.
+* **Rating-Only File Rescue**: Quick Mode (`AiTaggingWorker`) and `MasterCascadeTagWorker._collect_untagged_files()` now treat rows containing only `rating`/`favorite`/`custom` categories (`5, 9, 10, 11, 99`) as still needing tags.
+* Automated test suite expanded to **91 passing tests**.
+
+---
+
 ## [Version 2.7.0-V.35] - 2026-12-28
 
 ### Added

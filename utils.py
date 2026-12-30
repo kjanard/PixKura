@@ -243,6 +243,33 @@ def format_size(size_bytes):
     return f"{size_bytes:.1f} {size_name[i]}"
 
 
+def get_file_ctime(st) -> float:
+    """Returns creation time (prefers st_birthtime on Python 3.12+/Windows/macOS, falls back to st_ctime)."""
+    if st is None:
+        return 0.0
+    try:
+        val = getattr(st, "st_birthtime", None)
+        if val is not None:
+            return float(val)
+        return float(st.st_ctime)
+    except Exception:
+        return 0.0
+
+
+def format_timestamp(ts) -> str:
+    """Formats a POSIX timestamp as 'YYYY-MM-DD HH:MM' in local time, or '' when invalid/empty."""
+    if not ts:
+        return ""
+    try:
+        ts_val = float(ts)
+        if ts_val <= 0:
+            return ""
+        import datetime
+        return datetime.datetime.fromtimestamp(ts_val).strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        return ""
+
+
 def overlay_avatar_on_grid(grid_qimg, avatar_blob):
     """
     แปะรูป Avatar (วงกลม) ลงมุมซ้ายบนของ Grid Thumbnail

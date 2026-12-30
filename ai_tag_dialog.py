@@ -129,6 +129,7 @@ class AiTagDialog(MinimizableDialog):
         self.thread_pool = QThreadPool.globalInstance()
         self.scan_start_time = None
         self._user_prefer_fp16 = True
+        self._has_stage_progress = False
         self.timer_stopwatch = QTimer(self)
         self.timer_stopwatch.timeout.connect(self.update_stopwatch)
 
@@ -586,14 +587,21 @@ class AiTagDialog(MinimizableDialog):
         prog_group = QGroupBox("📈 ความคืบหน้าและการประมวลผล (Live Progress)")
         prog_group.setStyleSheet("QGroupBox { font-weight: bold; color: #e2e8f0; }")
         prog_layout = QVBoxLayout(prog_group)
-        prog_layout.setSpacing(8)
-        prog_layout.setContentsMargins(12, 14, 12, 10)
+        prog_layout.setSpacing(6)
+        prog_layout.setContentsMargins(12, 12, 12, 10)
+
+        overall_row = QHBoxLayout()
+        self.lbl_overall_title = QLabel("📊 ความคืบหน้ารวม (Overall):")
+        self.lbl_overall_title.setStyleSheet("color: #cbd5e1; font-size: 11px; font-weight: bold;")
+        overall_row.addWidget(self.lbl_overall_title)
+        overall_row.addStretch()
+        prog_layout.addLayout(overall_row)
 
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self.progress_bar.setTextVisible(True)
-        self.progress_bar.setMinimumHeight(24)
+        self.progress_bar.setMinimumHeight(20)
         self.progress_bar.setStyleSheet("""
             QProgressBar {
                 background-color: #1e293b;
@@ -602,6 +610,7 @@ class AiTagDialog(MinimizableDialog):
                 text-align: center;
                 color: white;
                 font-weight: bold;
+                font-size: 11px;
             }
             QProgressBar::chunk {
                 background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #3b82f6, stop:1 #06b6d4);
@@ -609,6 +618,35 @@ class AiTagDialog(MinimizableDialog):
             }
         """)
         prog_layout.addWidget(self.progress_bar)
+
+        stage_row = QHBoxLayout()
+        self.lbl_stage_title = QLabel("🔹 ขั้นตอนปัจจุบัน (Current Stage): พร้อมทำงาน")
+        self.lbl_stage_title.setStyleSheet("color: #34d399; font-size: 11px; font-weight: bold;")
+        stage_row.addWidget(self.lbl_stage_title)
+        stage_row.addStretch()
+        prog_layout.addLayout(stage_row)
+
+        self.stage_progress_bar = QProgressBar()
+        self.stage_progress_bar.setRange(0, 100)
+        self.stage_progress_bar.setValue(0)
+        self.stage_progress_bar.setTextVisible(True)
+        self.stage_progress_bar.setMinimumHeight(18)
+        self.stage_progress_bar.setStyleSheet("""
+            QProgressBar {
+                background-color: #1e293b;
+                border: 1px solid #334155;
+                border-radius: 5px;
+                text-align: center;
+                color: white;
+                font-weight: bold;
+                font-size: 10px;
+            }
+            QProgressBar::chunk {
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #059669, stop:1 #14b8a6);
+                border-radius: 4px;
+            }
+        """)
+        prog_layout.addWidget(self.stage_progress_bar)
 
         metrics_row = QHBoxLayout()
         self.lbl_processed_count = QLabel("ไฟล์: 0 / 0")
@@ -625,7 +663,12 @@ class AiTagDialog(MinimizableDialog):
         metrics_row.addWidget(self.lbl_eta, 1)
         prog_layout.addLayout(metrics_row)
 
-        self.lbl_current_detected = QLabel("พร้อมเริ่มสแกน...")
+        self.lbl_stage_status = QLabel("⏳ สถานะ: พร้อมเริ่มสแกน...")
+        self.lbl_stage_status.setStyleSheet("color: #cbd5e1; font-size: 11px;")
+        self.lbl_stage_status.setWordWrap(True)
+        prog_layout.addWidget(self.lbl_stage_status)
+
+        self.lbl_current_detected = QLabel("🏷️ แท็กล่าสุด: รอผลสแกน...")
         self.lbl_current_detected.setStyleSheet("color: #94a3b8; font-style: italic; font-size: 11px;")
         self.lbl_current_detected.setWordWrap(True)
         prog_layout.addWidget(self.lbl_current_detected)
@@ -952,7 +995,9 @@ class AiTagDialog(MinimizableDialog):
 
     @pyqtSlot(str)
     def _on_model_loading(self, msg):
-        if hasattr(self, "lbl_current_detected"):
+        if hasattr(self, "lbl_stage_status"):
+            self.lbl_stage_status.setText(msg)
+        elif hasattr(self, "lbl_current_detected"):
             self.lbl_current_detected.setText(msg)
 
     def _disconnect_worker(self):
@@ -960,6 +1005,7 @@ class AiTagDialog(MinimizableDialog):
         if w is not None:
             for sig_name, slot in (
                 ("progress", self.on_scan_progress),
+                ("stage_progress", self.on_stage_progress),
                 ("item_tagged", self.on_item_tagged),
                 ("log", self.on_scan_log),
                 ("finished", self.on_scan_finished),
@@ -1288,7 +1334,12 @@ class AiTagDialog(MinimizableDialog):
         inf_batch = self.combo_batch.currentData() or 16
 
         self._set_scan_controls_running(True)
+        self._has_stage_progress = False
         self.progress_bar.setValue(0)
+        self.stage_progress_bar.setValue(0)
+        self.lbl_stage_title.setText("🔹 ขั้นตอนปัจจุบัน (Current Stage): กำลังเตรียมระบบ...")
+        self.lbl_stage_status.setText("⏳ กำลังเตรียมระบบ...")
+        self.lbl_current_detected.setText("🏷️ แท็กล่าสุด: รอผลแท็กภาพแรก...")
 
         # Start Stopwatch
         self.scan_start_time = time.time()
@@ -1330,6 +1381,7 @@ class AiTagDialog(MinimizableDialog):
                 use_danbooru_fallback=use_danbooru_fallback
             )
         self.worker.signals.progress.connect(self.on_scan_progress)
+        self.worker.signals.stage_progress.connect(self.on_stage_progress)
         self.worker.signals.item_tagged.connect(self.on_item_tagged)
         self.worker.signals.log.connect(self.on_scan_log)
         self.worker.signals.finished.connect(self.on_scan_finished)
@@ -1344,7 +1396,12 @@ class AiTagDialog(MinimizableDialog):
         self.save_api_keys(silent=True)
         target_root = self.combo_scope.currentData()
         self._set_scan_controls_running(True)
+        self._has_stage_progress = False
         self.progress_bar.setValue(0)
+        self.stage_progress_bar.setValue(0)
+        self.lbl_stage_title.setText("🔹 ขั้นตอนปัจจุบัน (Current Stage): กำลังเตรียมค้นหา Danbooru...")
+        self.lbl_stage_status.setText("🌐 กำลังเตรียมค้นหาโพสต์บน Danbooru...")
+        self.lbl_current_detected.setText("🏷️ แท็กล่าสุด: รอผลจับคู่จาก Danbooru...")
 
         self.scan_start_time = time.time()
         self.lbl_elapsed.setText("⏱️ ใช้ไป: 00:00")
@@ -1357,6 +1414,7 @@ class AiTagDialog(MinimizableDialog):
             db_file=DB_FILE
         )
         self.worker.signals.progress.connect(self.on_scan_progress)
+        self.worker.signals.stage_progress.connect(self.on_stage_progress)
         self.worker.signals.item_tagged.connect(self.on_item_tagged)
         self.worker.signals.log.connect(self.on_scan_log)
         self.worker.signals.finished.connect(self.on_scan_finished)
@@ -1386,26 +1444,58 @@ class AiTagDialog(MinimizableDialog):
             self.btn_stop.setEnabled(False)
             self.btn_pause.setEnabled(False)
 
-    @pyqtSlot(int, int, str, float, float)
-    def on_scan_progress(self, current, total, filename, fps, eta_sec):
-        pct = int((current / total) * 100) if total > 0 else 0
-        self.progress_bar.setValue(pct)
-        self.lbl_processed_count.setText(f"ไฟล์ที่ประมวลผล: {current:,} / {total:,} ({pct}%)")
-        self.lbl_speed.setText(f"ความเร็ว: {fps:.1f} FPS")
-        
+    def _format_eta_text(self, eta_sec: float) -> str:
+        if eta_sec <= 0:
+            return "เวลาที่เหลือ (Stage): คำนวณ..."
         mins, secs = divmod(int(eta_sec), 60)
         hrs, mins = divmod(mins, 60)
         if hrs > 0:
-            self.lbl_eta.setText(f"เวลาที่เหลือ: ~{hrs} ชม. {mins} นาที")
+            return f"เวลาที่เหลือ (Stage): ~{hrs} ชม. {mins} นาที"
+        return f"เวลาที่เหลือ (Stage): ~{mins} น. {secs} วิ"
+
+    @pyqtSlot(str, str, int, int, int, str, float, float)
+    def on_stage_progress(self, stage_label, unit_label, stage_cur, stage_tot, overall_pct, detail_text, rate, eta_sec):
+        self._has_stage_progress = True
+        ov = max(0, min(100, int(overall_pct)))
+        st_pct = int((stage_cur / stage_tot) * 100) if stage_tot > 0 else 0
+        self.progress_bar.setValue(ov)
+        self.stage_progress_bar.setValue(st_pct)
+        self.lbl_stage_title.setText(f"🔹 {stage_label} ({st_pct}%)")
+
+        if unit_label == "Illust IDs":
+            self.lbl_processed_count.setText(f"Illust ID ที่ยิง API: {stage_cur:,} / {stage_tot:,} ({st_pct}%)")
+            self.lbl_speed.setText(f"ความเร็ว: {rate:.1f} ID/s")
+        elif unit_label == "ชื่อ/Wiki":
+            self.lbl_processed_count.setText(f"ชื่อ/Wiki ที่ค้นหา: {stage_cur:,} / {stage_tot:,} ({st_pct}%)")
+            self.lbl_speed.setText(f"ความเร็ว: {rate:.1f} รายการ/s")
         else:
-            self.lbl_eta.setText(f"เวลาที่เหลือ: ~{mins} น. {secs} วิ")
+            self.lbl_processed_count.setText(f"ไฟล์ที่ประมวลผล: {stage_cur:,} / {stage_tot:,} ({st_pct}%)")
+            self.lbl_speed.setText(f"ความเร็ว: {rate:.1f} FPS")
+
+        self.lbl_eta.setText(self._format_eta_text(eta_sec))
+
+    @pyqtSlot(int, int, str, float, float)
+    def on_scan_progress(self, current, total, filename, fps, eta_sec):
+        if getattr(self, "_has_stage_progress", False):
+            return
+        pct = int((current / total) * 100) if total > 0 else 0
+        self.progress_bar.setValue(pct)
+        self.stage_progress_bar.setValue(pct)
+        self.lbl_stage_title.setText(f"🔹 ขั้นตอนปัจจุบัน (Current Stage): ประมวลผล ({pct}%)")
+        self.lbl_processed_count.setText(f"ไฟล์ที่ประมวลผล: {current:,} / {total:,} ({pct}%)")
+        self.lbl_speed.setText(f"ความเร็ว: {fps:.1f} FPS")
+        self.lbl_eta.setText(self._format_eta_text(eta_sec))
 
     @pyqtSlot(str, list, list, list, str)
     def on_item_tagged(self, path, chars, series, general, rating):
         fname = html.escape(os.path.basename(path))
-        char_text = ", ".join([f"{html.escape(str(c[0]))} ({int(c[1]*100)}%)" for c in chars]) if chars else "Unknown Character"
-        series_text = f" [{html.escape(str(series[0][0]))}]" if series else ""
-        self.lbl_current_detected.setText(f"🏷️ <b>{fname}</b>: <span style='color:#38bdf8;'>{char_text}{series_text}</span>")
+        char_text = ", ".join([f"{html.escape(str(c[0]))} ({int(c[1]*100)}%)" for c in chars[:3]]) if chars else "Unknown Character"
+        if series:
+            series_names = ", ".join([html.escape(str(s[0])) for s in series[:2]])
+            series_text = f" <span style='color:#a78bfa;'>[{series_names}]</span>"
+        else:
+            series_text = ""
+        self.lbl_current_detected.setText(f"🏷️ <b>{fname}</b>: <span style='color:#38bdf8;'>{char_text}</span>{series_text}")
 
     @pyqtSlot(str)
     def on_scan_log(self, text):
@@ -1416,6 +1506,7 @@ class AiTagDialog(MinimizableDialog):
     @pyqtSlot(int, int, float)
     def on_scan_finished(self, total_tagged, errors, elapsed):
         self.timer_stopwatch.stop()
+        was_stopped = bool(self.worker and getattr(self.worker, "_user_stopped", False))
         self._set_scan_controls_running(False)
         self.lbl_speed.setText("ความเร็ว: 0.0 FPS")
 
@@ -1426,7 +1517,16 @@ class AiTagDialog(MinimizableDialog):
         else:
             self.lbl_elapsed.setText(f"⏱️ ใช้ไป: {mins:02d}:{secs:02d} (เสร็จ)")
 
-        self.lbl_eta.setText("⏳ เหลือ: สำเร็จ ✨")
+        if not was_stopped:
+            self.progress_bar.setValue(100)
+            self.stage_progress_bar.setValue(100)
+            self.lbl_stage_title.setText("🔹 ขั้นตอนปัจจุบัน: เสร็จสมบูรณ์ ✨")
+            self.lbl_stage_status.setText(f"✅ เสร็จสมบูรณ์ (บันทึก/อัปเดต {total_tagged:,} รายการ, ข้อผิดพลาด {errors})")
+            self.lbl_eta.setText("⏳ เหลือ: สำเร็จ ✨")
+        else:
+            self.lbl_stage_title.setText("🔹 ขั้นตอนปัจจุบัน: หยุดโดยผู้ใช้")
+            self.lbl_stage_status.setText(f"🛑 หยุดการสแกนแล้ว (ดำเนินการไปแล้ว {total_tagged:,} รายการ)")
+            self.lbl_eta.setText("⏳ เหลือ: หยุดแล้ว")
         self.refresh_stats(force_refresh=True)
         self._disconnect_worker()
 

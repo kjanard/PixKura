@@ -2525,6 +2525,482 @@ class TestUIDialogs(unittest.TestCase):
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
 
+    def test_v35_date_modified_vs_created_display_filter_and_sort_persist(self):
+        """Verify get_file_ctime, format_timestamp, COALESCE folder_ctime, StreamScanner date_field, tooltips, Inspector, and sort_mode persistence."""
+        import tempfile
+        import shutil
+        import sqlite3
+        import time as _time
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from PIL import Image
+        from PyQt6.QtCore import Qt
+        from utils import get_file_ctime, format_timestamp
+        from database import DatabaseSetup
+        from config import update_app_config, load_app_config
+        from workers import FolderCacheScanner, StreamScanner
+        from models import ThumbnailListModel
+        from components import QuickInspectorPanel
+        from main import PixivManagerApp
+
+        # 1. get_file_ctime prefers st_birthtime and falls back to st_ctime
+        self.assertEqual(get_file_ctime(SimpleNamespace(st_birthtime=123.5, st_ctime=999.0)), 123.5)
+        self.assertEqual(get_file_ctime(SimpleNamespace(st_ctime=456.0)), 456.0)
+        self.assertEqual(get_file_ctime(None), 0.0)
+        self.assertEqual(format_timestamp(0), "")
+        self.assertEqual(format_timestamp(None), "")
+        self.assertTrue(len(format_timestamp(1700000000.0)) == 16)  # YYYY-MM-DD HH:MM
+
+        temp_dir = tempfile.mkdtemp(prefix="pixkura_dates_")
+        try:
+            db_path = os.path.join(temp_dir, "dates.db")
+            DatabaseSetup(db_path)
+
+            art_dir = os.path.join(temp_dir, "1001")
+            os.makedirs(art_dir, exist_ok=True)
+            img_path = os.path.join(art_dir, "sample.png")
+            Image.new("RGB", (32, 32), (80, 120, 200)).save(img_path)
+
+            now = _time.time()
+            old_ts = now - 60 * 24 * 3600  # 60 days ago
+            recent_ts = now - 2 * 3600     # 2 hours ago
+
+            # 2. FolderCacheScanner preserves existing non-zero folder_ctime
+            conn = sqlite3.connect(db_path)
+            conn.execute(
+                "INSERT INTO thumbnails (artist_id, image_data, folder_mtime, file_count, folder_ctime) VALUES ('1001', NULL, 100.0, 0, ?)",
+                (old_ts,),
+            )
+            conn.commit()
+            conn.close()
+
+            FolderCacheScanner(temp_dir, db_path, gen_id=1, deep_check=True).run()
+            conn = sqlite3.connect(db_path)
+            stored_ctime = conn.execute("SELECT folder_ctime FROM thumbnails WHERE artist_id='1001'").fetchone()[0]
+            conn.close()
+            self.assertAlmostEqual(stored_ctime, old_ts, delta=0.5)
+
+            # 3. StreamScanner filters by mtime vs ctime according to date_field
+            f_old_m_new_c = os.path.join(art_dir, "old_m_new_c.png")
+            f_new_m_old_c = os.path.join(art_dir, "new_m_old_c.png")
+            conn = sqlite3.connect(db_path)
+            conn.execute("DELETE FROM file_index")
+            conn.executemany(
+                "INSERT INTO file_index (path, filename, parent_folder, mtime, size, ctime) VALUES (?, ?, ?, ?, 100, ?)",
+                [
+                    (f_old_m_new_c, "old_m_new_c.png", art_dir, old_ts, recent_ts),
+                    (f_new_m_old_c, "new_m_old_c.png", art_dir, recent_ts, old_ts),
+                ],
+            )
+            conn.commit()
+            conn.close()
+
+            cutoff = now - 24 * 3600
+            m_hits = []
+            sc_m = StreamScanner(temp_dir, db_path, gen_id=1, use_cache=True, min_mtime=cutoff, date_field="mtime")
+            sc_m.signals.scan_batch.connect(lambda g, b: m_hits.extend(r[0] for r in b))
+            sc_m.run()
+            self.assertEqual(m_hits, [f_new_m_old_c])
+
+            c_hits = []
+            sc_c = StreamScanner(temp_dir, db_path, gen_id=2, use_cache=True, min_mtime=cutoff, date_field="ctime")
+            sc_c.signals.scan_batch.connect(lambda g, b: c_hits.extend(r[0] for r in b))
+            sc_c.run()
+            self.assertEqual(c_hits, [f_old_m_new_c])
+
+            # 4. ThumbnailListModel tooltips include Modified & Created dates for both FOLDER and FILE
+            mdl = ThumbnailListModel([
+                {"id": "1001", "name": "Artist", "type": "FOLDER", "count": 2, "mtime": old_ts, "ctime": recent_ts},
+                {"id": img_path, "name": "sample.png", "type": "FILE", "count": 100, "mtime": old_ts, "ctime": recent_ts},
+            ])
+            tip_folder = mdl.data(mdl.index(0, 0), Qt.ItemDataRole.ToolTipRole)
+            tip_file = mdl.data(mdl.index(1, 0), Qt.ItemDataRole.ToolTipRole)
+            self.assertIn("Modified:", tip_folder)
+            self.assertIn("Created:", tip_folder)
+            self.assertIn("Modified:", tip_file)
+            self.assertIn("Created:", tip_file)
+
+            # 5. QuickInspectorPanel shows Modified & Created for both files and folders
+            insp = QuickInspectorPanel(db_file=db_path)
+            insp.inspect_file(img_path, db_file=db_path)
+            self.assertIn("Modified:", insp.lbl_meta.text())
+            self.assertIn("Created:", insp.lbl_meta.text())
+            insp.inspect_folder(art_dir, "1001", "Artist (1001)", file_count=1, mtime=old_ts, ctime=recent_ts)
+            self.assertIn("Modified:", insp.lbl_meta.text())
+            self.assertIn("Created:", insp.lbl_meta.text())
+
+            # 6. PixivManagerApp restores & persists sort_mode delta and passes date_field='ctime'
+            cfg_path = os.path.join(temp_dir, "cfg.json")
+            update_app_config({"last_folder": "", "thumb_size": 180, "sort_mode": 6}, config_path=cfg_path)
+            with patch("main.load_app_config", side_effect=lambda: load_app_config(config_path=cfg_path)):
+                win = PixivManagerApp()
+            try:
+                self.assertEqual(win.sort_combo.currentIndex(), 6)
+                with patch("main.update_app_config", side_effect=lambda upd: update_app_config(upd, config_path=cfg_path)):
+                    win.config["sort_mode"] = 7
+                    win.save_config()
+                self.assertEqual(load_app_config(config_path=cfg_path).get("sort_mode"), 7)
+
+                win.current_folder = temp_dir
+                win.rb_all.blockSignals(True)
+                win.rb_all.setChecked(True)
+                win.rb_all.blockSignals(False)
+                win.date_field_combo.blockSignals(True)
+                win.date_field_combo.setCurrentIndex(1)  # Date Created
+                win.date_field_combo.blockSignals(False)
+                win.date_filter.blockSignals(True)
+                win.date_filter.setCurrentIndex(1)  # Today
+                win.date_filter.blockSignals(False)
+                captured = {}
+                with patch.object(win, "start_scan_all_files", side_effect=lambda *a, **kw: captured.update(kw)):
+                    win.perform_search()
+                self.assertEqual(captured.get("date_field"), "ctime")
+                self.assertIsNotNone(captured.get("min_mtime"))
+                chip_texts = [
+                    win.filter_chips_layout.itemAt(i).widget().text()
+                    for i in range(win.filter_chips_layout.count())
+                    if win.filter_chips_layout.itemAt(i).widget() is not None
+                ]
+                self.assertTrue(any("Created:" in t for t in chip_texts))
+            finally:
+                win.close()
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def test_v35_ai_tag_dialog_dual_progress_bars_and_split_labels(self):
+        """Verify AiTagDialog dual progress bars, split Stage vs Tag labels, dynamic units, and Stage 2 monotonic progress."""
+        import tempfile
+        import shutil
+        import sqlite3
+        from unittest.mock import MagicMock, patch
+        from database import DatabaseSetup
+        from workers import DanbooruTagResolverWorker
+        from ai_tag_dialog import AiTagDialog
+
+        temp_dir = tempfile.mkdtemp(prefix="pixkura_aitag_ui_")
+        try:
+            db_path = os.path.join(temp_dir, "aitag_prog.db")
+            DatabaseSetup(db_path)
+            p1 = os.path.join(temp_dir, "12345_p0 - hatsune_miku.png")
+            p2 = os.path.join(temp_dir, "12345_p1 - hatsune_miku.png")
+            conn = sqlite3.connect(db_path)
+            conn.executemany(
+                "INSERT INTO file_index (path, filename, parent_folder, mtime, size, ctime) VALUES (?, ?, ?, 1.0, 100, 1.0)",
+                [(p1, os.path.basename(p1), temp_dir), (p2, os.path.basename(p2), temp_dir)],
+            )
+            conn.executemany(
+                "INSERT INTO file_tags (path, tag_name, category, confidence) VALUES (?, 'solo', 0, 0.90)",
+                [(p1,), (p2,)],
+            )
+            conn.commit()
+            conn.close()
+
+            # 1. Verify AiTagDialog widgets & split Stage vs Tag lines
+            with patch("ai_tag_dialog.DB_FILE", db_path), patch("ai_tag_dialog.load_app_config", return_value={}):
+                dlg = AiTagDialog(initial_root_path=temp_dir)
+                try:
+                    self.assertIsNotNone(dlg.progress_bar)
+                    self.assertIsNotNone(dlg.stage_progress_bar)
+                    self.assertIsNotNone(dlg.lbl_stage_status)
+                    self.assertIsNotNone(dlg.lbl_current_detected)
+
+                    dlg.on_item_tagged(p1, [("hatsune_miku", 0.98)], [("vocaloid", 0.99)], [], "general")
+                    self.assertIn("hatsune_miku", dlg.lbl_current_detected.text())
+                    self.assertIn("vocaloid", dlg.lbl_current_detected.text())
+
+                    # Stage status updates MUST NOT overwrite detected tag line!
+                    dlg._on_model_loading("🌐 Stage 2: วิเคราะห์ชื่อไฟล์ & Danbooru Wiki...")
+                    self.assertIn("Stage 2", dlg.lbl_stage_status.text())
+                    self.assertIn("hatsune_miku", dlg.lbl_current_detected.text())
+                    self.assertIn("vocaloid", dlg.lbl_current_detected.text())
+
+                    # Stage 1 unit label = Illust IDs & independent overall vs stage bars
+                    dlg.on_stage_progress("Stage 1: ค้นหาโพสต์ Danbooru", "Illust IDs", 50, 100, 28, "Batch 50/100", 12.5, 4.0)
+                    self.assertEqual(dlg.progress_bar.value(), 28)
+                    self.assertEqual(dlg.stage_progress_bar.value(), 50)
+                    self.assertIn("Illust ID", dlg.lbl_processed_count.text())
+                    self.assertIn("ID/s", dlg.lbl_speed.text())
+
+                    # Legacy progress signal must not clobber bars once stage_progress is active
+                    dlg.on_scan_progress(100, 100, "old", 99.0, 0.0)
+                    self.assertEqual(dlg.progress_bar.value(), 28)
+                    self.assertEqual(dlg.stage_progress_bar.value(), 50)
+
+                    # Stage 2 unit label = ชื่อ/Wiki & overall between 55..90
+                    dlg.on_stage_progress("Stage 2: ค้นหาชื่อญี่ปุ่น/CJK (Wiki)", "ชื่อ/Wiki", 20, 40, 73, "20/40", 5.0, 4.0)
+                    self.assertEqual(dlg.progress_bar.value(), 73)
+                    self.assertEqual(dlg.stage_progress_bar.value(), 50)
+                    self.assertIn("ชื่อ/Wiki", dlg.lbl_processed_count.text())
+                    self.assertIn("รายการ/s", dlg.lbl_speed.text())
+
+                    # Legacy fallback (MasterCascadeTagWorker) mirrors progress onto both bars when _has_stage_progress is False
+                    dlg._has_stage_progress = False
+                    dlg.on_scan_progress(30, 60, "a.png", 10.0, 3.0)
+                    self.assertEqual(dlg.progress_bar.value(), 50)
+                    self.assertEqual(dlg.stage_progress_bar.value(), 50)
+                    self.assertIn("ไฟล์ที่ประมวลผล", dlg.lbl_processed_count.text())
+                finally:
+                    dlg.close()
+
+            # 2. DanbooruTagResolverWorker emits monotonic overall % across Stage 1 -> Stage 2 -> Save DB
+            fake_client = MagicMock()
+            fake_client.fetch_posts_by_pixiv_ids.return_value = {"12345": []}
+            fake_client.resolve_character_slugs_batch.return_value = {"hatsune_miku"}
+            fake_client.resolve_cjk_character_names_batch.return_value = {}
+            fake_client.resolve_series_for_characters.return_value = {"hatsune_miku": ["vocaloid"]}
+
+            events = []
+            w = DanbooruTagResolverWorker(root_path=temp_dir, db_file=db_path, client=fake_client, overall_range=(25, 100))
+            w.signals.stage_progress.connect(lambda *args: events.append(args))
+            with patch("workers.load_local_danbooru_vocab", return_value={"characters": set(), "series": set(), "general": set(), "ips": {}}):
+                resolved_cnt, _, _ = w.resolve()
+
+            self.assertGreaterEqual(len(events), 3)
+            overalls = [ev[4] for ev in events]
+            self.assertEqual(overalls, sorted(overalls))  # strictly non-decreasing overall %
+            self.assertGreaterEqual(overalls[0], 25)
+            self.assertEqual(overalls[-1], 100)
+            self.assertEqual(resolved_cnt, 2)
+            # Stage 1 must emit Illust IDs unit and never reach 100% before Stage 2 runs
+            s1_events = [ev for ev in events if ev[1] == "Illust IDs"]
+            self.assertTrue(s1_events)
+            self.assertTrue(all(ev[4] < 100 for ev in s1_events))
+            self.assertTrue(any(ev[1] == "ชื่อ/Wiki" for ev in events))
+            self.assertTrue(any(ev[0].startswith("Save DB") for ev in events))
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def test_v35_pixiv_meta_offline_cjk_cache_stage2_and_rating_only_rescue(self):
+        """Verify offline download tagger reuses cjk:/cjk_series: cache & series_phrase_map, Stage 2 reads pixiv_meta:, and rating-only files are not skipped."""
+        import tempfile
+        import shutil
+        import sqlite3
+        import json
+        from unittest.mock import MagicMock, patch
+        from database import DatabaseSetup
+        from workers import PixivDownloaderWorker, DanbooruTagResolverWorker, MasterCascadeTagWorker
+
+        temp_dir = tempfile.mkdtemp(prefix="pixkura_152001399_")
+        try:
+            db_path = os.path.join(temp_dir, "meta_fix.db")
+            DatabaseSetup(db_path)
+            p0 = os.path.join(temp_dir, "152001399_p0 - ヒナタとリティス.jpg")
+            with open(p0, "wb") as f:
+                f.write(b"\xff\xd8\xff")
+
+            meta = {
+                "status": "ok",
+                "illust_id": "152001399",
+                "title": "ヒナタとリティス",
+                "x_restrict": 1,
+                "ai_type": 1,
+                "tags": [
+                    {"tag": "R-18", "en": ""},
+                    {"tag": "ヒナタ・サカグチ", "en": ""},
+                    {"tag": "転スラ", "en": "That Time I Got Reincarnated as a Slime"},
+                    {"tag": "転生したらスライムだった件", "en": "That Time I Got Reincarnated as a Slime"},
+                    {"tag": "リティス", "en": ""},
+                ],
+            }
+            conn = sqlite3.connect(db_path)
+            conn.execute(
+                "INSERT INTO file_index (path, filename, parent_folder, mtime, size, ctime) VALUES (?, ?, ?, 1.0, 100, 1.0)",
+                (p0, os.path.basename(p0), temp_dir),
+            )
+            conn.executemany(
+                "INSERT INTO danbooru_tag_cache (cache_key, payload_json, updated_at) VALUES (?, ?, 9999999999.0)",
+                [
+                    ("pixiv_meta:152001399", json.dumps(meta, ensure_ascii=False)),
+                    ("pixiv:152001399", "[]"),
+                    ("cjk:ヒナタ・サカグチ", json.dumps("sakaguchi_hinata")),
+                    ("cjk_series:転スラ", json.dumps("tensei_shitara_slime_datta_ken")),
+                    ("cjk_series:転生したらスライムだった件", json.dumps("tensei_shitara_slime_datta_ken")),
+                    ("cjk_kata:リティス", "null"),
+                ],
+            )
+            # 1. Seed rating-only row -> MasterCascadeTagWorker must still treat p0 as untagged
+            conn.execute(
+                "INSERT INTO file_tags (path, tag_name, category, confidence) VALUES (?, 'explicit', 5, 0.95)",
+                (p0,),
+            )
+            conn.commit()
+            cur = conn.cursor()
+            mc = MasterCascadeTagWorker(root_path=temp_dir, db_file=db_path)
+            untagged, _, _ = mc._collect_untagged_files(cur)
+            self.assertIn(p0, untagged)
+
+            # 2. DanbooruTagResolverWorker Stage 2 reads pixiv_meta:152001399 -> resolves sakaguchi_hinata + series
+            fake_client = MagicMock()
+            fake_client.resolve_series_for_characters.return_value = {"sakaguchi_hinata": ["tensei_shitara_slime_datta_ken"]}
+            fake_client.resolve_cjk_character_names_batch.return_value = {}
+            fake_client.resolve_character_slugs_batch.return_value = set()
+            w_res = DanbooruTagResolverWorker(root_path=temp_dir, db_file=db_path, client=fake_client)
+            resolved_cnt, _, _ = w_res.resolve()
+            self.assertEqual(resolved_cnt, 1)
+            tags_s2 = {(r[0], r[1]) for r in conn.execute("SELECT tag_name, category FROM file_tags WHERE path=?", (p0,)).fetchall()}
+            self.assertIn(("sakaguchi_hinata", 4), tags_s2)
+            self.assertIn(("tensei_shitara_slime_datta_ken", 3), tags_s2)
+
+            # 3. PixivDownloaderWorker._apply_cached_pixiv_tags_offline resolves full char + series + rating in 0ms
+            conn.execute("DELETE FROM file_tags WHERE path=?", (p0,))
+            conn.commit()
+            dl = PixivDownloaderWorker("ILLUST", "152001399", temp_dir, db_file=db_path)
+            applied = dl._apply_cached_pixiv_tags_offline(cur, p0)
+            conn.commit()
+            self.assertGreaterEqual(applied, 3)
+            tags_dl = {(r[0], r[1]) for r in conn.execute("SELECT tag_name, category FROM file_tags WHERE path=?", (p0,)).fetchall()}
+            conn.close()
+            self.assertIn(("sakaguchi_hinata", 4), tags_dl)
+            self.assertIn(("tensei_shitara_slime_datta_ken", 3), tags_dl)
+            self.assertIn(("explicit", 5), tags_dl)
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def test_v35_scoped_katakana_lookup_and_corrupt_file_checker(self):
+        """Verify Stage 2 scoped katakana (cjk_s:) lookup and read-only CorruptScannerWorker / CorruptFileDialog."""
+        import csv
+        import json
+        import shutil
+        import sqlite3
+        import tempfile
+        import zipfile
+        from unittest.mock import MagicMock, patch
+        from PIL import Image
+        from database import DatabaseSetup
+        from workers import DanbooruTagResolverWorker, CorruptScannerWorker
+        from components import CorruptFileDialog
+        from main import PixivManagerApp
+
+        temp_dir = tempfile.mkdtemp(prefix="pixkura_scoped_corrupt_")
+        try:
+            # --- 1. Stage 2 scoped katakana (cjk_s:) with min_post_count=1 ---
+            db_path = os.path.join(temp_dir, "scoped.db")
+            DatabaseSetup(db_path)
+            p0 = os.path.join(temp_dir, "152001399_p0 - リティス.jpg")
+            Image.new("RGB", (32, 32), (100, 140, 180)).save(p0)
+
+            meta = {
+                "status": "ok",
+                "illust_id": "152001399",
+                "title": "リティス",
+                "x_restrict": 0,
+                "ai_type": 1,
+                "tags": [
+                    {"tag": "転スラ", "en": "That Time I Got Reincarnated as a Slime"},
+                    {"tag": "リティス", "en": ""},
+                ],
+            }
+            conn = sqlite3.connect(db_path)
+            conn.execute(
+                "INSERT INTO file_index (path, filename, parent_folder, mtime, size, ctime) VALUES (?, ?, ?, 1.0, 100, 1.0)",
+                (p0, os.path.basename(p0), temp_dir),
+            )
+            conn.executemany(
+                "INSERT INTO danbooru_tag_cache (cache_key, payload_json, updated_at) VALUES (?, ?, 9999999999.0)",
+                [
+                    ("pixiv_meta:152001399", json.dumps(meta, ensure_ascii=False)),
+                    ("pixiv:152001399", "[]"),
+                    ("cjk_series:転スラ", json.dumps("tensei_shitara_slime_datta_ken")),
+                    ("cjk_kata:リティス", "null"),
+                ],
+            )
+            conn.commit()
+
+            scoped_calls = []
+
+            def _fake_cjk_batch(names, cancel_check=None, min_post_count=50, series_hints_by_name=None, local_ips_map=None):
+                scoped_calls.append((list(names), min_post_count, series_hints_by_name))
+                if min_post_count == 1 and "リティス" in names and series_hints_by_name:
+                    return {"リティス": "rytis_(tensura)"}
+                return {}
+
+            fake_client = MagicMock()
+            fake_client.resolve_cjk_character_names_batch.side_effect = _fake_cjk_batch
+            fake_client.resolve_series_for_characters.return_value = {"rytis_(tensura)": ["tensei_shitara_slime_datta_ken"]}
+            fake_client.resolve_character_slugs_batch.return_value = set()
+
+            w_res = DanbooruTagResolverWorker(root_path=temp_dir, db_file=db_path, client=fake_client)
+            resolved_cnt, _, _ = w_res.resolve()
+            self.assertEqual(resolved_cnt, 1)
+            self.assertTrue(
+                any(
+                    "リティス" in names and min_pc == 1 and hints and "tensei_shitara_slime_datta_ken" in hints.get("リティス", [])
+                    for names, min_pc, hints in scoped_calls
+                )
+            )
+            tags_rows = {(r[0], r[1]) for r in conn.execute("SELECT tag_name, category FROM file_tags WHERE path=?", (p0,)).fetchall()}
+            self.assertIn(("rytis_(tensura)", 4), tags_rows)
+            self.assertIn(("tensei_shitara_slime_datta_ken", 3), tags_rows)
+            cjk_s_row = conn.execute(
+                "SELECT payload_json FROM danbooru_tag_cache WHERE cache_key=?",
+                ("cjk_s:tensei_shitara_slime_datta_ken:リティス",),
+            ).fetchone()
+            conn.close()
+            self.assertIsNotNone(cjk_s_row)
+            self.assertEqual(json.loads(cjk_s_row[0]), "rytis_(tensura)")
+
+            # --- 2. CorruptScannerWorker (read-only) ---
+            scan_dir = os.path.join(temp_dir, "scan_media")
+            os.makedirs(scan_dir, exist_ok=True)
+            f_valid = os.path.join(scan_dir, "valid.png")
+            Image.new("RGB", (24, 24), (20, 120, 220)).save(f_valid)
+            f_zero = os.path.join(scan_dir, "empty.jpg")
+            with open(f_zero, "wb") as f:
+                pass
+            f_bad_png = os.path.join(scan_dir, "broken.png")
+            with open(f_bad_png, "wb") as f:
+                f.write(b"NOT_A_PNG_DATA")
+            f_bad_zip = os.path.join(scan_dir, "broken_ugoira.zip")
+            with zipfile.ZipFile(f_bad_zip, "w") as zf:
+                zf.writestr("000000.png", b"hello world crc test payload")
+            with open(f_bad_zip, "rb") as f:
+                raw_zip = bytearray(f.read())
+            payload_idx = raw_zip.find(b"hello world")
+            raw_zip[payload_idx] ^= 0xFF
+            with open(f_bad_zip, "wb") as f:
+                f.write(raw_zip)
+
+            before_sizes = {p: os.path.getsize(p) for p in (f_valid, f_zero, f_bad_png, f_bad_zip)}
+            found = []
+            checked_holder = []
+            cw = CorruptScannerWorker(scan_dir, max_workers=2)
+            cw.signals.finished.connect(lambda bad, tot: (found.extend(bad), checked_holder.append(tot)))
+            cw.run()
+
+            self.assertEqual(checked_holder, [4])
+            bad_paths = {p for p, _ in found}
+            self.assertEqual(bad_paths, {f_zero, f_bad_png, f_bad_zip})
+            self.assertNotIn(f_valid, bad_paths)
+            # Confirm strictly read-only
+            for p, sz in before_sizes.items():
+                self.assertTrue(os.path.exists(p))
+                self.assertEqual(os.path.getsize(p), sz)
+
+            # --- 3. CorruptFileDialog UI + CSV export + main.py action wiring ---
+            csv_path = os.path.join(temp_dir, "report.csv")
+            dlg = CorruptFileDialog(root_path=scan_dir)
+            try:
+                dlg.on_finished(found, 4)
+                self.assertEqual(dlg.list_results.count(), 3)
+                self.assertTrue(dlg.btn_export_csv.isEnabled())
+                self.assertTrue(dlg.export_csv(output_path=csv_path))
+                with open(csv_path, "r", encoding="utf-8-sig", newline="") as f:
+                    rows = list(csv.reader(f))
+                self.assertEqual(rows[0], ["path", "problem"])
+                self.assertEqual(len(rows), 4)
+            finally:
+                dlg.close()
+
+            with patch.object(PixivManagerApp, "load_config", lambda self: None):
+                win = PixivManagerApp()
+            try:
+                self.assertTrue(hasattr(win, "btn_corrupt_check"))
+                self.assertIn(win.btn_corrupt_check, win.tools_menu.actions())
+            finally:
+                win.close()
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
 if __name__ == "__main__":
     unittest.main()
 

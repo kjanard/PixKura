@@ -75,7 +75,8 @@
 * **☑️ Multi-Select** in All Files / Photos / Animate / Artist Detail (`☑️ Select`, `Ctrl/Shift+Click`, `Ctrl+A`, `Esc`) with batch `⭐ Favorite`, `📁 Copy to Folder` (original files are never modified) and `📦 Export Dataset (+ .txt)`.
 * **Dataset Exporter** supports 5 rating levels (SFW / General / Sensitive / NSFW / All) plus `char:` / `series:` / `tag:` filters; the selected rating can never be bypassed by query text.
 * **Safer scanning**: if the library drive is offline or the folder is missing, PixKura keeps your index, tags and favorites untouched.
-* Verified by **87 automated unit tests** (`python -m unittest discover -s tests -p "test_*.py" -v`).
+* **Post-V.35 polish**: selectable `Date Modified` / `Date Created` filter (with `st_birthtime` & `sort_mode` persistence), dual `Overall` / `Current Stage` AI Tagger progress bars with split Stage vs Tag lines, `pixiv_meta:` / `cjk:` / `cjk_series:` offline tagging & Stage 2 scoped katakana (`cjk_s:`), rating-only rescue, and a read-only `🩺 Check Corrupt Files...` tool with CSV export in `🧰 Tools ▾`.
+* Verified by **91 automated unit tests** (`python -m unittest discover -s tests -p "test_*.py" -v`).
 
 ### 1. 3-Tier Parallel Master Tagging Cascade & Local GPU/NPU AI Engine (V.33)
 * **True 3-Lane Parallel 3-Tier Cascade (`Danbooru || Pixiv || Local AI + Smart Filename`)**:
@@ -244,7 +245,7 @@ pixkura/
 ├── download_dialog.py      # 2-Tab Account-Safe Pixiv Download Manager (Single + Batch Queue, 429/403/401 Auto-Abort, MP4 Ugoira, 0ms Auto-Tag)
 ├── models.py               # MVC components including ThumbnailListModel for high-performance VirtualGridView rendering
 ├── workers.py              # Multithreaded workers for 4-Lane Cascade, Offline 63k Vocab, Account-Safe Downloader, MP4 Ugoira, dHash & Export
-├── components.py           # Custom UI classes (VirtualGridView, ThumbnailItemDelegate, QuickInspectorPanel, RelocateLibraryDialog, etc.)
+├── components.py           # Custom UI classes (VirtualGridView, ThumbnailItemDelegate, QuickInspectorPanel, CorruptFileDialog, RelocateLibraryDialog, etc.)
 ├── style_sheet.py          # QSS styling rules defining the dark theme aesthetics
 ├── utils.py                # Helpers for media decoding, dHash calculation, NPU detection, and drive media type detection (HDD/SSD)
 ├── database.py             # SQLite table schemas, migration scripts, favorites/custom tags, and orphan cleanup helpers

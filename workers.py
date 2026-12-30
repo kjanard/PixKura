@@ -37,7 +37,7 @@ from config import (
 )
 from utils import (
     load_media_thumbnail, make_thumbnail_rgb, overlay_avatar_on_grid,
-    detect_drive_media_type, compute_dhash, hamming_distance_hex
+    detect_drive_media_type, compute_dhash, hamming_distance_hex, get_file_ctime
 )
 from danbooru_api import (
     DanbooruClient, GelbooruClient, compute_file_md5, classify_gelbooru_tags,
@@ -479,7 +479,7 @@ class FolderCacheScanner(QRunnable):
                         if f.is_dir() and not f.name.startswith('.'):
                             try:
                                 fst = f.stat()
-                                real_folder_entries.append((f.name, fst.st_mtime, fst.st_ctime))
+                                real_folder_entries.append((f.name, fst.st_mtime, get_file_ctime(fst)))
                             except Exception:
                                 real_folder_entries.append((f.name, 0.0, 0.0))
                 scan_ok = True
@@ -592,7 +592,7 @@ class FolderCacheScanner(QRunnable):
                     for entry in media_files:
                         try:
                             est = entry.stat()
-                            file_index_inserts.append((entry.path, entry.name, dir_path, est.st_mtime, est.st_size, est.st_ctime))
+                            file_index_inserts.append((entry.path, entry.name, dir_path, est.st_mtime, est.st_size, get_file_ctime(est)))
                         except Exception:
                             pass
 
@@ -626,7 +626,7 @@ class FolderCacheScanner(QRunnable):
                             for entry in media_files:
                                 try:
                                     est = entry.stat()
-                                    file_index_inserts.append((entry.path, entry.name, dir_path, est.st_mtime, est.st_size, est.st_ctime))
+                                    file_index_inserts.append((entry.path, entry.name, dir_path, est.st_mtime, est.st_size, get_file_ctime(est)))
                                 except Exception:
                                     pass
                         except Exception as e:
@@ -652,7 +652,7 @@ class FolderCacheScanner(QRunnable):
                             END,
                             folder_mtime = excluded.folder_mtime,
                             file_count = excluded.file_count,
-                            folder_ctime = excluded.folder_ctime
+                            folder_ctime = COALESCE(NULLIF(thumbnails.folder_ctime, 0), excluded.folder_ctime)
                         """,
                         thumbnails_updates
                     )
@@ -683,7 +683,7 @@ class FolderCacheScanner(QRunnable):
                         END,
                         folder_mtime = excluded.folder_mtime,
                         file_count = excluded.file_count,
-                        folder_ctime = excluded.folder_ctime
+                        folder_ctime = COALESCE(NULLIF(thumbnails.folder_ctime, 0), excluded.folder_ctime)
                     """,
                     thumbnails_updates
                 )
@@ -786,7 +786,7 @@ class ThumbnailGeneratorWorker(QRunnable):
                 try:
                     st = os.stat(self.folder_path)
                     current_mtime = st.st_mtime
-                    current_ctime = st.st_ctime
+                    current_ctime = get_file_ctime(st)
                 except:
                     current_mtime = 0.0
                     current_ctime = 0.0
@@ -974,13 +974,15 @@ class ImageLoaderWorker(QRunnable):
 class StreamScanner(QRunnable):
     def __init__(self, root, db_file, gen_id, use_cache=True, filter_mode='ALL',
                  min_size=None, max_size=None, min_mtime=None, search_keyword=None,
-                 tag_filter=None, parsed_query=None, rating_filter='ALL', sync_disk=False):
+                 tag_filter=None, parsed_query=None, rating_filter='ALL', sync_disk=False,
+                 date_field='mtime'):
         super().__init__()
         self.root = root; self.db_file = db_file; self.gen_id = gen_id
         self.use_cache = use_cache; self.filter_mode = filter_mode
         self.sync_disk = bool(sync_disk) or (not use_cache)
         self.min_size = min_size; self.max_size = max_size
         self.min_mtime = min_mtime; self.search_keyword = search_keyword
+        self.date_field = 'ctime' if str(date_field).lower() == 'ctime' else 'mtime'
         self.tag_filter = tag_filter
         self.parsed_query = parsed_query
         self.rating_filter = rating_filter or 'ALL'
@@ -995,7 +997,7 @@ class StreamScanner(QRunnable):
             if self.parsed_query.max_size and (self.max_size is None or self.parsed_query.max_size < self.max_size):
                 self.max_size = self.parsed_query.max_size
 
-    def check_filter(self, filename, filepath=None, fsize=None, fmtime=None):
+    def check_filter(self, filename, filepath=None, fsize=None, fmtime=None, fctime=None):
         ext = os.path.splitext(filename)[1].lower()
         if self.filter_mode == 'PHOTO' and ext not in EXT_IMG: return False
         if self.filter_mode == 'ANIMATE' and ext not in (EXT_GIF | EXT_VID | EXT_ZIP): return False
@@ -1039,15 +1041,17 @@ class StreamScanner(QRunnable):
                 if not matched_in_fn and not matched_in_tags:
                     return False
 
-        # Get size/mtime from disk if not provided but filepath is available
-        if filepath and (fsize is None or fmtime is None):
+        # Get size/date from disk if not provided but filepath is available
+        date_val = fctime if self.date_field == 'ctime' else fmtime
+        if filepath and (fsize is None or date_val is None):
             need_size = (fsize is None and (self.min_size is not None or self.max_size is not None))
-            need_mtime = (fmtime is None and self.min_mtime is not None)
-            if need_size or need_mtime:
+            need_date = (date_val is None and self.min_mtime is not None)
+            if need_size or need_date:
                 try:
                     st = os.stat(filepath)
                     if need_size: fsize = st.st_size
-                    if need_mtime: fmtime = st.st_mtime
+                    if need_date:
+                        date_val = get_file_ctime(st) if self.date_field == 'ctime' else st.st_mtime
                 except Exception:
                     return False
 
@@ -1056,9 +1060,9 @@ class StreamScanner(QRunnable):
             if self.min_size is not None and fsize < self.min_size: return False
             if self.max_size is not None and fsize > self.max_size: return False
             
-        # Apply mtime filter
-        if fmtime is not None:
-            if self.min_mtime is not None and fmtime < self.min_mtime: return False
+        # Apply date filter (mtime or ctime based on self.date_field)
+        if date_val is not None:
+            if self.min_mtime is not None and date_val < self.min_mtime: return False
 
         return True
 
@@ -1162,7 +1166,7 @@ class StreamScanner(QRunnable):
             for path, (size, mtime, ctime) in db_files.items():
                 if not self.running:
                     return
-                if self.check_filter(os.path.basename(path), filepath=path, fsize=size, fmtime=mtime):
+                if self.check_filter(os.path.basename(path), filepath=path, fsize=size, fmtime=mtime, fctime=ctime):
                     db_list.append((path, size, mtime, ctime))
                     emitted_count += 1
                     if len(db_list) >= batch_size:
@@ -1209,14 +1213,14 @@ class StreamScanner(QRunnable):
                         st = os.stat(full_path)
                         fsize = st.st_size
                         fmtime = st.st_mtime
-                        fctime = st.st_ctime
+                        fctime = get_file_ctime(st)
                     except Exception:
                         continue
 
                     norm_fp = os.path.normcase(os.path.normpath(full_path))
                     canonical_path = full_path if full_path in db_files else db_norm_map.get(norm_fp, full_path)
 
-                    if self.check_filter(file, canonical_path, fsize=fsize, fmtime=fmtime):
+                    if self.check_filter(file, canonical_path, fsize=fsize, fmtime=fmtime, fctime=fctime):
                         seen_on_disk.add(canonical_path)
 
                         in_db = canonical_path in db_files
@@ -1810,7 +1814,7 @@ class PixivDownloaderWorker(QRunnable):
                 st = os.stat(filepath)
                 size = st.st_size
                 mtime = st.st_mtime
-                ctime = st.st_ctime
+                ctime = get_file_ctime(st)
             except Exception:
                 size = 0
                 mtime = 0.0
@@ -1826,7 +1830,7 @@ class PixivDownloaderWorker(QRunnable):
                 try:
                     dst = os.stat(parent_folder)
                     dir_mtime = dst.st_mtime
-                    dir_ctime = dst.st_ctime
+                    dir_ctime = get_file_ctime(dst)
                 except Exception:
                     dir_mtime = mtime
                     dir_ctime = ctime
@@ -1896,10 +1900,24 @@ class PixivDownloaderWorker(QRunnable):
                 self._local_vocab = load_local_danbooru_vocab()
             vocab = self._local_vocab or {"characters": set(), "series": set(), "general": set(), "ips": {}}
             local_ips = vocab.get("ips", {})
+            series_phrase_map = vocab.get("series_phrase_to_tag")
 
             from query_parser import NSFW_EXPLICIT_TAGS, SENSITIVE_ECCHI_TAGS
             explicit_set = set(NSFW_EXPLICIT_TAGS)
             sensitive_set = set(SENSITIVE_ECCHI_TAGS)
+
+            raw_tags_list = [t for t in (meta.get("tags") or ()) if isinstance(t, dict)]
+            # Batch-lookup any cached CJK character / series mappings already in danbooru_tag_cache (0 HTTP, <1ms)
+            cache_lookup_keys = []
+            for t in raw_tags_list:
+                rt = str(t.get("tag") or "").strip()
+                if rt and not rt.isascii():
+                    cache_lookup_keys.append(f"cjk:{rt}")
+                    cache_lookup_keys.append(f"cjk_series:{rt}")
+            cjk_cache = (
+                DanbooruTagResolverWorker._load_cache_entries(cursor, cache_lookup_keys)
+                if cache_lookup_keys else {}
+            )
 
             chars, seen_c = [], set()
             series, seen_s = [], set()
@@ -1909,9 +1927,7 @@ class PixivDownloaderWorker(QRunnable):
 
             # Pass 1: Pre-scan OC/original markers & series across all tags so tag ordering never matters
             pre_series = set()
-            for t in meta.get("tags") or ():
-                if not isinstance(t, dict):
-                    continue
+            for t in raw_tags_list:
                 raw0 = str(t.get("tag") or "").strip()
                 en0 = str(t.get("en") or "").strip()
                 if is_pixiv_original_tag(raw0, en0):
@@ -1920,10 +1936,16 @@ class PixivDownloaderWorker(QRunnable):
                 off0 = classify_pixiv_tag_offline(raw0, en0, vocab)
                 if off0 is not None and off0[0] == 3:
                     pre_series.add(off0[1])
+                elif raw0 and not raw0.isascii():
+                    cs0 = cjk_cache.get(f"cjk_series:{raw0}")
+                    if cs0 and cs0[0]:
+                        pre_series.add(str(cs0[0]))
+                    tc0 = extract_character_candidates_from_title(raw0, series_phrase_map=series_phrase_map)
+                    for sh0 in tc0.get("series_hints") or ():
+                        if sh0:
+                            pre_series.add(sh0)
 
-            for t in meta.get("tags") or ():
-                if not isinstance(t, dict):
-                    continue
+            for t in raw_tags_list:
                 raw = str(t.get("tag") or "").strip()
                 en = str(t.get("en") or "").strip()
                 raw_low = raw.lower()
@@ -1952,6 +1974,31 @@ class PixivDownloaderWorker(QRunnable):
                         general.append(off_tag)
                         continue
 
+                # Check already-cached CJK series/character entries + offline series phrase map (0ms, 0 HTTP)
+                if raw and not raw.isascii():
+                    cs_hit = cjk_cache.get(f"cjk_series:{raw}")
+                    if cs_hit and cs_hit[0]:
+                        s_tag = str(cs_hit[0])
+                        if s_tag not in seen_s:
+                            seen_s.add(s_tag)
+                            series.append(s_tag)
+                        continue
+                    tc = extract_character_candidates_from_title(raw, series_phrase_map=series_phrase_map)
+                    if tc.get("series_hints"):
+                        for sh in tc["series_hints"]:
+                            if sh and sh not in seen_s:
+                                seen_s.add(sh)
+                                series.append(sh)
+                        continue
+                    cc_hit = cjk_cache.get(f"cjk:{raw}")
+                    if cc_hit and cc_hit[0]:
+                        c_tag = str(cc_hit[0])
+                        if not is_false_generic_franchise_char(raw, en, c_tag, has_original, pre_series, local_ips):
+                            if c_tag not in seen_c:
+                                seen_c.add(c_tag)
+                                chars.append(c_tag)
+                            continue
+
                 g_tag = normalize_pixiv_tag_to_general(raw, en)
                 if g_tag and g_tag not in seen_g:
                     seen_g.add(g_tag)
@@ -1960,7 +2007,7 @@ class PixivDownloaderWorker(QRunnable):
             # 0ms offline title fallback for series / character hints if Pixiv tags missed them
             title_txt = str(meta.get("title") or pinfo.get("title") or "").strip()
             if title_txt:
-                cand = extract_character_candidates_from_title(title_txt)
+                cand = extract_character_candidates_from_title(title_txt, series_phrase_map=series_phrase_map)
                 if cand.get("is_original"):
                     has_original = True
                 for sh in cand.get("series_hints") or ():
@@ -2854,6 +2901,7 @@ class DatabaseOptimizerWorker(QRunnable):
 
 class AiTagWorkerSignals(QObject):
     progress = pyqtSignal(int, int, str, float, float)  # current, total, filename, fps, eta_seconds
+    stage_progress = pyqtSignal(str, str, int, int, int, str, float, float)  # stage_label, unit_label, stage_cur, stage_tot, overall_pct, detail, rate, eta_sec
     item_tagged = pyqtSignal(str, list, list, list, str) # path, chars, series, general, rating
     batch_saved = pyqtSignal(int)                        # total items committed to db
     log = pyqtSignal(str)                                # text log message
@@ -3057,11 +3105,11 @@ class AiTaggingWorker(QRunnable):
                     or_sql = " OR ".join(["(path >= ? AND path < ?)"] * len(ranges))
                     params = [v for r in ranges for v in r]
                     cursor.execute(
-                        f"SELECT DISTINCT path FROM file_tags WHERE ({or_sql}) AND tag_name != '__none__' AND category NOT IN (10, 11, 99)",
+                        f"SELECT DISTINCT path FROM file_tags WHERE ({or_sql}) AND tag_name != '__none__' AND category NOT IN (5, 9, 10, 11, 99)",
                         params
                     )
                 else:
-                    cursor.execute("SELECT DISTINCT path FROM file_tags WHERE tag_name != '__none__' AND category NOT IN (10, 11, 99)")
+                    cursor.execute("SELECT DISTINCT path FROM file_tags WHERE tag_name != '__none__' AND category NOT IN (5, 9, 10, 11, 99)")
                 already_tagged_set = {row[0] for row in cursor.fetchall()}
                 already_tagged_norm = {os.path.normcase(os.path.normpath(p)) for p in already_tagged_set}
                 target_files = [
@@ -3090,7 +3138,8 @@ class AiTaggingWorker(QRunnable):
                 resolver = DanbooruTagResolverWorker(
                     root_path=self.root_path,
                     db_file=self.db_file,
-                    external_signals=self.signals
+                    external_signals=self.signals,
+                    overall_range=(0, 100),
                 )
                 self._active_fallback_worker = resolver
                 resolved_cnt, err_cnt, elapsed_db = resolver.resolve()
@@ -3301,7 +3350,10 @@ class AiTaggingWorker(QRunnable):
                 wall_elapsed = time.time() - start_time
                 fps = items_processed / wall_elapsed if wall_elapsed > 0 else 0.0
                 eta_sec = (total_files - items_processed) / fps if fps > 0 else 0.0
+                ai_span = 25 if self.use_danbooru_fallback else 100
+                overall_pct = int((items_processed / max(1, total_files)) * ai_span)
                 _safe_emit(self.signals.progress, items_processed, total_files, filename, fps, eta_sec)
+                _safe_emit(self.signals.stage_progress, "AI Scan (GPU/NPU)", "ไฟล์", items_processed, total_files, overall_pct, filename, fps, eta_sec)
 
             # Batched commit to SQLite
             if len(batch_tags) >= self.batch_size * 5 or items_processed >= total_files:
@@ -3370,7 +3422,8 @@ class AiTaggingWorker(QRunnable):
             resolver = DanbooruTagResolverWorker(
                 root_path=self.root_path,
                 db_file=self.db_file,
-                external_signals=self.signals
+                external_signals=self.signals,
+                overall_range=(25, 100),
             )
             self._active_fallback_worker = resolver
             fb_resolved, fb_err, fb_elapsed = resolver.resolve()
@@ -3817,15 +3870,21 @@ class DanbooruTagResolverWorker(QRunnable):
     """
     NEGATIVE_CACHE_TTL = 14 * 86400  # Re-check uncached/missing items only after 14 days
 
-    def __init__(self, root_path=None, db_file=DB_FILE, client=None, external_signals=None):
+    def __init__(self, root_path=None, db_file=DB_FILE, client=None, external_signals=None, overall_range=(0, 100)):
         super().__init__()
         self.root_path = root_path
         self.db_file = db_file
         self._external_client = client
         self.signals = external_signals if external_signals is not None else AiTagWorkerSignals()
+        self.overall_start = int(overall_range[0])
+        self.overall_end = int(overall_range[1])
         self.running = True
         self.is_paused = False
         self._pause_cond = threading.Condition()
+
+    def _calc_overall(self, frac: float) -> int:
+        f = max(0.0, min(1.0, float(frac)))
+        return int(round(self.overall_start + (self.overall_end - self.overall_start) * f))
 
     def pause(self):
         with self._pause_cond:
@@ -4067,7 +4126,21 @@ class DanbooruTagResolverWorker(QRunnable):
             if cached_hit_ids > 0:
                 _safe_emit(self.signals.log, f"⚡ Stage 1 Cache Hit: ใช้ผลลัพธ์เดิมในเครื่อง {cached_hit_ids:,} IDs (เหลือยิง API {len(ids_to_query):,} IDs)")
 
+            if not ids_to_query:
+                _safe_emit(
+                    self.signals.stage_progress,
+                    "Stage 1: ค้นหาโพสต์ Danbooru (Cache)",
+                    "Illust IDs",
+                    len(unique_ids),
+                    max(1, len(unique_ids)),
+                    self._calc_overall(0.55),
+                    "Cache Hit 100%",
+                    0.0,
+                    0.0,
+                )
+
             batch_chunk = 40
+            s1_start_time = time.time()
             for idx in range(0, len(ids_to_query), batch_chunk):
                 self._wait_if_paused()
                 if not self.running:
@@ -4086,9 +4159,10 @@ class DanbooruTagResolverWorker(QRunnable):
                     logging.warning(f"Danbooru Stage 1 batch error: {e}")
 
                 done_ids = min(len(ids_to_query), idx + batch_chunk)
-                elapsed_now = max(0.001, time.time() - start_time)
+                elapsed_now = max(0.001, time.time() - s1_start_time)
                 rate = done_ids / elapsed_now
                 eta = (len(ids_to_query) - done_ids) / rate if rate > 0 else 0.0
+                ov_pct = self._calc_overall(0.55 * (done_ids / max(1, len(ids_to_query))))
                 _safe_emit(
                     self.signals.progress,
                     done_ids,
@@ -4096,6 +4170,17 @@ class DanbooruTagResolverWorker(QRunnable):
                     f"Danbooru Posts Batch {done_ids:,}/{len(ids_to_query):,}",
                     rate,
                     eta
+                )
+                _safe_emit(
+                    self.signals.stage_progress,
+                    "Stage 1: ค้นหาโพสต์ Danbooru",
+                    "Illust IDs",
+                    done_ids,
+                    len(ids_to_query),
+                    ov_pct,
+                    f"Batch {done_ids:,}/{len(ids_to_query):,}",
+                    rate,
+                    eta,
                 )
 
             stage1_resolved_paths = set()
@@ -4128,6 +4213,17 @@ class DanbooruTagResolverWorker(QRunnable):
                 local_ips_map = local_vocab.get("ips", {})
                 series_phrase_map = local_vocab.get("series_phrase_to_tag")
 
+                # Load any cached official Pixiv metadata (`pixiv_meta:{id}`) so Stage 2 uses real Pixiv tags too (0 extra Pixiv HTTP)
+                rem_iids = list({
+                    parsed_info[fp].get("illust_id")
+                    for fp in remaining_files
+                    if parsed_info[fp].get("illust_id")
+                })
+                cached_pixiv_meta = (
+                    self._load_cache_entries(cursor, [f"pixiv_meta:{iid}" for iid in rem_iids])
+                    if rem_iids else {}
+                )
+
                 title_candidates_memo = {}
                 file_candidates = {}
                 all_slugs = []
@@ -4140,15 +4236,81 @@ class DanbooruTagResolverWorker(QRunnable):
                 seen_scoped_cjk = set()
 
                 for fp in remaining_files:
-                    title = parsed_info[fp].get("title", "")
-                    if not title:
-                        continue
-                    if title not in title_candidates_memo:
-                        title_candidates_memo[title] = extract_character_candidates_from_title(
-                            title, series_phrase_map=series_phrase_map
-                        )
-                    cand = title_candidates_memo[title]
-                    has_scoped = bool(cand.get("series_hints") and cand.get("short_cjk_hints"))
+                    info_fp = parsed_info[fp]
+                    title = info_fp.get("title", "")
+                    iid = info_fp.get("illust_id")
+                    meta_entry = cached_pixiv_meta.get(f"pixiv_meta:{iid}") if iid else None
+                    meta_obj = meta_entry[0] if (meta_entry and isinstance(meta_entry[0], dict) and meta_entry[0].get("status") == "ok") else None
+
+                    if title:
+                        if title not in title_candidates_memo:
+                            title_candidates_memo[title] = extract_character_candidates_from_title(
+                                title, series_phrase_map=series_phrase_map
+                            )
+                        base_c = title_candidates_memo[title]
+                        cand = {
+                            "latin_groups": list(base_c["latin_groups"]),
+                            "single_latin_words": list(base_c.get("single_latin_words") or ()),
+                            "cjk_names": list(base_c["cjk_names"]),
+                            "katakana_names": list(base_c.get("katakana_names") or ()),
+                            "series_hints": list(base_c.get("series_hints") or ()),
+                            "short_cjk_hints": list(base_c.get("short_cjk_hints") or ()),
+                            "is_original": bool(base_c.get("is_original")),
+                            "direct_chars": [],
+                        }
+                    else:
+                        cand = {
+                            "latin_groups": [],
+                            "single_latin_words": [],
+                            "cjk_names": [],
+                            "katakana_names": [],
+                            "series_hints": [],
+                            "short_cjk_hints": [],
+                            "is_original": False,
+                            "direct_chars": [],
+                        }
+
+                    if meta_obj:
+                        for t in meta_obj.get("tags") or ():
+                            if not isinstance(t, dict):
+                                continue
+                            raw_t = str(t.get("tag") or "").strip()
+                            en_t = str(t.get("en") or "").strip()
+                            if not raw_t or raw_t.lower() in ("r-18", "r-18g", "r18", "r18g"):
+                                continue
+                            if is_pixiv_original_tag(raw_t, en_t):
+                                cand["is_original"] = True
+                                continue
+                            off_hit = classify_pixiv_tag_offline(raw_t, en_t, local_vocab)
+                            if off_hit is not None:
+                                off_cat, off_tag = off_hit
+                                if off_cat == 4 and off_tag not in cand["direct_chars"]:
+                                    cand["direct_chars"].append(off_tag)
+                                    continue
+                                if off_cat == 3 and off_tag not in cand["series_hints"]:
+                                    cand["series_hints"].append(off_tag)
+                                    continue
+                                if off_cat == 0:
+                                    continue
+                            tc = extract_character_candidates_from_title(raw_t, series_phrase_map=series_phrase_map)
+                            if tc.get("is_original"):
+                                cand["is_original"] = True
+                            for k in ("series_hints", "cjk_names", "katakana_names", "short_cjk_hints", "single_latin_words"):
+                                for v in tc.get(k) or ():
+                                    if v and v not in cand[k]:
+                                        cand[k].append(v)
+                            for grp in tc.get("latin_groups") or ():
+                                if grp not in cand["latin_groups"]:
+                                    cand["latin_groups"].append(grp)
+                        # Guard direct_chars against generic franchise names
+                        if cand["direct_chars"]:
+                            pre_s = set(cand["series_hints"])
+                            cand["direct_chars"] = [
+                                dc for dc in cand["direct_chars"]
+                                if not is_false_generic_franchise_char(dc, dc, dc, cand["is_original"], pre_s, local_ips_map)
+                            ]
+
+                    has_scoped = bool(cand.get("series_hints") and (cand.get("short_cjk_hints") or cand.get("katakana_names")))
                     if (
                         cand["latin_groups"]
                         or cand.get("single_latin_words")
@@ -4156,6 +4318,7 @@ class DanbooruTagResolverWorker(QRunnable):
                         or cand.get("katakana_names")
                         or cand.get("series_hints")
                         or cand.get("is_original")
+                        or cand.get("direct_chars")
                         or has_scoped
                     ):
                         file_candidates[fp] = cand
@@ -4177,7 +4340,8 @@ class DanbooruTagResolverWorker(QRunnable):
                         if has_scoped:
                             hints_tuple = tuple(sorted(cand["series_hints"]))
                             cjk_set_for_title = set(cand["cjk_names"])
-                            for sc_name in cand["short_cjk_hints"]:
+                            scoped_pool = list(cand.get("short_cjk_hints") or ()) + list(cand.get("katakana_names") or ())
+                            for sc_name in scoped_pool:
                                 if sc_name in cjk_set_for_title:
                                     continue
                                 skey = (sc_name, hints_tuple)
@@ -4192,7 +4356,7 @@ class DanbooruTagResolverWorker(QRunnable):
                     f"{len(all_scoped_cjk):,} ชื่ออ้างอิงเรื่อง จาก {len(file_candidates):,} ไฟล์"
                 )
 
-                # Resolve Latin slugs (Local 63k Danbooru vocab -> persistent SQLite cache -> Danbooru API)
+                # Pre-load Stage 2 caches so we know the exact Stage 2 total before issuing Wiki/Tag API requests
                 slug_keys = [f"slug:{s}" for s in all_slugs]
                 cached_slugs = self._load_cache_entries(cursor, slug_keys)
                 slug_valid = {}
@@ -4212,6 +4376,79 @@ class DanbooruTagResolverWorker(QRunnable):
                             continue
                     slugs_to_query.append(s)
 
+                cjk_keys = [f"cjk:{n}" for n in all_cjk]
+                cached_cjk = self._load_cache_entries(cursor, cjk_keys)
+                cjk_resolved = {}
+                cjk_to_query = []
+                for n in all_cjk:
+                    ck = f"cjk:{n}"
+                    if ck in cached_cjk:
+                        val, ts = cached_cjk[ck]
+                        if val or (now - ts < self.NEGATIVE_CACHE_TTL):
+                            cjk_resolved[n] = val
+                            continue
+                    cjk_to_query.append(n)
+
+                kata_resolved = {}
+                kata_to_query = []
+                if all_kata:
+                    kata_keys = [f"cjk_kata:{n}" for n in all_kata]
+                    cached_kata = self._load_cache_entries(cursor, kata_keys)
+                    for n in all_kata:
+                        ck = f"cjk_kata:{n}"
+                        if ck in cached_kata:
+                            val, ts = cached_kata[ck]
+                            if val or (now - ts < self.NEGATIVE_CACHE_TTL):
+                                kata_resolved[n] = val
+                                continue
+                        kata_to_query.append(n)
+
+                scoped_cjk_resolved = {}
+                scoped_by_hints = {}
+                if all_scoped_cjk:
+                    scoped_keys = [f"cjk_s:{','.join(ht)}:{n}" for n, ht in all_scoped_cjk]
+                    cached_scoped = self._load_cache_entries(cursor, scoped_keys)
+                    for n, ht in all_scoped_cjk:
+                        ck = f"cjk_s:{','.join(ht)}:{n}"
+                        if ck in cached_scoped:
+                            val, ts = cached_scoped[ck]
+                            if val or (now - ts < self.NEGATIVE_CACHE_TTL):
+                                scoped_cjk_resolved[(n, ht)] = val
+                                continue
+                        scoped_by_hints.setdefault(ht, []).append(n)
+
+                s2_total = (
+                    len(slugs_to_query)
+                    + len(cjk_to_query)
+                    + len(kata_to_query)
+                    + sum(len(v) for v in scoped_by_hints.values())
+                )
+                s2_done = 0
+                s2_start_time = time.time()
+
+                def _emit_s2(label, detail=""):
+                    nonlocal s2_done
+                    elapsed_s2 = max(0.001, time.time() - s2_start_time)
+                    rate_s2 = s2_done / elapsed_s2 if s2_done > 0 else 0.0
+                    eta_s2 = (s2_total - s2_done) / rate_s2 if rate_s2 > 0 else 0.0
+                    ov_s2 = self._calc_overall(0.55 + 0.35 * (s2_done / max(1, s2_total)))
+                    _safe_emit(
+                        self.signals.stage_progress,
+                        label,
+                        "ชื่อ/Wiki",
+                        s2_done,
+                        max(1, s2_total),
+                        ov_s2,
+                        detail,
+                        rate_s2,
+                        eta_s2,
+                    )
+
+                if s2_total == 0:
+                    _emit_s2("Stage 2: วิเคราะห์ชื่อไฟล์ & Wiki (Cache)", "Cache Hit 100%")
+                else:
+                    _emit_s2("Stage 2: วิเคราะห์ชื่อไฟล์ & Wiki", f"เตรียมค้นหา {s2_total:,} ชื่อ...")
+
                 for i in range(0, len(slugs_to_query), 60):
                     self._wait_if_paused()
                     if not self.running:
@@ -4228,20 +4465,8 @@ class DanbooruTagResolverWorker(QRunnable):
                     except Exception as e:
                         errors += 1
                         logging.warning(f"Danbooru Stage 2 slug batch error: {e}")
-
-                # Resolve CJK names via Wiki other_names (with persistent cache)
-                cjk_keys = [f"cjk:{n}" for n in all_cjk]
-                cached_cjk = self._load_cache_entries(cursor, cjk_keys)
-                cjk_resolved = {}
-                cjk_to_query = []
-                for n in all_cjk:
-                    ck = f"cjk:{n}"
-                    if ck in cached_cjk:
-                        val, ts = cached_cjk[ck]
-                        if val or (now - ts < self.NEGATIVE_CACHE_TTL):
-                            cjk_resolved[n] = val
-                            continue
-                    cjk_to_query.append(n)
+                    s2_done += len(chunk)
+                    _emit_s2("Stage 2: ตรวจชื่ออังกฤษ (Danbooru)", f"{s2_done:,}/{s2_total:,}")
 
                 for i in range(0, len(cjk_to_query), 20):
                     self._wait_if_paused()
@@ -4259,21 +4484,10 @@ class DanbooruTagResolverWorker(QRunnable):
                     except Exception as e:
                         errors += 1
                         logging.warning(f"Danbooru Stage 2 wiki batch error: {e}")
+                    s2_done += len(chunk)
+                    _emit_s2("Stage 2: ค้นหาชื่อญี่ปุ่น/CJK (Wiki)", f"{s2_done:,}/{s2_total:,}")
 
-                # Resolve unique Katakana >= 4 via Wiki with min_post_count=50 (isolated cjk_kata: cache)
-                kata_resolved = {}
-                if all_kata and self.running:
-                    kata_keys = [f"cjk_kata:{n}" for n in all_kata]
-                    cached_kata = self._load_cache_entries(cursor, kata_keys)
-                    kata_to_query = []
-                    for n in all_kata:
-                        ck = f"cjk_kata:{n}"
-                        if ck in cached_kata:
-                            val, ts = cached_kata[ck]
-                            if val or (now - ts < self.NEGATIVE_CACHE_TTL):
-                                kata_resolved[n] = val
-                                continue
-                        kata_to_query.append(n)
+                if kata_to_query and self.running:
                     for i in range(0, len(kata_to_query), 20):
                         self._wait_if_paused()
                         if not self.running:
@@ -4293,25 +4507,16 @@ class DanbooruTagResolverWorker(QRunnable):
                                 to_save[f"cjk_kata:{n}"] = res_tag
                             self._save_cache_entries(conn, cursor, to_save)
                         except TypeError:
+                            s2_done += len(kata_to_query) - i
+                            _emit_s2("Stage 2: ค้นหาชื่อคาตาคานะ (Wiki)", f"{s2_done:,}/{s2_total:,}")
                             break
                         except Exception as e:
                             errors += 1
                             logging.warning(f"Danbooru Stage 2 katakana wiki batch error: {e}")
+                        s2_done += len(chunk)
+                        _emit_s2("Stage 2: ค้นหาชื่อคาตาคานะ (Wiki)", f"{s2_done:,}/{s2_total:,}")
 
-                # Resolve series-scoped short CJK names (e.g. '[リクエスト]原神 - 宵宮', '原神 蛍')
-                scoped_cjk_resolved = {}
-                if all_scoped_cjk and self.running:
-                    scoped_keys = [f"cjk_s:{','.join(ht)}:{n}" for n, ht in all_scoped_cjk]
-                    cached_scoped = self._load_cache_entries(cursor, scoped_keys)
-                    scoped_by_hints = {}
-                    for n, ht in all_scoped_cjk:
-                        ck = f"cjk_s:{','.join(ht)}:{n}"
-                        if ck in cached_scoped:
-                            val, ts = cached_scoped[ck]
-                            if val or (now - ts < self.NEGATIVE_CACHE_TTL):
-                                scoped_cjk_resolved[(n, ht)] = val
-                                continue
-                        scoped_by_hints.setdefault(ht, []).append(n)
+                if scoped_by_hints and self.running:
                     for ht, names_list in scoped_by_hints.items():
                         hints_list = list(ht)
                         hints_str = ",".join(ht)
@@ -4335,10 +4540,14 @@ class DanbooruTagResolverWorker(QRunnable):
                                     to_save[f"cjk_s:{hints_str}:{n}"] = res_tag
                                 self._save_cache_entries(conn, cursor, to_save)
                             except TypeError:
+                                s2_done += len(names_list) - i
+                                _emit_s2("Stage 2: ค้นหาชื่ออ้างอิงเรื่อง (Wiki)", f"{s2_done:,}/{s2_total:,}")
                                 break
                             except Exception as e:
                                 errors += 1
                                 logging.warning(f"Danbooru Stage 2 series-scoped CJK wiki batch error: {e}")
+                            s2_done += len(chunk)
+                            _emit_s2("Stage 2: ค้นหาชื่ออ้างอิงเรื่อง (Wiki)", f"{s2_done:,}/{s2_total:,}")
 
                 # Collect matched characters per file & resolve Series/Copyright
                 stage2_matches = []  # (fp, char_list, cand)
@@ -4349,11 +4558,17 @@ class DanbooruTagResolverWorker(QRunnable):
 
                 for fp, cand in file_candidates.items():
                     title = parsed_info[fp].get("title", "")
-                    if title in title_resolved_memo:
-                        char_list = title_resolved_memo[title]
+                    iid_fp = parsed_info[fp].get("illust_id") or ""
+                    memo_key = (title, iid_fp) if (iid_fp and f"pixiv_meta:{iid_fp}" in cached_pixiv_meta) else (title, "")
+                    if memo_key in title_resolved_memo:
+                        char_list = title_resolved_memo[memo_key]
                     else:
                         found_chars = []
                         seen_fc = set()
+                        for dc in cand.get("direct_chars") or ():
+                            if dc and dc not in seen_fc:
+                                seen_fc.add(dc)
+                                found_chars.append(dc)
                         for grp in cand["latin_groups"]:
                             off_mw = resolve_multiword_latin_group_offline(grp, cand.get("series_hints"), local_vocab)
                             if off_mw:
@@ -4380,6 +4595,9 @@ class DanbooruTagResolverWorker(QRunnable):
                                 found_chars.append(res_tag)
                         for k_name in cand.get("katakana_names") or ():
                             res_tag = kata_resolved.get(k_name)
+                            if not res_tag and cand.get("series_hints"):
+                                ht = tuple(sorted(cand["series_hints"]))
+                                res_tag = scoped_cjk_resolved.get((k_name, ht))
                             if res_tag and res_tag not in seen_fc:
                                 seen_fc.add(res_tag)
                                 found_chars.append(res_tag)
@@ -4390,7 +4608,7 @@ class DanbooruTagResolverWorker(QRunnable):
                                 if res_tag and res_tag not in seen_fc:
                                     seen_fc.add(res_tag)
                                     found_chars.append(res_tag)
-                        title_resolved_memo[title] = found_chars
+                        title_resolved_memo[memo_key] = found_chars
                         char_list = found_chars
 
                     if char_list:
@@ -4435,6 +4653,7 @@ class DanbooruTagResolverWorker(QRunnable):
                             else:
                                 to_api.append(c)
                         if to_api and self.running:
+                            _safe_emit(self.signals.model_loading, f"🌐 Stage 2: ดึงชื่อเรื่อง (Series) จาก Danbooru สำหรับ {len(to_api):,} ตัวละคร...")
                             api_series = client.resolve_series_for_characters(
                                 to_api,
                                 local_ips_map=local_ips_map,
@@ -4511,6 +4730,7 @@ class DanbooruTagResolverWorker(QRunnable):
 
                 insert_rows = []
                 committed_count = 0
+                save_start_time = time.time()
                 for idx, (fp, chars, series, rating, conf, src_label) in enumerate(resolved_records):
                     if not self.running:
                         break
@@ -4531,10 +4751,21 @@ class DanbooruTagResolverWorker(QRunnable):
                         rating or "general"
                     )
                     done = idx + 1
-                    elapsed_now = max(0.001, time.time() - start_time)
-                    fps = done / elapsed_now
+                    elapsed_save = max(0.001, time.time() - save_start_time)
+                    fps = done / elapsed_save
                     eta = (total_resolved - done) / fps if fps > 0 else 0.0
                     _safe_emit(self.signals.progress, done, total_resolved, os.path.basename(fp), fps, eta)
+                    _safe_emit(
+                        self.signals.stage_progress,
+                        "Save DB: บันทึกผลลงฐานข้อมูล",
+                        "ไฟล์",
+                        done,
+                        total_resolved,
+                        self._calc_overall(0.90 + 0.10 * (done / max(1, total_resolved))),
+                        os.path.basename(fp),
+                        fps,
+                        eta,
+                    )
 
                     if len(insert_rows) >= 500 or done == total_resolved:
                         cursor.executemany(
@@ -4549,6 +4780,18 @@ class DanbooruTagResolverWorker(QRunnable):
                 invalidate_tag_stats_cache(self.db_file)
             else:
                 _safe_emit(self.signals.log, "ℹ️ ไม่พบชื่อตัวละครเพิ่มเติมจาก Danbooru สำหรับไฟล์ชุดนี้")
+                if self.running:
+                    _safe_emit(
+                        self.signals.stage_progress,
+                        "เสร็จสมบูรณ์",
+                        "ไฟล์",
+                        total_unknown,
+                        total_unknown,
+                        self._calc_overall(1.0),
+                        "",
+                        0.0,
+                        0.0,
+                    )
 
             total_elapsed = time.time() - start_time
             _safe_emit(
@@ -5171,11 +5414,11 @@ class MasterCascadeTagWorker(QRunnable):
             or_sql = " OR ".join(["(path >= ? AND path < ?)"] * len(ranges))
             params = [v for r in ranges for v in r]
             cursor.execute(
-                f"SELECT DISTINCT path FROM file_tags WHERE ({or_sql}) AND tag_name != '__none__' AND category NOT IN (10, 11, 99)",
+                f"SELECT DISTINCT path FROM file_tags WHERE ({or_sql}) AND tag_name != '__none__' AND category NOT IN (5, 9, 10, 11, 99)",
                 params
             )
         else:
-            cursor.execute("SELECT DISTINCT path FROM file_tags WHERE tag_name != '__none__' AND category NOT IN (10, 11, 99)")
+            cursor.execute("SELECT DISTINCT path FROM file_tags WHERE tag_name != '__none__' AND category NOT IN (5, 9, 10, 11, 99)")
         tagged_set = {row[0] for row in cursor.fetchall()}
         tagged_norm = {os.path.normcase(os.path.normpath(p)) for p in tagged_set}
 
@@ -6840,3 +7083,106 @@ class DatasetExportWorker(QRunnable):
             logging.error(f"Error starting DatasetExportWorker: {e}")
         finally:
             _safe_emit(self.signals.finished, exported, self.output_dir or "")
+
+
+class CorruptScanSignals(QObject):
+    progress = pyqtSignal(int, int, str)   # current, total, filename
+    finished = pyqtSignal(list, int)       # [(path, problem), ...], total_checked
+
+
+class CorruptScannerWorker(QRunnable):
+    """
+    Read-only media integrity scanner (never modifies, moves, or deletes source files).
+    Checks 0-byte files, image header/decode errors (PIL verify + load), ZIP/Ugoira CRC
+    integrity (`testzip`), and video first-frame readability (OpenCV).
+    """
+    def __init__(self, root_path, max_workers=None):
+        super().__init__()
+        self.root_path = root_path or ""
+        self.max_workers = max_workers
+        self.signals = CorruptScanSignals()
+        self.running = True
+
+    def stop(self):
+        self.running = False
+
+    @staticmethod
+    def check_file(path: str):
+        """Returns a short error description string if `path` appears corrupt/unreadable, else None."""
+        try:
+            sz = os.path.getsize(path)
+            if sz == 0:
+                return "Empty file (0 bytes)"
+            ext = os.path.splitext(path)[1].lower()
+            if ext in (EXT_IMG | EXT_GIF):
+                with Image.open(path) as im:
+                    im.verify()
+                with Image.open(path) as im:
+                    im.load()
+            elif ext in EXT_ZIP:
+                with zipfile.ZipFile(path, "r") as z:
+                    bad_member = z.testzip()
+                    if bad_member:
+                        return f"Bad ZIP member CRC: {bad_member}"
+            elif ext in EXT_VID:
+                if _CV2_AVAILABLE and _cv2 is not None:
+                    cap = _cv2.VideoCapture(path)
+                    try:
+                        ok, _ = cap.read()
+                    finally:
+                        cap.release()
+                    if not ok:
+                        return "Video unreadable (failed to read first frame)"
+        except Exception as e:
+            return f"{type(e).__name__}: {str(e)[:120]}"
+        return None
+
+    @pyqtSlot()
+    def run(self):
+        bad_files = []
+        total_checked = 0
+        try:
+            if not self.root_path or not os.path.isdir(self.root_path):
+                return
+
+            files = []
+            for r, d, f in os.walk(self.root_path):
+                if not self.running:
+                    break
+                d[:] = [x for x in d if not x.startswith(".")]
+                for name in f:
+                    if name.startswith("."):
+                        continue
+                    if os.path.splitext(name)[1].lower() in ALL_MEDIA_EXT:
+                        files.append(os.path.join(r, name))
+
+            total_files = len(files)
+            if total_files == 0 or not self.running:
+                return
+
+            workers_cnt = self.max_workers
+            if not workers_cnt:
+                media_type = detect_drive_media_type(self.root_path)
+                workers_cnt = 2 if media_type == "HDD" else 4
+
+            lock = threading.Lock()
+
+            def _scan_one(p):
+                nonlocal total_checked
+                if not self.running:
+                    return
+                problem = self.check_file(p)
+                with lock:
+                    total_checked += 1
+                    cur = total_checked
+                    if problem:
+                        bad_files.append((p, problem))
+                if cur == 1 or cur % 25 == 0 or cur == total_files:
+                    _safe_emit(self.signals.progress, cur, total_files, os.path.basename(p))
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(workers_cnt))) as ex:
+                list(ex.map(_scan_one, files))
+        except Exception as e:
+            logging.error(f"CorruptScannerWorker error: {e}")
+        finally:
+            _safe_emit(self.signals.finished, bad_files, total_checked)

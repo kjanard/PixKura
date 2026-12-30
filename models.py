@@ -2,6 +2,7 @@ import re
 import random
 from PyQt6.QtCore import Qt, QAbstractListModel, QModelIndex
 from PyQt6.QtGui import QIcon
+from utils import format_timestamp
 
 class ThumbnailListModel(QAbstractListModel):
     def __init__(self, data=None, parent=None):
@@ -41,8 +42,17 @@ class ThumbnailListModel(QAbstractListModel):
             return item.get('ctime', 0.0)
         elif role == Qt.ItemDataRole.ToolTipRole:
             name = item.get('name', '')
+            m_str = format_timestamp(item.get('mtime'))
+            c_str = format_timestamp(item.get('ctime'))
+            date_lines = []
+            if m_str:
+                date_lines.append(f"📅 Modified: {m_str}")
+            if c_str:
+                date_lines.append(f"🕒 Created: {c_str}")
+
             if item.get('type') == 'FOLDER':
-                return f"📁 {name}\n({item.get('count', 0)} files)"
+                lines = [f"📁 {name}", f"({item.get('count', 0)} files)"] + date_lines
+                return "\n".join(lines)
             
             # Check cached tooltip or fetch dynamically from DB
             if 'tags_info' not in item:
@@ -52,7 +62,7 @@ class ThumbnailListModel(QAbstractListModel):
                     from config import DB_FILE
                     tags = get_file_tags(DB_FILE, path)
                     if tags and tags.get('all'):
-                        lines = [f"📄 {name}"]
+                        lines = [f"📄 {name}"] + date_lines
                         if tags.get('characters'):
                             chars_str = ", ".join([f"{c[0].replace('_', ' ').title()} ({int(c[1]*100)}%)" for c in tags['characters']])
                             lines.append(f"👤 Character: {chars_str}")
@@ -67,9 +77,10 @@ class ThumbnailListModel(QAbstractListModel):
                             lines.append(f"🔞 Rating: {tags['rating'].title()}")
                         item['tags_info'] = "\n".join(lines)
                     else:
-                        item['tags_info'] = f"📄 {name}\n(ℹ️ No AI tags scanned yet)"
+                        lines = [f"📄 {name}"] + date_lines + ["(ℹ️ No AI tags scanned yet)"]
+                        item['tags_info'] = "\n".join(lines)
                 except Exception:
-                    item['tags_info'] = name
+                    item['tags_info'] = "\n".join([name] + date_lines) if date_lines else name
 
             return item.get('tags_info', name)
 

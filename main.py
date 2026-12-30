@@ -67,7 +67,7 @@ from database import (
 )
 from utils import (
     add_indicator, format_size, overlay_avatar_on_grid, show_in_file_manager,
-    make_thumbnail_rgb, load_media_thumbnail, safe_single_shot
+    make_thumbnail_rgb, load_media_thumbnail, safe_single_shot, get_file_ctime
 )
 from workers import (
     FolderCacheScanner, ThumbnailGeneratorWorker, ImageLoaderWorker, StreamScanner,
@@ -75,7 +75,7 @@ from workers import (
     DatabaseOptimizerWorker, close_all_thread_local_conns
 )
 from components import (
-    LoadingOverlay, DuplicateFinderDialog, DatasetExporterDialog,
+    LoadingOverlay, DuplicateFinderDialog, CorruptFileDialog, DatasetExporterDialog,
     FlowLayout, QuickInspectorPanel, RelocateLibraryDialog, ThumbnailItemDelegate, VirtualGridView
 )
 from download_dialog import PixivDownloadDialog
@@ -154,6 +154,8 @@ class PixivManagerApp(QMainWindow):
         self.thumb_size = 180
         self.zoom_save_timer = QTimer(self); self.zoom_save_timer.setSingleShot(True)
         self.zoom_save_timer.timeout.connect(self._persist_thumb_size)
+        self.sort_save_timer = QTimer(self); self.sort_save_timer.setSingleShot(True)
+        self.sort_save_timer.timeout.connect(self._persist_sort_mode)
         self._session_load_timer = QTimer(self); self._session_load_timer.setSingleShot(True)
         self._session_load_timer.timeout.connect(self.refresh_view)
 
@@ -198,6 +200,11 @@ class PixivManagerApp(QMainWindow):
         self.btn_duplicates.setToolTip("Find Duplicate or Similar Artworks (Perceptual dHash)")
         self.btn_duplicates.triggered.connect(self.open_duplicate_finder_dialog)
         self.tools_menu.addAction(self.btn_duplicates)
+
+        self.btn_corrupt_check = QAction("🩺 Check Corrupt Files...", self)
+        self.btn_corrupt_check.setToolTip("Read-only integrity scan for 0-byte, corrupt images, bad ZIP/Ugoira, and unreadable videos")
+        self.btn_corrupt_check.triggered.connect(self.open_corrupt_checker_dialog)
+        self.tools_menu.addAction(self.btn_corrupt_check)
 
         self.btn_export_dataset = QAction("📦 Export LoRA Dataset", self)
         self.btn_export_dataset.setToolTip("Export Artworks + .txt Captions for LoRA / Colab")
@@ -352,7 +359,7 @@ class PixivManagerApp(QMainWindow):
             "Date Created (New->Old)", "Date Created (Old->New)",
             "Random"
         ])
-        self.sort_combo.currentIndexChanged.connect(self.apply_sort)
+        self.sort_combo.currentIndexChanged.connect(self._on_sort_combo_changed)
         row2.addWidget(self.sort_combo)
 
         self.advanced_filter_widget = QWidget()
@@ -379,7 +386,12 @@ class PixivManagerApp(QMainWindow):
         self.size_filter.currentIndexChanged.connect(self.perform_search)
         adv_layout.addWidget(self.size_filter)
 
-        adv_layout.addWidget(QLabel("Date Modified:"))
+        self.date_field_combo = QComboBox()
+        self.date_field_combo.addItem("Date Modified:", "mtime")
+        self.date_field_combo.addItem("Date Created:", "ctime")
+        self.date_field_combo.setToolTip("เลือกกรองวันที่ตาม Date Modified (แก้ไข) หรือ Date Created (สร้างไฟล์)")
+        self.date_field_combo.currentIndexChanged.connect(self.perform_search)
+        adv_layout.addWidget(self.date_field_combo)
         self.date_filter = QComboBox()
         self.date_filter.addItems(["All Dates", "Today", "Last 7 Days", "Last 30 Days", "Last Year"])
         self.date_filter.currentIndexChanged.connect(self.perform_search)
@@ -576,7 +588,17 @@ class PixivManagerApp(QMainWindow):
         QShortcut(QKeySequence("Backspace"), self, self.go_back)
         QShortcut(QKeySequence("Escape"), self, self.handle_escape_shortcut)
 
-        self.load_config(); self.load_last_session()
+        self.load_config()
+        saved_sort = 0
+        try:
+            saved_sort = int(self.config.get("sort_mode", 0) or 0)
+        except Exception:
+            saved_sort = 0
+        saved_sort = max(0, min(self.sort_combo.count() - 1, saved_sort))
+        self.sort_combo.blockSignals(True)
+        self.sort_combo.setCurrentIndex(saved_sort)
+        self.sort_combo.blockSignals(False)
+        self.load_last_session()
         saved_thumb = int(self.config.get("thumb_size", 180) or 180)
         saved_thumb = max(120, min(320, saved_thumb))
         self.thumb_zoom_slider.blockSignals(True)
@@ -669,6 +691,19 @@ class PixivManagerApp(QMainWindow):
             return
         self.config["thumb_size"] = self.thumb_size
         self.save_config()
+
+    def _persist_sort_mode(self):
+        if "unittest" in sys.modules:
+            return
+        idx = self.sort_combo.currentIndex() if hasattr(self, 'sort_combo') else 0
+        if idx >= 0:
+            self.config["sort_mode"] = idx
+            self.save_config()
+
+    def _on_sort_combo_changed(self, index):
+        self.apply_sort(index)
+        if index >= 0 and hasattr(self, 'sort_save_timer'):
+            self.sort_save_timer.start(300)
 
     def toggle_sfw_lock(self, checked):
         if checked:
@@ -768,6 +803,8 @@ class PixivManagerApp(QMainWindow):
                 display_name=item_data.get('name') or str(item_id),
                 file_count=int(item_data.get('count') or 0),
                 icon=icon,
+                mtime=float(item_data.get('mtime') or 0.0),
+                ctime=float(item_data.get('ctime') or 0.0),
             )
 
     def open_lightbox_for_path(self, file_path):
@@ -924,7 +961,8 @@ class PixivManagerApp(QMainWindow):
 
         # 5. Date dropdown
         if hasattr(self, 'date_filter') and self.date_filter.currentIndex() > 0:
-            _make_chip(f"📅 {self.date_filter.currentText()}", lambda _c=False: self.date_filter.setCurrentIndex(0))
+            df_label = "Created" if (hasattr(self, 'date_field_combo') and self.date_field_combo.currentData() == 'ctime') else "Modified"
+            _make_chip(f"📅 {df_label}: {self.date_filter.currentText()}", lambda _c=False: self.date_filter.setCurrentIndex(0))
 
         if chips_added >= 2:
             btn_all = QPushButton("Clear All", self.filter_chips_bar)
@@ -1271,7 +1309,8 @@ class PixivManagerApp(QMainWindow):
 
     def start_scan_all_files(self, folder, use_cache=True, filter_mode='ALL',
                              min_size=None, max_size=None, min_mtime=None, search_keyword=None,
-                             tag_filter=None, parsed_query=None, rating_filter='ALL', sync_disk=False):
+                             tag_filter=None, parsed_query=None, rating_filter='ALL', sync_disk=False,
+                             date_field='mtime'):
         self.files_model.update_data([])
         self.all_scanned_files = []
         self.file_item_map.clear()
@@ -1292,7 +1331,7 @@ class PixivManagerApp(QMainWindow):
         self.scan_worker = StreamScanner(folder, DB_FILE, self.scan_gen_id, use_cache, filter_mode,
                                          min_size, max_size, min_mtime, search_keyword, tag_filter,
                                          parsed_query=parsed_query, rating_filter=rating_filter,
-                                         sync_disk=sync_disk)
+                                         sync_disk=sync_disk, date_field=date_field)
         self.scan_worker.signals.scan_batch.connect(self.handle_stream_batch); self.scan_worker.signals.scan_finished.connect(self.handle_stream_finished)
         self.scan_pool.start(self.scan_worker); self.scan_timer.start()
 
@@ -1393,6 +1432,7 @@ class PixivManagerApp(QMainWindow):
             elif parsed_q.rating and parsed_q.rating != 'ALL':
                 active_rating = parsed_q.rating
 
+            date_field = self.date_field_combo.currentData() if hasattr(self, 'date_field_combo') else 'mtime'
             char_filter_val = self._get_selected_character_filter()
             self.start_scan_all_files(self.current_folder, use_cache=not is_full, filter_mode=mode,
                                       min_size=min_size, max_size=max_size, min_mtime=min_mtime,
@@ -1400,7 +1440,8 @@ class PixivManagerApp(QMainWindow):
                                       tag_filter=char_filter_val,
                                       parsed_query=parsed_q,
                                       rating_filter=active_rating,
-                                      sync_disk=True)
+                                      sync_disk=True,
+                                      date_field=date_field)
 
     @pyqtSlot(int, list)
     def handle_stream_batch(self, gen_id, batch_files):
@@ -1536,7 +1577,7 @@ class PixivManagerApp(QMainWindow):
                 st = os.stat(f)
                 size = st.st_size
                 mtime = st.st_mtime
-                ctime = st.st_ctime
+                ctime = get_file_ctime(st)
             except Exception:
                 size = 0
                 mtime = 0.0
@@ -1674,7 +1715,7 @@ class PixivManagerApp(QMainWindow):
             st = os.stat(path)
             size = st.st_size
             mtime = st.st_mtime
-            ctime = st.st_ctime
+            ctime = get_file_ctime(st)
         except Exception:
             size = 0
             mtime = 0.0
@@ -2138,6 +2179,7 @@ class PixivManagerApp(QMainWindow):
             if self.rb_photos.isChecked(): mode = 'PHOTO'
             elif self.rb_anim.isChecked(): mode = 'ANIMATE'
             self.last_filter_mode = mode
+            date_field = self.date_field_combo.currentData() if hasattr(self, 'date_field_combo') else 'mtime'
             char_filter_val = self._get_selected_character_filter()
 
             self.reset_and_kill_all()
@@ -2146,7 +2188,8 @@ class PixivManagerApp(QMainWindow):
                                       search_keyword=None,
                                       tag_filter=char_filter_val,
                                       parsed_query=parsed_q,
-                                      rating_filter=active_rating)
+                                      rating_filter=active_rating,
+                                      date_field=date_field)
 
     def _get_selected_character_filter(self):
         if not hasattr(self, 'char_filter'):
@@ -2242,6 +2285,10 @@ class PixivManagerApp(QMainWindow):
                 self.file_icon_lru.pop(p, None)
                 self.detail_icon_lru.pop(p, None)
             self.sync_after_download(getattr(dlg, 'affected_artists', None), self.current_folder)
+
+    def open_corrupt_checker_dialog(self):
+        dlg = CorruptFileDialog(self, root_path=self.current_folder or None)
+        dlg.exec()
 
     def _get_active_file_view(self):
         cur = self.stacked_widget.currentWidget()
@@ -2471,7 +2518,7 @@ class PixivManagerApp(QMainWindow):
         # Persist ONLY app-owned keys as a delta so a stale startup snapshot never reverts
         # credentials / settings saved meanwhile by Download / AI Tagger / Lightbox dialogs.
         try:
-            delta = {k: self.config[k] for k in ("last_folder", "thumb_size") if k in self.config}
+            delta = {k: self.config[k] for k in ("last_folder", "thumb_size", "sort_mode") if k in self.config}
             self.config = update_app_config(delta)
         except Exception as e:
             logging.error(f"Config save error: {e}")
@@ -3028,10 +3075,13 @@ class PixivManagerApp(QMainWindow):
         if hasattr(self, '_session_load_timer') and self._session_load_timer.isActive():
             self._session_load_timer.stop()
 
-        # Flush any pending thumbnail zoom save before exit
+        # Flush any pending thumbnail zoom / sort mode save before exit
         if hasattr(self, 'zoom_save_timer') and self.zoom_save_timer.isActive():
             self.zoom_save_timer.stop()
             self._persist_thumb_size()
+        if hasattr(self, 'sort_save_timer') and self.sort_save_timer.isActive():
+            self.sort_save_timer.stop()
+            self._persist_sort_mode()
 
         # 1. Hide window & accept close event immediately so UI vanishes in 0ms without freezing
         self.hide()
