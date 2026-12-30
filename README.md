@@ -76,11 +76,11 @@
 * **Dataset Exporter** supports 5 rating levels (SFW / General / Sensitive / NSFW / All) plus `char:` / `series:` / `tag:` filters; the selected rating can never be bypassed by query text.
 * **Safer scanning**: if the library drive is offline or the folder is missing, PixKura keeps your index, tags and favorites untouched.
 * **Post-V.35 polish**: selectable `Date Modified` / `Date Created` filter (with `st_birthtime` & `sort_mode` persistence), dual `Overall` / `Current Stage` AI Tagger progress bars with split Stage vs Tag lines, `pixiv_meta:` / `cjk:` / `cjk_series:` offline tagging & Stage 2 scoped katakana (`cjk_s:`), rating-only rescue, and a read-only `🩺 Check Corrupt Files...` tool with CSV export in `🧰 Tools ▾`.
-* Verified by **92 automated unit tests** (`python -m unittest discover -s tests -p "test_*.py" -v`).
+* Verified by **93 automated unit tests** (`python -m unittest discover -s tests -p "test_*.py" -v` or `.\run.bat --test`).
 
 ### 0.6 Bilingual EN / TH Live Language Switching (V.36)
 * **🌐 Full Live EN ↔ TH Switcher**: Toggle between **English (EN)** (default on fresh installs) and **ภาษาไทย (TH)** instantly with zero restart using the **`🌐 EN` / `🌐 TH`** pill button on the top toolbar or **`🧰 Tools ▾` → `🌐 Language`**, persisted automatically in `config.json`.
-* **Complete UI & Worker Log Localization (`i18n.py`)**: Pure-stdlib, lock-free thread-safe catalog (**931 keys**, 100% EN/TH key & placeholder parity) covering the Splash Launcher, Main Window, Quick Inspector, Tooltips, Search Help, Dataset Exporter, Duplicate Finder, Corrupt File Checker, Relocate Library, 4-Tab Dashboard, Lightbox Viewer, 3-Tab AI Tagger, 2-Tab Download Manager, Tagger model downloader, and all Worker console logs.
+* **Complete UI & Worker Log Localization (`pixkura/core/i18n.py` + `locales/`)**: Pure-stdlib, lock-free thread-safe catalog (**938 keys**, 100% EN/TH key & placeholder parity) covering the Splash Launcher, Main Window, Quick Inspector, Tooltips, Search Help, Dataset Exporter, Duplicate Finder, Corrupt File Checker, Relocate Library, 4-Tab Dashboard, Lightbox Viewer, 3-Tab AI Tagger, 2-Tab Download Manager, Tagger model downloader, and all Worker console logs.
 * **Language-Invariant Data Safety**: Real SQLite tags, `.txt` LoRA captions, search syntax (`char:`, `series:`, `artist:`, `tag:`, `rating:sfw`, `is:fav`), `"[Deleted User]"` DB records, `"SAFETY_ABORT"` prefixes, optimizer protocol signals (`"SUCCESS"` / `"ERROR:"`), CSV headers (`["path", "problem"]`), `QComboBox userData`, and standard technical terms remain untouched in both languages.
 
 ### 1. 3-Tier Parallel Master Tagging Cascade & Local GPU/NPU AI Engine (V.33)
@@ -239,37 +239,87 @@ PixKura is designed specifically to solve the performance bottlenecks of managin
 
 ```
 pixkura/
-├── main.py                 # Application entry point, main window layout, and UI event orchestration
-├── i18n.py                 # Lock-free thread-safe bilingual i18n engine (931 EN/TH keys, live switching)
-├── splash_launcher.py      # Ultra-fast frameless PixKura logo splash launcher (~0.4s startup, auto-fades when ready)
-├── query_parser.py         # Advanced Danbooru boolean parser, artist/favorite resolvers, and hybrid SFW/NSFW engine
-├── dashboard_dialog.py     # 4-Tab Visual Dashboard (Characters/Series, Top Artists, Tag Cloud, Storage & Health, Multi-Tag Query Builder)
-├── lightbox_viewer.py      # Modern Lightbox Viewer with 5%-1600% cursor-pinned zoom, Fit/Fill/1:1, Minimap, Filmstrip media badges & Tag Chips
-├── danbooru_api.py         # Danbooru REST & Gelbooru MD5 clients, anonymous Pixiv 48-ID batch/404 fetcher, and multilingual EN/JP/CN/KO parser
-├── tagger.py               # Local AI Tagger engine (WD14/WD v3/PixAI v0.9/Camie v2, Speed Duo 2-in-1, All Best 3-in-1) with calibrated presets
-├── ai_tag_dialog.py        # 3-Tab dialog for 4-Lane Parallel Scan, Danbooru/Gelbooru DPAPI API keys, Speed Duo/All Best, and DB Backup/Reset
-├── download_dialog.py      # 2-Tab Account-Safe Pixiv Download Manager (Single + Batch Queue, 429/403/401 Auto-Abort, MP4 Ugoira, 0ms Auto-Tag)
-├── models.py               # MVC components including ThumbnailListModel for high-performance VirtualGridView rendering
-├── workers.py              # Multithreaded workers for 4-Lane Cascade, Offline 63k Vocab, Account-Safe Downloader, MP4 Ugoira, dHash & Export
-├── components.py           # Custom UI classes (VirtualGridView, ThumbnailItemDelegate, QuickInspectorPanel, CorruptFileDialog, RelocateLibraryDialog, etc.)
-├── style_sheet.py          # QSS styling rules defining the dark theme aesthetics
-├── utils.py                # Helpers for media decoding, dHash calculation, NPU detection, and drive media type detection (HDD/SSD)
-├── database.py             # SQLite table schemas, migration scripts, favorites/custom tags, and orphan cleanup helpers
-├── config.py               # AI model registry, DPAPI secret encryption, atomic config read/write, and global limits
-├── config.json.example     # Configuration template for GitHub users (safe, without personal credentials)
+├── main.py                         # Thin application entry point (delegates to pixkura.app)
+├── splash_launcher.py              # Ultra-fast splash launcher entrypoint (delegates to pixkura.ui.splash)
+├── run.bat                         # One-click Windows bootstrapper (--console, --no-splash, --test)
+├── config.json.example             # Configuration template for GitHub users (no personal credentials)
+├── requirements.txt                # Python package dependencies with cross-platform fallbacks
+├── pixkura/                        # Main modular Python package
+│   ├── app.py                      # Runtime bootstrap (SQLite tuning, error.log, excepthook, QApplication)
+│   ├── core/                       # Pure-stdlib foundation & shared helpers
+│   │   ├── paths.py                # Centralized project-root paths (BASE_DIR, DB_FILE, CONFIG_FILE, MODELS_DIR, icons)
+│   │   ├── config.py               # AI model registry, DPAPI secret encryption, atomic config read/write, AppConfig
+│   │   ├── i18n.py                 # Lock-free thread-safe bilingual i18n engine (live EN ↔ TH switching)
+│   │   ├── locales/                # Split EN / TH translation catalogs (938 keys, 100% parity)
+│   │   │   ├── en.py
+│   │   │   └── th.py
+│   │   └── utils.py                # Media decoding, dHash, NPU discovery, and drive media type detection
+│   ├── data/                       # Storage, connection pool & query engine
+│   │   ├── database.py             # SQLite schema, migrations, favorites/custom tags, analytics, backup & relocate
+│   │   ├── connection_pool.py      # OS-thread-keyed reusable SQLite connection pool & clean shutdown flag
+│   │   └── query_parser.py         # Danbooru boolean parser, artist/favorite resolvers & hybrid SFW/NSFW engine
+│   ├── services/                   # AI inference, media processing & external API clients
+│   │   ├── tagger.py               # Local AI Tagger engine (WD14/WD v3/PixAI v0.9/Camie v2, ensembles)
+│   │   ├── media.py                # OpenCV fast-path tensor decoders & MP4 Ugoira video encoder
+│   │   ├── offline_vocab.py        # 63k+ offline Danbooru vocabulary & 0ms tag/character classifiers
+│   │   ├── pixiv_meta.py           # Anonymous Pixiv 48-ID batch fetcher & EN/JP/CN/KO title/filename NLP
+│   │   ├── danbooru_client.py      # Danbooru REST & Wiki client with persistent caching
+│   │   └── gelbooru_client.py      # Optional Gelbooru MD5 fast-interceptor client
+│   ├── workers/                    # Focused QRunnable / QThread background workers
+│   │   ├── base.py                 # _safe_emit helper & WorkerSignals
+│   │   ├── gallery.py              # FolderCacheScanner, StreamScanner, thumbnails & preloader
+│   │   ├── downloader.py           # Account-safe PixivDownloaderWorker, ApiFetcherWorker, BooruNameUpdateWorker
+│   │   ├── ai_tagging.py           # AiTagWorkerSignals & AiTaggingWorker
+│   │   ├── danbooru_resolver.py    # DanbooruTagResolverWorker (Stage 1/2 + persistent cache)
+│   │   ├── master_cascade.py       # MasterCascadeTagWorker (4-Lane parallel & No-AI cascade modes)
+│   │   └── maintenance.py          # DB Optimizer, Duplicate Scanner, Dataset Exporter & Corrupt File Checker
+│   └── ui/                         # PyQt6 presentation layer
+│       ├── style_sheet.py          # Dark theme QSS stylesheets
+│       ├── splash.py               # Frameless PixKura logo splash screen (~0.4s startup)
+│       ├── models/
+│       │   └── thumbnail_model.py  # ThumbnailListModel for VirtualGridView
+│       ├── widgets/
+│       │   ├── common.py           # NaturalSortItem, LoadingSpinner, LoadingOverlay, MinimizableDialog, FlowLayout
+│       │   ├── virtual_grid.py     # O(1) VirtualGridView & ThumbnailItemDelegate
+│       │   └── quick_inspector.py  # Collapsible right-side QuickInspectorPanel
+│       ├── main_window/            # PixivManagerApp split cleanly into window + 5 mixins
+│       │   ├── window.py           # Window initialization, events, config & session lifecycle
+│       │   ├── i18n_mixin.py       # Live EN/TH switching & UI retranslation
+│       │   ├── filter_mixin.py     # Search, SFW/NSFW locks, filter chips & sorting
+│       │   ├── gallery_mixin.py    # Scanning, adaptive covers, thumbnail queues & zoom
+│       │   ├── selection_mixin.py  # Multi-select bar, batch actions & context menus
+│       │   └── dialogs_mixin.py    # Inspector, Lightbox launcher, tool dialogs & sync
+│       ├── lightbox/               # LightboxViewerDialog split into canvas + dialog + 3 mixins
+│       │   ├── canvas.py           # ZoomableImageLabel, VideoDisplayWidget & image preloader
+│       │   ├── dialog.py           # Core dialog lifecycle, shortcuts & navigation
+│       │   ├── playback_mixin.py   # GIF, Ugoira, QtMultimedia & OpenCV video controls
+│       │   ├── sidebar_mixin.py    # Metadata sidebar, favorites, custom tags & actions
+│       │   └── filmstrip_mixin.py  # Zoom bar, filmstrip, slideshow & display modes
+│       └── dialogs/                # All tool & manager dialogs in one place
+│           ├── ai_tag_dialog.py    # 3-Tab AI Tagger & 4-Lane / No-AI Cascade dialog
+│           ├── dashboard_dialog.py # 4-Tab Visual Dashboard & Multi-Tag Query Builder
+│           ├── download_dialog.py  # 2-Tab Account-Safe Pixiv Download Manager
+│           ├── dataset_exporter.py # LoRA / Kohya_ss Dataset & Copy-Only Exporter
+│           ├── duplicate_finder.py # 64-bit perceptual dHash Duplicate Finder
+│           ├── corrupt_file.py     # Read-only Corrupt File Checker with CSV export
+│           ├── relocate_library.py # Atomic library path relocation tool
+│           └── search_help.py      # Interactive search syntax reference dialog
 ├── docs/
-│   └── screenshots/        # SFW UI showcase screenshots used in README.md
-├── tests/                  # Dedicated automated unit test suite directory
-│   ├── __init__.py         # Test package initializer
-│   ├── test_ai_tagger.py   # Unit tests covering AI tagging, ONNX providers, FP16, database schema, and workers
-│   ├── test_query_parser.py# Unit tests for boolean parsing, DPAPI encryption, artist/favorite queries, and safety filtering
-│   └── test_ui_dialogs.py  # Unit tests for Dashboard, Lightbox, MP4 Ugoira, RGBA OpenCV, dHash, Dataset Export, and Dialogs
-├── CHANGELOG.md            # Comprehensive history of all version releases, features, and bug fixes
-├── future_plan.md          # Technical roadmap for SoC NPU acceleration, Hailo-10H M.2 coprocessors, and hybrid computing
-├── run.bat                 # One-click Windows bootstrapper launching splash_launcher.py with venv detection (--console, --no-splash, --test)
-├── requirements.txt        # Python package dependencies with cross-platform fallbacks
-├── LICENSE                 # Non-Commercial & Share-Alike software license
-└── .gitignore              # GitHub exclusion rules (protects database, models, cookies, and temp media)
+│   └── screenshots/                # SFW UI showcase screenshots used in README.md
+├── tests/                          # Feature-split automated unit test suite (93 tests)
+│   ├── __init__.py
+│   ├── test_query_parser.py        # Boolean search, DPAPI config, artist/favorite queries (11 tests)
+│   ├── test_ai_tagger.py           # Tagger models, DB layer, workers, conn pool & UI (27 tests)
+│   ├── test_cascade_resolver.py    # Threshold presets, Danbooru/Gelbooru/Pixiv cascade (16 tests)
+│   ├── test_lightbox_and_media.py  # Lightbox, zoom, video, MP4 Ugoira, OpenCV RGBA (8 tests)
+│   ├── test_dashboard_and_dialogs.py # Dashboard, dialogs, corrupt checker & i18n (11 tests)
+│   ├── test_downloader_and_sync.py # Download manager, circuit breaker, No-AI mode (6 tests)
+│   ├── test_dataset_and_duplicates.py # dHash duplicates & 5-rating dataset exporter (4 tests)
+│   └── test_gallery_and_audits.py  # Covers, VirtualGrid, multi-select & audit regressions (10 tests)
+├── CHANGELOG.md                    # Comprehensive history of releases, features, and refactors
+├── future_plan.md                  # Roadmap for SoC NPU, Hailo-10H M.2 coprocessors & hybrid AI
+├── LICENSE                         # Non-Commercial & Share-Alike software license
+└── .gitignore                      # Git exclusion rules (protects DB, /models/, cookies & temp media)
 ```
 
 ---

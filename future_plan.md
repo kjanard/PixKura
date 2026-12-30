@@ -18,7 +18,8 @@
   * **V.34 (v2.6.0)**:
     * 🎨 **`O(1)` 201 FPS `VirtualGridView` + Smart Adaptive Folder Covers (`1/2/3/4+`)**, **Smooth Thumbnail Zoom (`120px–320px`) + `Ctrl+Scroll`**, **Decluttered `🧰 Tools ▾` Dropdown**, **1-Click `🛡️ SFW` & `🔞 NSFW` Toggles**, **Removable Active Filter Chips**, **Collapsible Right-Side `ℹ️ Quick Inspector` Drawer (`Ctrl+I`)**, **Overhauled Lightbox Viewer (Real-Pixel Zoom, Filmstrip Media Badges, Tag Chips)**, **4-Tab Visual Dashboard + Multi-Tag Query Builder + Animated Loading Overlay**, **Atomic `📂 Relocate Library Path...` Tool**, **Account-Safe 2-Tab Download Manager (429/403/401 Circuit Breaker + Batch Queue)**, and **74 passing automated unit tests**.
   * **V.35 (v2.7.0)**: Multi-Select + Copy to Folder + 5-level Rating Dataset Exporter, library live-sync after download, and a 3-round full-project hardening audit (scanner data-safety guards, SFW/NSFW lock enforcement, shutdown race fixes) — **87 passing automated unit tests**.
-  * **V.36 (v2.8.0)**: 🌐 Full live **EN ↔ TH** bilingual localization across UI, dialogs, Lightbox, Tagger & all worker logs (`i18n.py`, 931 keys, default `en`, `config.json` persistence), read-only Corrupt File Checker, Date Modified/Created filter & sort persistence, dual AI progress bars, offline `pixiv_meta:` / `cjk_s:` fixes, and rating-only rescue — **92 passing automated unit tests**.
+  * **V.36 (v2.8.0)**: 🌐 Full live **EN ↔ TH** bilingual localization across UI, dialogs, Lightbox, Tagger & all worker logs (`pixkura/core/i18n.py`, 938 EN/TH keys, default `en`, `config.json` persistence), read-only Corrupt File Checker, Date Modified/Created filter & sort persistence, dual AI progress bars, offline `pixiv_meta:` / `cjk_s:` fixes, and rating-only rescue — **92 passing automated unit tests**.
+  * **Post-V.36 Architecture Refactor (Options A + B-Full)**: Reorganized flat codebase into modular `pixkura/` package (`core/`, `data/`, `services/`, `workers/`, `ui/`), decomposed `PixivManagerApp` and `LightboxViewerDialog` into focused mixins, added No-AI Cascade mode (`cascade_no_ai`), and split `tests/` into 8 feature-focused files — **93 passing automated unit tests**.
 * **Target Hardware**: 
   * **Built-in NPUs**: Intel Core Ultra (Meteor Lake / Arrow Lake / Lunar Lake), AMD Ryzen AI (Phoenix / Hawk Point / Strix Point), Qualcomm Snapdragon X Elite, Windows 11 Copilot+ PCs.
   * **Dedicated M.2 Edge AI Coprocessors**: **Hailo-10H** M.2 PCIe Module (40 TOPS INT4 / 20 TOPS INT8, 4GB–8GB on-module LPDDR4X).
@@ -108,7 +109,7 @@ When downloading artworks via the built-in Pixiv Downloader:
 
 ## 5. Technical Stack & Execution Providers
 
-### 5.1. Built-in SoC NPU Stack (Supported in `tagger.py`)
+### 5.1. Built-in SoC NPU Stack (Supported in `pixkura/services/tagger.py`)
 
 ```
                        ┌──► Windows 11 Copilot+ (DirectML MCDM Driver) ──► DmlExecutionProvider
@@ -131,7 +132,7 @@ Hailo devices utilize a **Dataflow Architecture**. Models are compiled once offl
 [wd14_convnextv2.hef (INT8 / Quantized Dataflow Graph)]
             │
             ▼ (Windows Host Runtime)
-[Python tagger.py] ──► [HailoRT / pyhailort API] ──► [PCIe Gen3 x4] ──► [Hailo-10H M.2 Hardware]
+[Python pixkura/services/tagger.py] ──► [HailoRT / pyhailort API] ──► [PCIe Gen3 x4] ──► [Hailo-10H M.2 Hardware]
 ```
 
 #### Hailo Python Integration Snippet:
@@ -170,10 +171,10 @@ class HailoTaggerWorker:
 ## 7. Implementation Roadmap & Current Progress
 
 ### Phase 1: Hardware Discovery, Provider Integration & Dynamic Batching — ✅ COMPLETED (V.32 / v2.4.0)
-- [x] Implement NPU & AI accelerator detection in `utils.py` (`detect_ai_accelerators()` checking DirectML, CUDA, OpenVINO NPU, QNN NPU, and Hailo SDK availability).
-- [x] Integrate `OpenVINOExecutionProvider` and `QNNExecutionProvider` into `WD14Tagger.get_available_providers()` and `WD14Tagger.load_model()` (`tagger.py`).
-- [x] Display detected hardware accelerators (DirectML / CUDA / OpenVINO / QNN) and add configurable Batch Size selector (`Batch = 4 / 8 / 16 / 32`) in `AiTagDialog` (`ai_tag_dialog.py`).
-- [x] Upgrade OpenCV fast-path tensor decoder (`decode_image_cv2_for_wd14` in `workers.py`) to handle dynamic NCHW/NHWC input layouts, FP16/FP32 dtypes, and alpha-composited white backgrounds.
+- [x] Implement NPU & AI accelerator detection in `pixkura/core/utils.py` (`detect_ai_accelerators()` checking DirectML, CUDA, OpenVINO NPU, QNN NPU, and Hailo SDK availability).
+- [x] Integrate `OpenVINOExecutionProvider` and `QNNExecutionProvider` into `WD14Tagger.get_available_providers()` and `WD14Tagger.load_model()` (`pixkura/services/tagger.py`).
+- [x] Display detected hardware accelerators (DirectML / CUDA / OpenVINO / QNN) and add configurable Batch Size selector (`Batch = 4 / 8 / 16 / 32`) in `AiTagDialog` (`pixkura/ui/dialogs/ai_tag_dialog.py`).
+- [x] Upgrade OpenCV fast-path tensor decoder (`decode_image_cv2_for_wd14` in `pixkura/services/media.py`) to handle dynamic NCHW/NHWC input layouts, FP16/FP32 dtypes, and alpha-composited white backgrounds.
 
 ### Phase 2: Standalone Hailo-10H Proof-of-Concept — ⏳ PENDING HARDWARE
 - [ ] Export static INT8 calibrated ONNX model for `WD14 ConvNeXt v2`.
@@ -181,12 +182,12 @@ class HailoTaggerWorker:
 - [ ] Benchmark standalone inference FPS and power draw across GPU vs SoC NPU vs Hailo-10H.
 
 ### Phase 3: Heterogeneous Multi-Device Co-Processing Engine — ⏳ PLANNED (V.34+)
-- [x] Implement thread-safe producer-consumer prefetch queue (`prefetch_queue` & `idx_queue`) and 3-Lane parallel cascade queues (`pixiv_queue` & `ai_queue`) in `workers.py`.
+- [x] Implement thread-safe producer-consumer prefetch queue (`prefetch_queue` & `idx_queue`) and 3-Lane parallel cascade queues (`pixiv_queue` & `ai_queue`) in `pixkura/workers/master_cascade.py`.
 - [x] Implement heterogeneous multi-vocabulary ensemble fusion (`Speed Duo 2-in-1`, `All Best 3-in-1`) with single-decode OpenCV multi-tensor generation (`decode_image_cv2_multi`).
 - [ ] Support simultaneous multi-session worker pairing (`GPU Session + NPU/Hailo Session` pulling from the same `prefetch_queue` concurrently).
 - [ ] Measure aggregated FPS scaling across dual accelerators.
 
 ### Phase 4: Hybrid Mode UI & Telemetry — ⏳ PLANNED (V.34+)
-- [x] Add GPU / CPU-Eco accelerator selector, 2-tab `AiTagDialog` layout, dynamic batch size controls, and calibrated per-model threshold badges in `ai_tag_dialog.py`.
+- [x] Add GPU / CPU-Eco accelerator selector, 2-tab `AiTagDialog` layout, dynamic batch size controls, and calibrated per-model threshold badges in `pixkura/ui/dialogs/ai_tag_dialog.py`.
 - [ ] Add dedicated `Hailo-10H (M.2 Edge AI - 2.5W)` and `⚡ Hybrid Co-Processing (GPU + NPU / Hailo)` modes once Phase 2 `.hef` runtime is validated.
 - [ ] Add per-device FPS telemetry split (`GPU FPS` vs `NPU/Hailo FPS`).

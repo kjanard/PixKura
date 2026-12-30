@@ -4,6 +4,25 @@ All notable changes to the PixKura project will be documented in this file.
 
 ---
 
+## [Unreleased] - Architecture Refactor & No-AI Cascade Mode
+
+### Added
+* **No-AI Cascade Scan Mode (`cascade_no_ai`) & Unknown-Char Rescan in Cascade**: Added a fast metadata-only Cascade mode (Danbooru / Gelbooru / Pixiv / offline vocab without invoking local GPU/CPU AI inference), enabled `chk_unknown_chars` rescan inside Cascade modes, and added strict `cjk_s:` series matching and Pixiv tag cleaning (`#`, `users入り`, `Name(Series)`, CJK `_`) with bilingual EN/TH catalog expansion (**938 keys**).
+
+### Refactored
+* **Option A — Modular `pixkura/` Package Architecture** (`27504f2`):
+  * Reorganized 15 flat root Python modules into clean layers under `pixkura/`: `core/` (`paths`, `config`, `i18n`, `locales/{en,th}`, `utils`), `data/` (`database`, `connection_pool`, `query_parser`), `services/` (`tagger`, `media`, `offline_vocab`, `pixiv_meta`, `danbooru_client`, `gelbooru_client`), `workers/` (`base`, `gallery`, `downloader`, `ai_tagging`, `danbooru_resolver`, `master_cascade`, `maintenance`), `ui/` (`style_sheet`, `splash`, `main_window`, `models/thumbnail_model`, `widgets/`, `lightbox/`, `dialogs/`), and `app.py`.
+  * Centralized all runtime asset paths in `pixkura/core/paths.py` (`BASE_DIR`, `DB_FILE`, `CONFIG_FILE`, `BACKUPS_DIR`, `MODELS_DIR`, `ICON_ICO`, `ICON_JPG`, `ERROR_LOG`, `DANBUDL_CONFIG_FILE`) while keeping `main.py`, `splash_launcher.py`, `run.bat`, and all runtime assets at the project root.
+  * Resolved the `models.py` vs `models/` naming collision (`pixkura/ui/models/thumbnail_model.py`) and updated `.gitignore` from `models/` to `/models/` so the Qt model package is properly tracked.
+  * Added `is_shutting_down()` to `pixkura/data/connection_pool.py` and preserved `WorkerSignals` parity (`api_log`, `api_updated`, `scan_batch`, `folder_updated`, `folders_removed`).
+  * Preserved pure-stdlib fast startup for `pixkura.core.{paths,config,i18n}` (zero heavy GUI/AI/CV imports).
+* **Option B-Full — Mixin Decomposition & Feature-Split Test Suite** (`eca92e1`):
+  * Decomposed `PixivManagerApp` (105 methods) into `pixkura/ui/main_window/` (`window.py` + `i18n_mixin`, `filter_mixin`, `gallery_mixin`, `selection_mixin`, `dialogs_mixin`).
+  * Decomposed `LightboxViewerDialog` (75 methods + `SPEEDS` & `tag_search_requested`) into `pixkura/ui/lightbox/` (`dialog.py` + `playback_mixin`, `sidebar_mixin`, `filmstrip_mixin`).
+  * Split `tests/` from 3 monolithic files into **8 focused feature test files** (`test_query_parser`, `test_ai_tagger`, `test_cascade_resolver`, `test_lightbox_and_media`, `test_dashboard_and_dialogs`, `test_downloader_and_sync`, `test_dataset_and_duplicates`, `test_gallery_and_audits`) — **93 / 93 passing automated unit tests** via `.\run.bat --test`.
+
+---
+
 ## [Version 2.8.0-V.36] - 2026-12-30
 
 ### Added
